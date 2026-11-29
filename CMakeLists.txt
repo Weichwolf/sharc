@@ -33,7 +33,18 @@ string(SHA256 compiler_hash "${identity_input}")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/compiler_identity.hpp"
   CONTENT "// SPDX-License-Identifier: GPL-3.0-only\n#pragma once\n#define SHARC_COMPILER_IDENTITY \"sharc-preparation-v1-llvm${LLVM_PACKAGE_VERSION}-${compiler_hash}\"\n")
 
-add_library(sharc_core src/core.cpp src/decode.cpp src/compute.cpp src/floating.cpp src/image.cpp src/lower.cpp src/memory.cpp src/abi.cpp src/escape.cpp src/landing.c)
+add_library(sharc_core
+  src/core.cpp
+  src/escape.cpp
+  src/floating.cpp
+  src/landing.c
+  src/memory.cpp
+  src/jit/abi.cpp
+  src/jit/compute.cpp
+  src/jit/decode.cpp
+  src/jit/image.cpp
+  src/jit/lower.cpp
+)
 set_source_files_properties(src/landing.c PROPERTIES COMPILE_DEFINITIONS _POSIX_C_SOURCE=200809L)
 add_library(sharc::core ALIAS sharc_core)
 if(SHARC_POISON_NATIVE_STATE)
@@ -44,7 +55,7 @@ target_compile_features(sharc_core PUBLIC cxx_std_23)
 target_include_directories(sharc_core PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
-  PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(sharc_core SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 llvm_map_components_to_libnames(llvm_libraries Support Core BitReader BitWriter OrcJIT native nativecodegen Passes Object DebugInfoDWARF)
 target_link_libraries(sharc_core PRIVATE ${llvm_libraries})

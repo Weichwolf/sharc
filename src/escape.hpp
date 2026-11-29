@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-#include "native.hpp"
+#include "jit/native.hpp"
 
 #include <atomic>
 #include <cstdint>

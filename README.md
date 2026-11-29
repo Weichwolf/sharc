@@ -20,9 +20,13 @@ supports artifact caching, snapshots and declared code transitions. See the
 [benchmark report](test/bench/README.md) lists the checked Linux K1–K6 results.
 
 ```sh
-nice -n 10 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++-19
-nice -n 10 cmake --build build
-nice -n 10 ctest --test-dir build --output-on-failure
+cmake --preset release
+nice -n 10 cmake --build --preset release
+nice -n 10 ctest --preset release
+find include src test -type f \( -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' \) \
+  -exec nice -n 10 clang-format-19 --dry-run --Werror {} +
+find src test -type f \( -name '*.c' -o -name '*.cpp' \) \
+  -exec nice -n 10 clang-tidy-19 -p build/release {} +
 ```
 
 Requirements: C++23, LLVM 19.1, CMake 3.25 and Ninja; Python 3 for tests.

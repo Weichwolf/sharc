@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "escape.hpp"
 
+#include "jit/native.hpp"
 #include "landing.h"
-#include "native.hpp"
 
 #include <algorithm>
 #include <atomic>
