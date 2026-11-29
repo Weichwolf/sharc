@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "decode.hpp"
-#include "native.hpp"
+#include "jit/decode.hpp"
+#include "jit/native.hpp"
 
 #include <algorithm>
 #include <array>
