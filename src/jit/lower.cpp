@@ -1953,7 +1953,8 @@ private:
   void mark_loop_counter_write(const Values &values, const Instruction &op);
   llvm::Value *stack_top(llvm::Value *depth, std::size_t slot, llvm::ConstantInt *empty_value);
   void write_register(Values &values, unsigned reg, llvm::Value *raw, llvm::Value *selected);
-  void write_interrupt_control(Values &values, unsigned reg, std::uint32_t immediate);
+  void immediate_instruction(Values &values, const Instruction &op, bool partial);
+  void write_interrupt_control(Values &values, ControlRegister reg, std::uint32_t immediate);
   void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
   void
   register_instruction(Values &values, const Instruction &op, const Values &before, bool partial);
@@ -3341,6 +3342,29 @@ llvm::Value *Lowering::compute_condition(const Values &values, const Instruction
   return (context_ & simd_mode) == 0 ? condition(values, true_condition) : selected;
 }
 
+void Lowering::immediate_instruction(Values &values, const Instruction &op, bool partial) {
+  const auto reg = loaded_register(op);
+  const auto immediate = static_cast<std::uint32_t>(op.word);
+  if (reg == interrupt_latch_ureg || reg == interrupt_mask_ureg) {
+    write_interrupt_control(values, static_cast<ControlRegister>(reg), immediate);
+    return;
+  }
+  const auto word = std::uint64_t{immediate};
+  if (reg == px_register) {
+    constexpr unsigned word_bits = 32;
+    store(builder_.getInt64((word << word_bits) | word), px_slot);
+    return;
+  }
+  auto *raw = vector(64, word << raw_extension_bits);
+  auto *selected = condition(values, true_condition);
+  if (partial && loop_address_edits_.contains(op.address)) {
+    prepare_loop_address_write(values, op, {.raw = raw, .selected = selected});
+  } else {
+    sample_before_loop_write(values, op, partial);
+  }
+  write_register(values, reg, raw, selected);
+}
+
 void Lowering::instruction(Values &values, const Instruction &op, bool partial) {
   values[astat_written_value] = builder_.getFalse();
   loop_count_written_ = nullptr;
@@ -3376,26 +3400,7 @@ void Lowering::instruction(Values &values, const Instruction &op, bool partial) 
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
   if (op.type == immediate_move_type) {
-    const auto reg = loaded_register(op);
-    const auto immediate = static_cast<std::uint32_t>(op.word);
-    if (reg == interrupt_latch_ureg || reg == interrupt_mask_ureg) {
-      write_interrupt_control(values, reg, immediate);
-      return;
-    }
-    const auto word = std::uint64_t{immediate};
-    if (reg == px_register) {
-      constexpr unsigned word_bits = 32;
-      store(builder_.getInt64((word << word_bits) | word), px_slot);
-      return;
-    }
-    auto *raw = vector(64, word << raw_extension_bits);
-    auto *selected = condition(values, true_condition);
-    if (address_edit) {
-      prepare_loop_address_write(values, op, {.raw = raw, .selected = selected});
-    } else {
-      sample_before_loop_write(values, op, partial);
-    }
-    write_register(values, reg, raw, selected);
+    immediate_instruction(values, op, partial);
     return;
   }
   if (op.type == system_bit_type) {
@@ -5113,10 +5118,12 @@ llvm::Value *Lowering::elapsed_cycles(const Values &values) {
   return builder_.CreateAdd(spent, values[cycle_overrun_value]);
 }
 
-void Lowering::write_interrupt_control(Values &values, unsigned reg, std::uint32_t immediate) {
+void Lowering::write_interrupt_control(Values &values,
+                                       ControlRegister reg,
+                                       std::uint32_t immediate) {
   constexpr std::uint32_t preserved = (1U << 7) | 3U;
   constexpr std::uint64_t effect_cycles = 2; // Retirement plus one processor clock.
-  const bool latch = reg == interrupt_latch_ureg;
+  const bool latch = reg == ControlRegister::irptl;
   auto *old = latch ? values[interrupt_latch_value] : load(32, interrupt_mask_slot);
   auto *visible = builder_.CreateOr(builder_.CreateAnd(old, builder_.getInt32(preserved)),
                                     builder_.getInt32(immediate & ~preserved));

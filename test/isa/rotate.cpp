@@ -207,15 +207,44 @@ void immediate_verify(sharc::Core &core, Registers registers, unsigned configura
   }
 }
 
+void parallel_immediate_rotation() {
+  constexpr std::uint64_t instruction = 0x803e0002ff20; // R2 = ROT R0 BY -1, R0 = DM(I0,M0).
+  constexpr std::uint32_t address = 0x90000, storage = 12;
+  constexpr std::uint64_t initial_source = 0x123456795a;
+  constexpr std::uint64_t rotated = 0x891a2b3c00;
+  constexpr std::uint64_t loaded = 0x1234567800;
+  constexpr std::array bytes{std::byte{0x78}, std::byte{0x56}, std::byte{0x34}, std::byte{0x12}};
+  auto ram = bytes;
+  fixture::Program program(std::array{instruction});
+  program.code.variants.front().layout.regions.push_back(
+      fixture::normal_region(address, 1, storage));
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(storage, ram), mode);
+    sharc::Registers before;
+    before.pc = fixture::code_address;
+    before.pe[0].data[0][0] = initial_source;
+    before.dag[0][0] = {.index = address, .modifier = 2};
+    fixture::install(core, native, before);
+    auto expected = before;
+    expected.pe[0].data[0][0] = loaded;
+    expected.pe[0].data[0][2] = rotated;
+    expected.dag[0][0].index = address + 2;
+    fixture::boundary(expected, {.pc = before.pc + 1, .clock = 1});
+    check(fixture::completed(core.run(1), 1, 1) && core.registers() == expected,
+          "parallel ROT did not use the old operand before the load and DAG update");
+  }
+}
+
 void immediate_rotations() {
+  parallel_immediate_rotation();
   constexpr unsigned count_values = 256;
   constexpr std::uint64_t conditional_eq = 0x020000020000;
-  constexpr std::array refused{
-      0x803e0002ff20ULL, 0x023e0802ff20ULL, 0x023e0082ff20ULL, 0x023e0003ff20ULL};
+  constexpr std::array refused{0x023e0802ff20ULL, 0x023e0082ff20ULL, 0x023e0003ff20ULL};
   for (const auto word : refused) {
     fixture::throws<sharc::PreparationError>(
         [&] { (void)sharc::Core::lower(fixture::image(sharc::InstructionSet::isa, word)); },
-        "unqualified parallel form or reserved immediate-shift encoding was admitted");
+        "reserved immediate-shift encoding was admitted");
   }
   constexpr std::array cases{Registers{.destination = 2, .source = 2, .count = 0},
                              Registers{.destination = 11, .source = 3, .count = 0}};
