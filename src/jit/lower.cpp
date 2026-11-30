@@ -628,6 +628,8 @@ struct LoopShape {
 
   [[nodiscard]] bool arithmetic() const { return !counted() && term != true_condition; }
 
+  [[nodiscard]] bool deferred() const { return length > (maximum_pc >> 1); }
+
   [[nodiscard]] bool short_body() const {
     return length < loop_fetch_distance || (counted() && length == loop_fetch_distance);
   }
@@ -742,6 +744,7 @@ struct LoopPlan {
   std::set<std::size_t> lce_slots;
   std::map<std::uint32_t, std::size_t> long_tail_indices;
   std::size_t long_tail_count{};
+  bool deferred{};
 
   bool operator==(const LoopPlan &) const = default;
 };
@@ -803,8 +806,7 @@ bool reads_emuclk(const Instruction &op) {
 
 void validate_loop(const Instruction &op, std::string_view identity) {
   const auto shape = loop_shape(op);
-  constexpr auto negative_offset = 1U << 23;
-  if (shape.length == 0 || shape.length >= negative_offset) {
+  if (shape.length == 0 || (shape.deferred() && shape.counted())) {
     reject(op, identity, FaultReason::invalid_encoding, "DO endpoint must follow the setup");
   }
   if (register_count(op)) {
@@ -1423,6 +1425,7 @@ public:
                                                    return entry.second.counted() &&
                                                           !entry.second.short_body();
                                                  })),
+        deferred_loops_(loops.deferred),
         tracks_interrupt_mode_(writes.interrupt_mode),
         abi_(abi),
         linked_io_(linked_io),
@@ -1782,6 +1785,7 @@ private:
                            llvm::Value *count,
                            const LoopShape &shape);
   void loop_push(Values &values, const Instruction &op, bool partial);
+  void guard_deferred_loop(const Values &values, const Instruction &op, bool partial);
   void suspend_short_parent(Values &values,
                             const Instruction &op,
                             const LoopShape &parent,
@@ -2032,6 +2036,7 @@ private:
   bool stack_pointer_effects_{};
   bool loop_counter_writes_{};
   bool loop_address_writes_{};
+  bool deferred_loops_{};
   bool tracks_interrupt_mode_{};
   std::array<bool, 2> code_alias_buses_{};
   const NativeAbi &abi_;
@@ -4396,6 +4401,12 @@ void Lowering::guard_pc_stack_write(const Values &values, const Instruction &op,
   auto *loop_top =
       builder_.CreateAnd(builder_.CreateIsNotNull(loop_depth),
                          builder_.CreateAnd(live, builder_.CreateICmpEQ(loop_owner, index)));
+  if (deferred_loops_ && op.type == immediate_move_type &&
+      (op.word & (pc_call_tag | pc_sequencer_tag)) == 0) {
+    auto *deferred =
+        builder_.CreateIsNotNull(builder_.CreateAnd(frame, builder_.getInt32(loop_frame_deferred)));
+    loop_top = builder_.CreateAnd(loop_top, builder_.CreateNot(deferred));
+  }
   auto *call = builder_.CreateLoad(builder_.getInt64Ty(), loop_cell(loop_call_slot, index, 64));
   auto *interrupt =
       builder_.CreateAnd(load(32, interrupt_frame_slot), builder_.getInt32(loop_pc_index_mask));
@@ -5645,6 +5656,7 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   auto *room = builder_.CreateAnd(
       builder_.CreateICmpULT(depth, builder_.getInt32(loop_stack_capacity)),
       builder_.CreateICmpULT(pc_depth, builder_.getInt32(Registers::pc_stack_capacity)));
+  if (shape.deferred()) { room = builder_.CreateAnd(room, builder_.CreateIsNull(depth)); }
   const auto parent = short_nested_.find(shape.end);
   llvm::Value *parent_active = nullptr;
   if (shape.short_body()) {
@@ -5683,7 +5695,8 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   builder_.CreateStore(builder_.getInt32(shape.address_word()),
                        loop_cell(loop_address_slot, depth));
   builder_.CreateStore(count, loop_cell(loop_counter_slot, depth));
-  auto *metadata = builder_.CreateOr(pc_depth, builder_.getInt32(loop_frame_live));
+  const auto flags = shape.deferred() ? loop_frame_live | loop_frame_deferred : loop_frame_live;
+  auto *metadata = builder_.CreateOr(pc_depth, builder_.getInt32(flags));
   builder_.CreateStore(metadata, loop_cell(loop_frames_slot, depth));
   auto *next_depth = builder_.CreateAdd(depth, builder_.getInt32(1));
   auto *raw_depth = builder_.CreateTrunc(next_depth, builder_.getInt8Ty());
@@ -5691,6 +5704,26 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   store(raw_depth, loop_counter_depth_slot);
   push_pc(values, builder_.getInt32(shape.start));
   loop_status(values, next_depth);
+}
+
+void Lowering::guard_deferred_loop(const Values &values, const Instruction &op, bool partial) {
+  if (!deferred_loops_) { return; }
+  auto *depth = builder_.CreateZExt(load(8, loop_address_depth_slot), builder_.getInt32Ty());
+  auto *metadata = stack_top(depth, loop_frames_slot, builder_.getInt32(0));
+  auto *deferred = builder_.CreateIsNotNull(
+      builder_.CreateAnd(metadata, builder_.getInt32(loop_frame_deferred)));
+  llvm::Value *unsafe = builder_.getTrue();
+  if (!branch(op) && !loop_setup(op)) {
+    auto *address = stack_top(depth, loop_address_slot, builder_.getInt32(0));
+    auto *distance = builder_.CreateAnd(builder_.CreateSub(address, builder_.getInt32(op.address)),
+                                        builder_.getInt32(maximum_pc));
+    unsafe = builder_.CreateICmpULE(distance, builder_.getInt32(loop_fetch_distance));
+  }
+  instruction_guard(values,
+                    op,
+                    builder_.CreateNot(builder_.CreateAnd(deferred, unsafe)),
+                    partial,
+                    NativeExit::unsupported_deferred_loop);
 }
 
 void Lowering::suspend_short_parent(Values &values,
@@ -7428,6 +7461,7 @@ void Lowering::emit_instruction(std::size_t i,
   jump(fast_[i], values);
   builder_.SetInsertPoint(fast_[i].block);
   values = fast_[i].values();
+  guard_deferred_loop(values, op, false);
   guard_fifo(values, op, false);
   auto *lanes = branch_lanes(values, op, false);
   auto pipeline = begin_pipeline(values, op, lanes, false);
@@ -7463,6 +7497,7 @@ void Lowering::emit_instruction(std::size_t i,
   builder_.SetInsertPoint(bound);
   exit(values, builder_.getInt32(op.address), NativeExit::bound);
   builder_.SetInsertPoint(execute);
+  guard_deferred_loop(values, op, true);
   guard_fifo(values, op, true);
   if (branch(op)) { delayed_slot(values, op, true, values[status_value]); }
   check_loop_end(values, op, true);
@@ -7894,6 +7929,10 @@ void validate_loop_body(const InstructionMap &code,
                         LoopPlan &plan,
                         std::string_view identity) {
   auto shape = loop_shape(setup);
+  if (shape.deferred()) {
+    plan.deferred = true;
+    return;
+  }
   for (unsigned offset = 1; offset <= shape.length; ++offset) {
     const auto assigned = code.find(next_pc(setup, offset));
     if (assigned == code.end()) {

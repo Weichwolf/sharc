@@ -841,6 +841,12 @@ condition. Installed fixtures cover shorter and longer bodies, both sides
 of the fetch sample, a missed endpoint, FADDR and snapshot replay. Active
 arithmetic, nested, buffered and memory-write forms remain open. See
 [loop address stack writes](numeric-reference.md#loop-address-stack-write-observations).
+A backward arithmetic DO sets up a deferred frame outside its end-fetch
+window. An untagged immediate write to the owned PCSTK entry changes only
+the start address. The fixture checks the original arithmetic loop type,
+snapshot continuation, rejection of a tagged rewrite and a precise stop
+at a branch while the frame is deferred. Reentry and interrupt service
+with that frame are still open.
 Other system-register writes and their pipeline effects, FADDR/DADDR
 reads and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)

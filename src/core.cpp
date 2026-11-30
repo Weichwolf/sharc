@@ -214,7 +214,9 @@ struct LoopPipeline {
   [[nodiscard]] bool blocks_interrupt_at_setup(const Registers &registers) const noexcept {
     const auto descriptor = short_loop[detail::short_descriptor];
     const auto depth = registers.loop_address_depth;
-    if ((descriptor & detail::short_startup) == 0 || depth == 0) { return false; }
+    if (depth == 0) { return false; }
+    if ((frames[depth - 1] & detail::loop_frame_deferred) != 0) { return true; }
+    if ((descriptor & detail::short_startup) == 0) { return false; }
     const auto address = registers.loop_address_stack[depth - 1];
     constexpr unsigned termination_shift = 24;
     constexpr unsigned termination_mask = 31;
@@ -550,7 +552,11 @@ struct Core::Impl {
         state.fault = result.fault;
         break;
       case detail::NativeExit::unsupported_loop_stack:
-        result = fail(FaultReason::unsupported_feature, "invalid or exhausted hardware loop stack");
+      case detail::NativeExit::unsupported_deferred_loop:
+        result = fail(FaultReason::unsupported_feature,
+                      reason == detail::NativeExit::unsupported_deferred_loop
+                          ? "branch or endpoint fetch with a deferred arithmetic DO"
+                          : "invalid or exhausted hardware loop stack");
         result.fault.instruction = control[detail::fault_instruction];
         result.fault.instruction_bits = detail::full_instruction_bits;
         state.fault = result.fault;

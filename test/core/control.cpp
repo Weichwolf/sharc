@@ -823,6 +823,62 @@ void delayed_call_in_four_word_do() {
   }
 }
 
+void deferred_arithmetic_do_setup() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto endpoint = base - 8;
+  constexpr auto rewritten_start = endpoint - 1;
+  constexpr std::uint64_t do_eq = 0x0e0000000000;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr unsigned pcstk = 0x64;
+  constexpr auto offset = (endpoint - base) & 0xffffffU;
+  constexpr std::uint32_t call_tag = 1U << 24;
+  constexpr std::uint32_t payload = 0x95;
+  constexpr std::uint64_t raw_payload = std::uint64_t{payload} << 8;
+  const auto code = [&](std::uint32_t start) {
+    return std::array{do_eq | offset,
+                      fixture::immediate(pcstk, start),
+                      fixture::immediate(3, payload),
+                      jump | rewritten_start};
+  };
+  const auto words = code(rewritten_start);
+  fixture::Program program(words);
+  sharc::Core core(program.memory());
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  core.reset(base);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  check(fixture::completed(core.run(1), 1, 1), "backward DO setup failed");
+  const auto initial = core.registers();
+  check(initial.pc_stack_pointer == 1 && initial.pc_stack[0] == base + 1 &&
+            initial.loop_address_depth == 1 && initial.loop_address_stack[0] == endpoint,
+        "deferred DO did not retain its sequential start, endpoint and arithmetic type");
+  const auto setup = core.save();
+  check(fixture::completed(core.run(2), 2, 2), "deferred setup tail refused a register write");
+  const auto rewritten = core.state();
+  check(rewritten.registers.pc_stack[0] == rewritten_start &&
+            rewritten.registers.loop_address_stack[0] == endpoint &&
+            rewritten.registers.pe[0].data[0][3] == raw_payload,
+        "PCSTK update reclassified the deferred arithmetic frame");
+  const auto refused = core.run(1);
+  check(refused.has_fault && refused.progress.instructions == 0 &&
+            refused.fault.address == base + 3 && core.registers() == rewritten.registers,
+        "unqualified transfer consumed a deferred DO instruction or frame");
+  core.restore(setup);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == rewritten,
+        "snapshot lost the deferred setup or PCSTK rewrite");
+
+  const auto tagged_words = code(rewritten_start | call_tag);
+  fixture::Program tagged(tagged_words);
+  sharc::Core guarded(tagged.memory());
+  const auto tagged_image =
+      sharc::Core::compile(tagged.code, {.callbacks = {}, .mode1_context = 0});
+  guarded.reset(base);
+  static_cast<void>(guarded.install(tagged_image, fixture::Program::variant_id));
+  const auto tagged_result = guarded.run(2);
+  check(tagged_result.has_fault && tagged_result.progress.instructions == 1 &&
+            tagged_result.fault.address == base + 1 && guarded.registers().pc_stack[0] == base + 1,
+        "tagged PCSTK immediate changed a deferred DO frame");
+}
+
 } // namespace
 
 int main() {
@@ -844,5 +900,6 @@ int main() {
     idle_in_taken_delay_slots();
     flag_driver_latency();
     delayed_call_in_four_word_do();
+    deferred_arithmetic_do_setup();
   });
 }
