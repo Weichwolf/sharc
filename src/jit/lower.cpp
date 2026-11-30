@@ -514,8 +514,14 @@ bool writes_mode_value(const Instruction &op) {
          ((op.word >> condition_shift) & true_condition) == true_condition;
 }
 
+bool loads_mode_from_memory(const Instruction &op) {
+  if (op.type != absolute_memory_type) { return false; }
+  const auto move = memory_move(op);
+  return !move.write && move.reg == mode1_ureg;
+}
+
 bool writes_mode(const Instruction &op) {
-  return writes_mode_bits(op) || writes_mode_value(op);
+  return writes_mode_bits(op) || writes_mode_value(op) || loads_mode_from_memory(op);
 }
 
 bool mode_write_successor(const Instruction &op) {
@@ -548,7 +554,7 @@ bool dag_memory_read(const MemoryMove &move) {
 }
 
 bool unpaired_control_load(unsigned reg) {
-  return reg == lcntr_register || stack_register(reg);
+  return reg == lcntr_register || reg == mode1_ureg || stack_register(reg);
 }
 
 bool selects_packed_view(const MemoryMove &move) {
@@ -995,6 +1001,12 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
 
 void validate_memory_register(const Instruction &instruction, std::string_view identity) {
   const auto move = memory_move(instruction);
+  if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
+    reject(instruction,
+           identity,
+           FaultReason::unsupported_instruction,
+           "indexed MODE1 memory load is not lowered");
+  }
   if (data_register(move.reg) || paired_system_register(move.reg) || move.reg == px_register ||
       unpaired_control_load(move.reg) || lane_status_register(move.reg) ||
       (move.write && readable_control_register(move.reg))) {
@@ -1764,8 +1776,8 @@ private:
                            llvm::Value *y,
                            unsigned opcode);
   void instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
-  void memory_instruction(Values &values, const Instruction &op, bool partial);
-  void data_transfer(Values &values, const Instruction &op, bool partial);
+  void memory_instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  void data_transfer(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   void parallel_memory_instruction(Values &values, const Instruction &op, bool partial);
   void modify_instruction(Values &values, const Instruction &op);
   void dag_modify(
@@ -1861,6 +1873,9 @@ private:
                           unsigned lane);
   llvm::Value *load_word(llvm::Value *payload, llvm::Value *view);
   llvm::Value *high_memory_word(const MemoryOperands &operands, const MemoryRead &read);
+  llvm::Value *primary_memory_raw(const MemoryMove &move,
+                                  const MemoryOperands &operands,
+                                  const MemoryRead &read);
   void write_memory_register(Values &values, unsigned reg, llvm::Value *raw, llvm::Value *enabled);
   void memory_writeback(Values &values,
                         const MemoryMove &move,
@@ -2084,9 +2099,16 @@ private:
   llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
   void
   write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
-  void write_mode(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
+  void write_mode(const Values &values,
+                  const Instruction &op,
+                  llvm::Value *stall,
+                  bool partial,
+                  llvm::Value *replacement = nullptr);
   void finish_mode_write(Values values, std::uint32_t next, bool partial);
-  llvm::Value *updated_mode(const Instruction &op, llvm::Value *previous, std::uint32_t mask);
+  llvm::Value *updated_mode(const Instruction &op,
+                            llvm::Value *previous,
+                            std::uint32_t mask,
+                            llvm::Value *replacement);
   llvm::Value *pending_mode_write(const Values &values);
   llvm::Value *control_effect_deadline(const Values &values, llvm::Value *stall);
   llvm::Value *read_register(const Values &values, const Instruction &op, unsigned reg);
@@ -2521,11 +2543,12 @@ llvm::Value *Lowering::control_effect_deadline(const Values &values, llvm::Value
 void Lowering::write_mode(const Values &values,
                           const Instruction &op,
                           llvm::Value *stall,
-                          bool partial) {
-  const bool full = writes_mode_value(op);
+                          bool partial,
+                          llvm::Value *replacement) {
+  const bool full = writes_mode_value(op) || replacement != nullptr;
   const auto write_mask = full ? writable_mode_bits : static_cast<std::uint32_t>(op.word);
   auto *previous = load(32, mode_slot);
-  auto *updated = updated_mode(op, previous, write_mask);
+  auto *updated = updated_mode(op, previous, write_mask, replacement);
   constexpr auto unsupported =
       writable_mode_bits & ~(supported_mode_data_bits | interrupt_mode_bits);
   if (full) {
@@ -2552,15 +2575,18 @@ void Lowering::write_mode(const Values &values,
   store(updated, mode_slot);
 }
 
-llvm::Value *
-Lowering::updated_mode(const Instruction &op, llvm::Value *previous, std::uint32_t mask) {
+llvm::Value *Lowering::updated_mode(const Instruction &op,
+                                    llvm::Value *previous,
+                                    std::uint32_t mask,
+                                    llvm::Value *replacement) {
   if (op.type == system_bit_type) {
     return change_system_bits(previous, builder_.getInt32(mask), system_bit_operation(op));
   }
-  auto *replacement =
-      op.type == immediate_move_type
-          ? static_cast<llvm::Value *>(builder_.getInt32(immediate_register_value(op)))
-          : load(32, user_status_slot(register_move(op).source));
+  if (replacement == nullptr) {
+    replacement = op.type == immediate_move_type
+                      ? static_cast<llvm::Value *>(builder_.getInt32(immediate_register_value(op)))
+                      : load(32, user_status_slot(register_move(op).source));
+  }
   return builder_.CreateOr(builder_.CreateAnd(previous, builder_.getInt32(~mask)),
                            builder_.CreateAnd(replacement, builder_.getInt32(mask)));
 }
@@ -3660,7 +3686,7 @@ void Lowering::instruction(Values &values,
   }
   if (single_memory_transfer(op.type) || conditional_memory(op) ||
       op.type == parallel_memory_type) {
-    data_transfer(values, op, partial);
+    data_transfer(values, op, partial, stall);
     return;
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
@@ -3917,7 +3943,10 @@ void Lowering::resolve_memory(const Values &values,
   if (word.view == nullptr) { word.view = view; }
 }
 
-void Lowering::data_transfer(Values &values, const Instruction &op, bool partial) {
+void Lowering::data_transfer(Values &values,
+                             const Instruction &op,
+                             bool partial,
+                             llvm::Value *stall) {
   const bool program = program_data_access(op);
   if (program) {
     instruction_guard(values,
@@ -3929,13 +3958,16 @@ void Lowering::data_transfer(Values &values, const Instruction &op, bool partial
   if (op.type == parallel_memory_type) {
     parallel_memory_instruction(values, op, partial);
   } else {
-    memory_instruction(values, op, partial);
+    memory_instruction(values, op, partial, stall);
     values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
   }
   if (program) { observe_program_cache_access(); }
 }
 
-void Lowering::memory_instruction(Values &values, const Instruction &op, bool partial) {
+void Lowering::memory_instruction(Values &values,
+                                  const Instruction &op,
+                                  bool partial,
+                                  llvm::Value *stall) {
   const auto move = memory_move(op);
   auto *selected = conditional_memory(op) ? compute_condition(values, op) : nullptr;
   const auto operands = memory_operands(values, op, move, partial, selected);
@@ -3955,6 +3987,13 @@ void Lowering::memory_instruction(Values &values, const Instruction &op, bool pa
     }
   }
   const auto read = memory_transfer(values, op, move, operands);
+  if (loads_mode_from_memory(op)) {
+    auto *raw = primary_memory_raw(move, operands, read);
+    auto *word = builder_.CreateTrunc(
+        builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)), builder_.getInt32Ty());
+    write_mode(values, op, stall, partial, word);
+    return;
+  }
   if (op.compute.kind != ComputeKind::none) {
     const auto before = values;
     compute_instruction(values, before, op.compute, selected);
@@ -4488,6 +4527,20 @@ llvm::Value *Lowering::high_memory_word(const MemoryOperands &operands, const Me
   return builder_.CreateSelect(operands.forced_pair, read[1], high);
 }
 
+llvm::Value *Lowering::primary_memory_raw(const MemoryMove &move,
+                                          const MemoryOperands &operands,
+                                          const MemoryRead &read) {
+  auto *view = operands.words[0].view;
+  auto *raw = load_word(read[0], view);
+  const bool system = unpaired_control_load(move.reg) || paired_system_register(move.reg) ||
+                      lane_status_register(move.reg);
+  if (system && move.addressing == MemoryAddressing::absolute) {
+    auto *upper = load_word(high_memory_word(operands, read), view_tag(MemoryView::normal_word));
+    return builder_.CreateSelect(wide_memory_view(move, view), upper, raw);
+  }
+  return raw;
+}
+
 void Lowering::memory_writeback(Values &values,
                                 const MemoryMove &move,
                                 const MemoryOperands &operands,
@@ -4524,16 +4577,12 @@ void Lowering::memory_writeback(Values &values,
     return;
   }
   auto *view = operands.words[0].view;
-  auto *raw = load_word(read[0], view);
+  auto *raw = primary_memory_raw(move, operands, read);
   const bool unpaired = unpaired_control_load(move.reg);
   const bool system_pair =
       unpaired || paired_system_register(move.reg) || lane_status_register(move.reg);
   const bool absolute_system = system_pair && move.addressing == MemoryAddressing::absolute;
   auto *wide = wide_memory_view(move, view);
-  if (absolute_system) {
-    auto *upper = load_word(high_memory_word(operands, read), view_tag(MemoryView::normal_word));
-    raw = builder_.CreateSelect(wide, upper, raw);
-  }
   write_memory_register(values, move.reg, raw, operands.selected[0]);
   if (unpaired) {
     if (stack_register(move.reg) && !absolute_system) {

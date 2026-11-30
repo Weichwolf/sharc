@@ -88,8 +88,9 @@ arithmetic right shift. The compound Type 6a memory form remains open in VISA.
 
 MODE1 bit operations can update interrupt controls, rounding, circular
 buffer control, register banks and multiplier register selection. Immediate
-writes and unconditional USTAT transfers preserve bits outside the writable
-register and guard changes to other control fields. A changed data mode
+writes, unconditional USTAT transfers and absolute memory loads preserve
+bits outside the writable register and guard changes to other control fields.
+Type 14a loads use the same timed effect in ISA and VISA. A changed data mode
 requires a declared mode-independent successor outside live loops and delay
 slots. A native grant retires the write, preserves the pending effect and
 resumes in the matching prepared mode. Installed fixtures check bank changes,

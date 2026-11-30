@@ -1373,6 +1373,60 @@ void mode_register_moves() {
         "MODE1 restore from USTAT1 failed to select the primary bank");
 }
 
+void mode_memory_loads() {
+  constexpr std::uint32_t ram_address = 0x80420;
+  constexpr std::uint32_t ram_storage = 88;
+  constexpr std::uint32_t compact_entry = 0x120142;
+  constexpr std::uint64_t absolute_mode_load = 0x107200000000;
+  constexpr std::uint16_t compact_mode_load = 0x1072;
+  constexpr std::uint16_t compact_r2_immediate = 0x0f82;
+  constexpr unsigned int parcel_bits = 16;
+  constexpr std::uint32_t alternate_low_bank = 1U << 10;
+  constexpr std::uint32_t preserved = 1U << 29;
+  constexpr std::uint32_t result_word = 0x1327;
+  fixture::Program program(std::array{
+      absolute_mode_load | ram_address, std::uint64_t{0}, fixture::immediate(2, result_word)});
+  const std::array<std::uint16_t, 6> compact_words{
+      compact_mode_load,
+      static_cast<std::uint16_t>(ram_address >> parcel_bits),
+      static_cast<std::uint16_t>(ram_address),
+      1,
+      compact_r2_immediate,
+      result_word};
+  add_visa_code(program, compact_entry, compact_words);
+  program.code.variants.front().entries.push_back(compact_entry);
+  program.code.variants.front().layout.regions.push_back({.first = ram_address,
+                                                          .count = 1,
+                                                          .storage_id = ram_storage,
+                                                          .byte_stride = 4,
+                                                          .initialized = true});
+  std::array storage{std::byte{0}, std::byte{4}, std::byte{0}, std::byte{0x10}};
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory(ram_storage, storage));
+  (void)core.install(image, fixture::Program::variant_id);
+  for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+    const bool compact = isa == sharc::InstructionSet::visa;
+    const auto entry = compact ? compact_entry : fixture::code_address;
+    core.reset(entry, isa);
+    auto registers = core.registers();
+    registers.mode1 = preserved;
+    core.set_registers(registers);
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pc == entry + (compact ? 3U : 1U) &&
+              core.registers().mode1 == (preserved | alternate_low_bank),
+          "absolute MODE1 load lost its word, PC width or reserved bits");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(2), 2, 3) &&
+              core.registers().pe[0].data[1][2] == (result_word << 8) &&
+              core.registers().pe[0].data[0][2] == 0,
+          "memory-loaded MODE1 lost the hold or selected the wrong register bank");
+    const auto finished = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(2), 2, 3) && core.state() == finished,
+          "restoring an absolute MODE1 load lost its pending effect");
+  }
+}
+
 void visa_interrupt_return() {
   constexpr std::uint32_t foreground = 0x120114;
   constexpr std::uint32_t handler = 0x120241;
@@ -1502,6 +1556,7 @@ int main() {
     visa_immediate_shift();
     mode_data_write();
     mode_register_moves();
+    mode_memory_loads();
     visa_interrupt_return();
     visa_code_alias();
   });
