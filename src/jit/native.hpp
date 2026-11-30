@@ -83,11 +83,17 @@ inline constexpr std::size_t previous_flag_output_slot = flag_latch_slot + 1;
 inline constexpr std::size_t flag_effect_slot = previous_flag_output_slot + 1;
 inline constexpr std::size_t previous_interrupt_mode_slot = flag_effect_slot + 1;
 inline constexpr std::size_t interrupt_mode_effect_slot = previous_interrupt_mode_slot + 1;
-inline constexpr std::size_t cache_follower_slot = interrupt_mode_effect_slot + 1;
+inline constexpr std::size_t lirptl_mask_effect_slot = interrupt_mode_effect_slot + 1;
+inline constexpr std::size_t cache_follower_slot = lirptl_mask_effect_slot + 1;
 inline constexpr std::size_t register_pointer_count = cache_follower_slot + 1;
 inline constexpr std::uint32_t flag_level_mask = 0x55555555;
 inline constexpr std::uint32_t flag_direction_mask = ~flag_level_mask;
 inline constexpr std::uint32_t interrupt_mode_bits = (1U << 11) | (1U << 12);
+inline constexpr unsigned lirptl_enable_shift = 10;
+inline constexpr unsigned lirptl_pointer_shift = 20;
+inline constexpr std::uint32_t lirptl_latch_mask = (1U << lirptl_enable_shift) - 1;
+inline constexpr std::uint32_t lirptl_enable_mask = lirptl_latch_mask << lirptl_enable_shift;
+inline constexpr std::uint32_t lirptl_pointer_mask = lirptl_latch_mask << lirptl_pointer_shift;
 inline constexpr std::uint8_t owner_yield_event = 1;
 inline constexpr std::uint8_t code_write_event = 2;
 
@@ -218,7 +224,8 @@ enum class NativeExit : std::uint8_t {
   cache_flush,
   invalid_cache_follower,
   mode_transition,
-  unsupported_mode_write
+  unsupported_mode_write,
+  unsupported_lirptl_write
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

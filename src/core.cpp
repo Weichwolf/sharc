@@ -345,8 +345,6 @@ std::uint8_t pc_depth_after_pending_write(const Registers &registers,
                                    detail::pc_stack_pointer_mask);
 }
 
-constexpr unsigned lirptl_enable_shift = 10;
-constexpr unsigned lirptl_pointer_shift = 20;
 constexpr unsigned reserved_interrupt_source = 7;
 constexpr std::uint8_t p1i_source = 12;
 
@@ -388,8 +386,8 @@ InterruptLine interrupt_line(unsigned source) noexcept {
     const auto index = source < p14 ? source - p6 : (p14 - p6) + (source - p17);
     const auto bit = 1U << index;
     return {.latch = bit,
-            .enable = bit << lirptl_enable_shift,
-            .active = bit << lirptl_pointer_shift,
+            .enable = bit << detail::lirptl_enable_shift,
+            .active = bit << detail::lirptl_pointer_shift,
             .extended = true};
   }
   const auto skipped = (source >= p14 ? p14 - p6 : 0U) + (source >= cb7 ? cb7 - p17 : 0U);
@@ -398,9 +396,9 @@ InterruptLine interrupt_line(unsigned source) noexcept {
 }
 
 void clear_in_service_latches(Registers &registers) noexcept {
-  constexpr std::uint32_t extended_latch_mask = (1U << lirptl_enable_shift) - 1;
   registers.irptl &= ~registers.imaskp;
-  registers.lirptl &= ~((registers.lirptl >> lirptl_pointer_shift) & extended_latch_mask);
+  registers.lirptl &=
+      ~((registers.lirptl >> detail::lirptl_pointer_shift) & detail::lirptl_latch_mask);
 }
 
 bool saves_interrupt_status(unsigned source) noexcept {
@@ -517,6 +515,7 @@ struct Core::Impl {
     pointers[detail::flag_effect_slot] = &flag_effect.deadline;
     pointers[detail::previous_interrupt_mode_slot] = &interrupt_mode_effect.previous;
     pointers[detail::interrupt_mode_effect_slot] = &interrupt_mode_effect.deadline;
+    pointers[detail::lirptl_mask_effect_slot] = &lirptl_mask_effect;
     pointers[detail::cache_follower_slot] = &cache.forbid_program_access;
     pointers[detail::io_slot] = &memory.io;
     pointers[detail::owner_events_slot] = &owner_events;
@@ -675,6 +674,9 @@ struct Core::Impl {
         result = encoded_failure(
             control, "MODE1 write needs qualified data controls and a mode-independent successor");
         break;
+      case detail::NativeExit::unsupported_lirptl_write:
+        result = encoded_failure(control, "LIRPTL mask write overlaps interrupt activity");
+        break;
       case detail::NativeExit::invalid_cache_follower:
         result = fail(FaultReason::unsupported_feature,
                       "program data access immediately after FLUSH CACHE");
@@ -824,6 +826,7 @@ struct Core::Impl {
   std::uint64_t delayed_target{}; // Latched PC, next slot and optional loop fetch address.
   LoopPipeline loops;
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
+  std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
   std::shared_ptr<const NativeImage::Impl> installed;
   bool has_visa{};
@@ -846,6 +849,7 @@ struct Snapshot::Impl {
   std::uint64_t delayed_target{};
   LoopPipeline loops;
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
+  std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
   std::vector<InterruptFrame> interrupt_frames;
 };
@@ -1123,7 +1127,8 @@ bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
   const bool live_visa_loop = state.instruction_set == InstructionSet::visa &&
                               (registers.loop_address_depth != 0 || impl_->loops.active());
   if (impl_->executing || !impl_->installed || state.has_fault || live_visa_loop ||
-      (registers.mode2 & timer_enable) != 0 || impl_->delayed_target != 0 ||
+      sample < impl_->lirptl_mask_effect || (registers.mode2 & timer_enable) != 0 ||
+      impl_->delayed_target != 0 ||
       impl_->loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
       state.progress.base_cycles < impl_->loops.interrupt_deadline || impl_->transfer ||
       request.source < first_maskable || request.source == reserved_interrupt_source ||
@@ -1239,6 +1244,7 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   impl_->interrupt_latch_effect = {};
   impl_->flag_effect = {};
   impl_->interrupt_mode_effect = {};
+  impl_->lirptl_mask_effect = 0;
   impl_->cache = {};
 
   state.instruction_set = instruction_set;
@@ -1307,6 +1313,9 @@ void Core::set_registers(const Registers &registers) {
   impl_->interrupt_latch_effect.clear_if(new_entry || registers.irptl != old.irptl);
   impl_->flag_effect.clear_if(new_entry || flag_drivers(registers) != flag_drivers(old));
   impl_->interrupt_mode_effect.clear_if(new_entry || registers.mode1 != old.mode1);
+  if (new_entry || ((registers.lirptl ^ old.lirptl) & detail::lirptl_enable_mask) != 0) {
+    impl_->lirptl_mask_effect = 0;
+  }
   impl_->state.registers = registers;
 }
 
@@ -1339,6 +1348,7 @@ Snapshot Core::save() const {
                      .interrupt_latch_effect = impl_->interrupt_latch_effect,
                      .flag_effect = impl_->flag_effect,
                      .interrupt_mode_effect = impl_->interrupt_mode_effect,
+                     .lirptl_mask_effect = impl_->lirptl_mask_effect,
                      .cache = impl_->cache,
                      .interrupt_frames = impl_->interrupt_frames});
   return snapshot;
@@ -1362,6 +1372,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->interrupt_latch_effect = restored.interrupt_latch_effect;
   impl_->flag_effect = restored.flag_effect;
   impl_->interrupt_mode_effect = restored.interrupt_mode_effect;
+  impl_->lirptl_mask_effect = restored.lirptl_mask_effect;
   impl_->cache = restored.cache;
   impl_->interrupt_frames = std::move(restored.interrupt_frames);
   impl_->refresh_interrupt_frame();

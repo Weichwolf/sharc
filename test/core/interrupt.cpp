@@ -79,6 +79,63 @@ void irq_mode_bit_write(sharc::ExecutionMode mode) {
         "unchanged MODE1 write skipped its Decode hold");
 }
 
+void lirptl_mask_write(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t set = 0x140d00000000 | p6_enable;
+  constexpr std::uint64_t clear = 0x142d00000000 | p6_enable;
+  constexpr std::uint64_t toggle = 0x144d00000000 | p6_enable;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint32_t reserved = 1U << 30;
+  fixture::Program program(std::array{set, nop, clear, nop, toggle, nop, idle});
+  program.add_span(irq2.vector, std::array{rti});
+  program.add_span(p6.vector, std::array{rti});
+  program.code.variants.front().interrupt_vectors = {irq2, p6};
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(image, fixture::Program::variant_id);
+  const auto reset = [&core] {
+    core.reset(base);
+    auto registers = core.registers();
+    registers.mode1 = interrupt_enable;
+    registers.imask |= irq2_mask;
+    registers.lirptl = reserved;
+    core.set_registers(registers);
+  };
+  reset();
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().lirptl == (reserved | p6_enable),
+        "BIT SET did not commit the LIRPTL mask read view");
+  core.latch_interrupt(p6.source);
+  check(core.interrupt_latched(p6.source) && !core.interrupt_ready(p6) &&
+            !core.interrupt_ready(irq2),
+        "LIRPTL effect clock permitted service or dropped a newly latched interrupt");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.interrupt_ready(p6),
+        "LIRPTL mask did not settle after one processor clock");
+  const auto settled = core.state();
+  core.restore(pending);
+  check(!core.interrupt_ready(p6) && fixture::completed(core.run(1), 1, 1) &&
+            core.state() == settled,
+        "snapshot failed to retain the pending LIRPTL effect");
+  core.interrupt(p6);
+  check(fixture::completed(core.run(1), 1, 4) && !core.interrupt_latched(p6.source) &&
+            core.registers().lirptl == (reserved | p6_enable),
+        "extended IRQ return did not preserve the raw mask");
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().lirptl == reserved &&
+            !core.interrupt_ready(p6),
+        "BIT CLR did not settle the LIRPTL mask without modifying reserved fields");
+  check(fixture::completed(core.run(2), 2, 2) && core.interrupt_ready(p6),
+        "BIT TGL did not settle the enabled mask");
+
+  for (const auto request : {irq2, p6}) {
+    reset();
+    core.latch_interrupt(request.source);
+    const auto before = core.registers();
+    const auto result = core.run(1);
+    check(result.has_fault && result.fault.instruction == set &&
+              result.progress == sharc::Progress{} && core.registers() == before,
+          "LIRPTL mask write during pending service did not refuse atomically");
+  }
+}
+
 void irq_mask_write(sharc::ExecutionMode mode) {
   constexpr unsigned imask = 0x7b;
   constexpr std::uint32_t reserved = 1U << 7;
@@ -775,6 +832,7 @@ int main() {
       irq_mode_bit_write(mode);
       irq_control_bits(mode);
       irq_mask_write(mode);
+      lirptl_mask_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);
       irq_in_counted_loop(mode);

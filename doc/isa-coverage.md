@@ -96,6 +96,14 @@ resumes in the matching prepared mode. Installed fixtures check bank changes,
 reserved bits, exact clock bounds and snapshot replay, including a refused
 write before a mode-dependent successor. Other MODE1 mutations remain open.
 
+LIRPTL BIT SET, CLR and TGL update the ten source masks while preserving
+latches, service pointers and reserved bits. With IRPTEN enabled, the write
+requires clear interrupt latches and service pointers in both banks. A
+request arriving during the one-clock effect interval stays latched and
+waits for recognition. Synthetic tests cover readback, exact retirement,
+snapshot replay, receipt during the interval and atomic refusal for earlier
+requests. Other LIRPTL write forms and programmable pointer latency remain open.
+
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode
 or compile. Artifacts include bitcode and mode-unit metadata, a compiler/input
