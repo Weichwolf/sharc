@@ -60,8 +60,11 @@ void verify_visa_format(const Format &item, const std::string &name) {
   constexpr unsigned counted_type = 12;
   const auto visa =
       fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits));
+  constexpr unsigned opcode_shift = 40;
+  const bool standalone_shift =
+      item.type == immediate_shift_type && (item.word >> opcode_shift) == 2;
   const bool shared = item.type == direct_type || item.type == absolute_memory_type ||
-                      item.type == immediate_move_type;
+                      item.type == immediate_move_type || standalone_shift;
   const bool compact_move = item.bits == wide_width &&
                             (item.type == immediate_move_type || item.type == register_move_type);
   if (item.type == nop_type || item.type == compute_type || (item.bits == full_width && shared) ||

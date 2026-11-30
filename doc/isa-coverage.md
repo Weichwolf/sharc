@@ -81,6 +81,10 @@ unconditional compute path with two- and one-parcel PC steps respectively
 (Programming Reference rev. 2.4, 9-10, 10-6 and 12-12). All sixteen Type 2c
 operations prepare. The installed-image fixture verifies compact bitwise
 results and lane selection in both SISD and SIMD.
+The uncompressed Type 6a standalone immediate shifter uses the same operand
+validation and arithmetic as classic ISA. An installed VISA image checks
+its three-parcel step, mixed-width successor, logical left shift and signed
+arithmetic right shift. The compound Type 6a memory form remains open in VISA.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode

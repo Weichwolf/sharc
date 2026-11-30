@@ -1126,6 +1126,7 @@ bool visa_classic_lowering(const Instruction &op) {
   }
   return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
          op.type == absolute_memory_type || op.type == immediate_move_type ||
+         (op.type == immediate_shift_type && !conditional_memory(op)) ||
          op.type == system_bit_type || op.type == nop_type;
 }
 

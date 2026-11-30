@@ -1253,6 +1253,43 @@ void visa_compact_compute() {
   }
 }
 
+void visa_immediate_shift() {
+  constexpr std::uint32_t visa = 0x120300;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 7> words{
+      0x023e,
+      0,
+      0x0532, // R3 = LSHIFT R2 BY 5.
+      0x0001, // Compact NOP.
+      0x023e,
+      1,
+      0xfc42 // R4 = ASHIFT R2 BY -4.
+  };
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, words);
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  core.reset(fixture::code_address);
+  auto registers = core.registers();
+  constexpr std::uint64_t input = 0x8123456700;
+  registers.pe[0].data[0][2] = input;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+        "failed to enter the uncompressed VISA shifts");
+  constexpr std::uint64_t shifted_left = 0x2468ace000;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3 &&
+            core.registers().pe[0].data[0][3] == shifted_left,
+        "VISA Type 6a LSHIFT did not retire three parcels or lost the shifted bits");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 4,
+        "compact successor did not retire immediately after the uncompressed shift");
+  constexpr std::uint64_t shifted_right = 0xf812345600;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + words.size() &&
+            core.registers().pe[0].data[0][2] == input &&
+            core.registers().pe[0].data[0][4] == shifted_right,
+        "VISA Type 6a ASHIFT lost the negative immediate, sign, or source");
+}
+
 void visa_interrupt_return() {
   constexpr std::uint32_t foreground = 0x120114;
   constexpr std::uint32_t handler = 0x120241;
@@ -1379,6 +1416,7 @@ int main() {
     visa_control_flow();
     visa_compact_register_moves();
     visa_compact_compute();
+    visa_immediate_shift();
     visa_interrupt_return();
     visa_code_alias();
   });
