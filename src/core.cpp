@@ -390,6 +390,16 @@ struct RegisterEffect {
   }
 };
 
+struct CacheControl {
+  std::uint64_t invalidate_at{};
+  std::uint8_t forbid_program_access{};
+  bool may_contain_entries{};
+
+  [[nodiscard]] bool needs_step(std::uint64_t now) const {
+    return forbid_program_access != 0 || invalidate_at > now;
+  }
+};
+
 std::uint32_t flag_drivers(const Registers &registers) noexcept {
   return (registers.flags & detail::flag_direction_mask) | registers.flag_latches;
 }
@@ -466,6 +476,7 @@ struct Core::Impl {
     pointers[detail::flag_effect_slot] = &flag_effect.deadline;
     pointers[detail::previous_interrupt_mode_slot] = &interrupt_mode_effect.previous;
     pointers[detail::interrupt_mode_effect_slot] = &interrupt_mode_effect.deadline;
+    pointers[detail::cache_follower_slot] = &cache.forbid_program_access;
     pointers[detail::io_slot] = &memory.io;
     pointers[detail::owner_events_slot] = &owner_events;
     pointers[detail::code_owner_slot] = this;
@@ -616,6 +627,13 @@ struct Core::Impl {
         result.fault.instruction_bits = detail::full_instruction_bits;
         state.fault = result.fault;
         break;
+      case detail::NativeExit::invalid_cache_follower:
+        result = fail(FaultReason::unsupported_feature,
+                      "program data access immediately after FLUSH CACHE");
+        result.fault.instruction = control[detail::fault_instruction];
+        result.fault.instruction_bits = detail::full_instruction_bits;
+        state.fault = result.fault;
+        break;
       case detail::NativeExit::undeclared:
         result = fail(FaultReason::undeclared_entry, "execution reached an undeclared instruction");
         break;
@@ -705,11 +723,13 @@ struct Core::Impl {
     return {.progress = progress, .execution = state.execution, .has_fault = false, .fault = {}};
   }
 
-  [[nodiscard]] bool continue_after(detail::NativeExit reason);
+  [[nodiscard]] bool
+  continue_after(detail::NativeExit reason, bool cache_step = false, Progress retired = {});
   void enter_idle();
   void refresh_interrupt_frame() noexcept;
   void return_from_interrupt();
   void observe_pipeline(Progress retired);
+  void observe_cache(const detail::ControlWords &control, Progress retired);
   RunResult host_failure(Progress progress);
   bool enter(std::size_t index, detail::ControlWords &control);
 
@@ -726,6 +746,7 @@ struct Core::Impl {
   std::uint64_t delayed_target{}; // Latched PC, next slot and optional loop fetch address.
   LoopPipeline loops;
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
+  CacheControl cache;
   std::shared_ptr<const NativeImage::Impl> installed;
   std::uint32_t variant{};
   std::optional<Resume> resume;
@@ -746,6 +767,7 @@ struct Snapshot::Impl {
   std::uint64_t delayed_target{};
   LoopPipeline loops;
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
+  CacheControl cache;
   std::vector<InterruptFrame> interrupt_frames;
 };
 
@@ -1069,6 +1091,7 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   impl_->interrupt_latch_effect = {};
   impl_->flag_effect = {};
   impl_->interrupt_mode_effect = {};
+  impl_->cache = {};
 
   state.instruction_set = instruction_set;
   state.execution = ExecutionState::stopped;
@@ -1143,6 +1166,14 @@ const State &Core::state() const noexcept {
   return impl_->state;
 }
 
+InstructionCacheState Core::instruction_cache() const noexcept {
+  const auto &cache = impl_->cache;
+  const auto now = impl_->state.progress.base_cycles;
+  const bool settled = cache.invalidate_at != 0 && cache.invalidate_at <= now;
+  return {.known_empty = settled || !cache.may_contain_entries,
+          .invalidation_pending = cache.invalidate_at > now};
+}
+
 Snapshot Core::save() const {
   impl_->stopped_owner();
   Snapshot snapshot;
@@ -1160,6 +1191,7 @@ Snapshot Core::save() const {
                      .interrupt_latch_effect = impl_->interrupt_latch_effect,
                      .flag_effect = impl_->flag_effect,
                      .interrupt_mode_effect = impl_->interrupt_mode_effect,
+                     .cache = impl_->cache,
                      .interrupt_frames = impl_->interrupt_frames});
   return snapshot;
 }
@@ -1182,6 +1214,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->interrupt_latch_effect = restored.interrupt_latch_effect;
   impl_->flag_effect = restored.flag_effect;
   impl_->interrupt_mode_effect = restored.interrupt_mode_effect;
+  impl_->cache = restored.cache;
   impl_->interrupt_frames = std::move(restored.interrupt_frames);
   impl_->refresh_interrupt_frame();
 }
@@ -1254,8 +1287,10 @@ void Core::Impl::enter_idle() {
   state.execution = ExecutionState::sleeping;
 }
 
-bool Core::Impl::continue_after(detail::NativeExit reason) {
+bool Core::Impl::continue_after(detail::NativeExit reason, bool cache_step, Progress retired) {
   switch (reason) {
+    case detail::NativeExit::bound: return cache_step && retired.instructions != 0;
+    case detail::NativeExit::cache_flush: return true;
     case detail::NativeExit::interrupt_return:
       interrupt_line(interrupt_frames.back().source).set_service(state.registers, false);
       [[fallthrough]];
@@ -1375,6 +1410,7 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
   const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
   switch (reason) {
     case detail::NativeExit::bound:
+    case detail::NativeExit::cache_flush:
     case detail::NativeExit::undeclared:
     case detail::NativeExit::indirect:
     case detail::NativeExit::returned:
@@ -1385,6 +1421,21 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
     default: break;
   }
   return native_failure(control, progress);
+}
+
+void Core::Impl::observe_cache(const detail::ControlWords &control, Progress retired) {
+  if (retired.instructions != 0) { cache.forbid_program_access = 0; }
+  const auto now = state.progress.base_cycles;
+  if (cache.invalidate_at != 0 && cache.invalidate_at <= now) {
+    cache.may_contain_entries = false;
+    cache.invalidate_at = 0;
+  }
+  cache.may_contain_entries |= control[detail::cache_possible_fill] != 0;
+  const auto latency = control[detail::cache_flush_latency];
+  if (latency != 0) {
+    cache.invalidate_at = now + std::min(latency, std::numeric_limits<std::uint64_t>::max() - now);
+    cache.forbid_program_access = 1;
+  }
 }
 
 RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) {
@@ -1413,7 +1464,8 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
     const auto index = prepared_unit();
     if (!index) { return failure(FaultReason::unsupported_feature, "no prepared MODE1 context"); }
     detail::ControlWords control{};
-    control[detail::instruction_budget] = instructions - progress.instructions;
+    const bool cache_step = cache.needs_step(state.progress.base_cycles);
+    control[detail::instruction_budget] = cache_step ? 1 : instructions - progress.instructions;
     control[detail::cycle_budget] = cycle_budget;
     state.execution = ExecutionState::running;
     if (!enter(*index, control)) { return host_failure(progress); }
@@ -1424,14 +1476,15 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
     progress.base_cycles += retired.base_cycles;
     state.progress.instructions += retired.instructions;
     state.progress.base_cycles += retired.base_cycles;
+    observe_cache(control, retired);
     resume = Resume{.identity = image.identity,
                     .variant = variant,
                     .address = state.registers.pc,
                     .entry = static_cast<std::uint32_t>(control[detail::resume_entry])};
     if (const auto result = native_stop(control, progress)) { return *result; }
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
-    if (!continue_after(reason) || owner_events != 0 || progress.instructions == instructions ||
-        progress.base_cycles >= cycles) {
+    if (!continue_after(reason, cache_step, retired) || owner_events != 0 ||
+        progress.instructions == instructions || progress.base_cycles >= cycles) {
       break;
     }
   }

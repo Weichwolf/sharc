@@ -90,6 +90,12 @@ struct Progress {
   bool operator==(const Progress &) const = default;
 };
 
+struct InstructionCacheState {
+  bool known_empty{};
+  bool invalidation_pending{};
+  bool operator==(const InstructionCacheState &) const = default;
+};
+
 struct Fault {
   FaultReason reason{FaultReason::unprepared};
   std::string identity;
@@ -276,6 +282,7 @@ public:
   void request_yield() noexcept;
   // Effective FLAGS outputs. Odd bits enable the drivers, even bits are driven high.
   [[nodiscard]] std::uint32_t flag_outputs() const noexcept;
+  [[nodiscard]] InstructionCacheState instruction_cache() const noexcept;
   [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
   // Sample a maskable interrupt event at an owner boundary.
   void latch_interrupt(std::uint8_t source);

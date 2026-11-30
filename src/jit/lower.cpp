@@ -143,9 +143,11 @@ constexpr unsigned register_move_type = 5;
 constexpr unsigned register_modify_type = 7;
 constexpr unsigned immediate_move_type = 17;
 constexpr unsigned system_bit_type = 18;
+constexpr unsigned stack_cache_type = 20;
 constexpr unsigned nop_type = 21;
 constexpr unsigned idle_type = 22;
 constexpr std::uint64_t idle_word = std::uint64_t{1} << 39;
+constexpr std::uint64_t flush_cache_word = 0x170200000000;
 constexpr unsigned direct_branch_type = 8;
 constexpr unsigned computed_branch_type = 9;
 constexpr unsigned return_branch_type = 11;
@@ -555,6 +557,15 @@ bool branch(const Instruction &op) {
 
 bool idle(const Instruction &op) {
   return op.type == idle_type && op.word == idle_word;
+}
+
+bool flush_cache(const Instruction &op) {
+  return op.type == stack_cache_type && op.word == flush_cache_word;
+}
+
+bool program_data_access(const Instruction &op) {
+  return std::ranges::any_of(
+      memory_moves(op), [](const MemoryMove &move) { return move.space == MemorySpace::program; });
 }
 
 bool interrupt_return(const Instruction &op) {
@@ -1081,7 +1092,10 @@ void validate(const Instruction &instruction, std::string_view identity) {
            FaultReason::unsupported_instruction,
            "VISA native pipeline lowering is not implemented");
   }
-  if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction)) { return; }
+  if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction) ||
+      flush_cache(instruction)) {
+    return;
+  }
   if (instruction.type == index_modify_type) { return; }
   if (instruction.type == register_modify_type) {
     validate_register_modify(instruction, identity);
@@ -1654,6 +1668,7 @@ private:
                            unsigned opcode);
   void instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   void memory_instruction(Values &values, const Instruction &op, bool partial);
+  void data_transfer(Values &values, const Instruction &op, bool partial);
   void parallel_memory_instruction(Values &values, const Instruction &op, bool partial);
   void modify_instruction(Values &values, const Instruction &op);
   void dag_modify(
@@ -1756,6 +1771,7 @@ private:
                         const MemoryRead &read);
   void finish(Values values, std::uint32_t next, bool partial);
   void finish_instruction(Values values, const Instruction &op, std::uint32_t next, bool partial);
+  void observe_program_cache_access();
   void readmit(const Values &values, std::uint32_t next);
   void credit(Values &values, llvm::Value *count, llvm::Value *cycles, bool partial);
   void block_interrupt_after_loop_sample(const Values &values, llvm::Value *clocks = nullptr);
@@ -3502,13 +3518,9 @@ void Lowering::instruction(Values &values,
     values[hazard_value] = builder_.getIntN(hazard_bits, 0);
     return;
   }
-  if (single_memory_transfer(op.type) || conditional_memory(op)) {
-    memory_instruction(values, op, partial);
-    values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
-    return;
-  }
-  if (op.type == parallel_memory_type) {
-    parallel_memory_instruction(values, op, partial);
+  if (single_memory_transfer(op.type) || conditional_memory(op) ||
+      op.type == parallel_memory_type) {
+    data_transfer(values, op, partial);
     return;
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
@@ -3759,6 +3771,24 @@ void Lowering::resolve_memory(const Values &values,
   word.host = resolved_phi(hosts);
   auto *view = resolved_phi(views);
   if (word.view == nullptr) { word.view = view; }
+}
+
+void Lowering::data_transfer(Values &values, const Instruction &op, bool partial) {
+  const bool program = program_data_access(op);
+  if (program) {
+    instruction_guard(values,
+                      op,
+                      builder_.CreateIsNull(load(8, cache_follower_slot)),
+                      partial,
+                      NativeExit::invalid_cache_follower);
+  }
+  if (op.type == parallel_memory_type) {
+    parallel_memory_instruction(values, op, partial);
+  } else {
+    memory_instruction(values, op, partial);
+    values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
+  }
+  if (program) { observe_program_cache_access(); }
 }
 
 void Lowering::memory_instruction(Values &values, const Instruction &op, bool partial) {
@@ -7022,11 +7052,33 @@ void Lowering::finish_instruction(Values values,
                                   const Instruction &op,
                                   std::uint32_t next,
                                   bool partial) {
-  if (idle(op)) {
+  if (flush_cache(op)) {
+    // The classic internal SRAM window uses one effect clock.
+    constexpr std::uint32_t internal_first = 0x80000;
+    constexpr std::uint32_t internal_end = 0x100000;
+    const bool internal = op.address >= internal_first && op.address < internal_end;
+    auto *latency = builder_.CreateGEP(builder_.getInt64Ty(),
+                                       function_->getArg(unit_controls),
+                                       builder_.getInt64(cache_flush_latency));
+    builder_.CreateStore(builder_.getInt64(internal ? 1 : 2), latency);
+    exit(values, builder_.getInt32(next), NativeExit::cache_flush);
+  } else if (idle(op)) {
     exit(values, builder_.getInt32(next), NativeExit::sleeping);
   } else {
     finish(values, next, partial);
   }
+}
+
+void Lowering::observe_program_cache_access() {
+  constexpr std::uint32_t disable = 1U << 4;
+  constexpr std::uint32_t freeze = 1U << 19;
+  auto *mode2 = builder_.CreateAnd(load(32, mode2_slot), builder_.getInt32(disable | freeze));
+  auto *possible = builder_.CreateZExt(builder_.CreateIsNull(mode2), builder_.getInt64Ty());
+  auto *marker = builder_.CreateGEP(builder_.getInt64Ty(),
+                                    function_->getArg(unit_controls),
+                                    builder_.getInt64(cache_possible_fill));
+  auto *before = builder_.CreateLoad(builder_.getInt64Ty(), marker);
+  builder_.CreateStore(builder_.CreateOr(before, possible), marker);
 }
 
 void Lowering::finish(Values values, std::uint32_t next, bool partial) {
@@ -7548,6 +7600,7 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flags(op) || writes_interrupt_mode(op)) { timed_control_writes_.insert(op.address); }
+    if (flush_cache(op)) { timed_control_writes_.insert(op.address); }
     unsigned control{};
     if (writes_interrupt_bits(op)) {
       control = system_bit_register(op);
@@ -7847,6 +7900,12 @@ void validate_delay_slots(const InstructionMap &code, std::string_view identity)
       const auto &instruction = *slot->second;
       if (loop_setup(instruction)) {
         reject(instruction, identity, FaultReason::unsupported_instruction, "DO in a delay slot");
+      }
+      if (flush_cache(instruction)) {
+        reject(instruction,
+               identity,
+               FaultReason::unsupported_instruction,
+               "FLUSH CACHE in a delay slot is not lowered");
       }
       if (branch(instruction) && (i != 1 || !complementary_jumps(op, instruction))) {
         reject(instruction, identity, FaultReason::invalid_encoding, "branch in a delay slot");

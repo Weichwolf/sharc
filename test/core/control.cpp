@@ -879,6 +879,73 @@ void deferred_arithmetic_do_setup() {
         "tagged PCSTK immediate changed a deferred DO frame");
 }
 
+constexpr std::uint32_t cache_pm_word = 0x94000;
+constexpr std::uint64_t pm_load = 0x120000000000 | cache_pm_word;
+constexpr std::uint64_t cache_flush = 0x170200000000;
+
+fixture::Program cache_program(std::span<const std::uint64_t> words, std::uint32_t base) {
+  fixture::Program program(words, base);
+  program.code.variants.front().layout.regions.push_back(
+      {.space = sharc::MemorySpace::program,
+       .first = cache_pm_word,
+       .count = 1,
+       .storage_id = fixture::Program::storage_id,
+       .byte_stride = fixture::Program::word_bytes,
+       .writable = false,
+       .initialized = true});
+  return program;
+}
+
+void cache_invalidation() {
+  constexpr std::uint32_t internal = 0x88000;
+  constexpr std::uint32_t external = 0x200000;
+  constexpr std::uint64_t nop = 0;
+  const std::array words{pm_load, cache_flush, nop, nop, pm_load};
+  for (const auto base : {internal, external}) {
+    auto program = cache_program(words, base);
+    const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+    sharc::Core core(program.memory());
+    core.reset(base);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    check(core.instruction_cache().known_empty, "reset did not invalidate the cache");
+    check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+          "program-memory access hid possible cache contents");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.instruction_cache() ==
+                  sharc::InstructionCacheState{.known_empty = false, .invalidation_pending = true},
+          "FLUSH CACHE effect appeared before the next processor clock");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.instruction_cache().known_empty == (base == internal) &&
+              core.instruction_cache().invalidation_pending == (base == external),
+          "cache invalidation did not distinguish internal and external clocks");
+    check(fixture::completed(core.run(1), 1, 1) && core.instruction_cache().known_empty,
+          "cache invalidation did not settle after the external effect clock");
+    const auto settled = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(2), 2, 2) && core.state() == settled &&
+              core.instruction_cache().known_empty,
+          "cache deadline changed across snapshot restore or native grant sizes");
+    check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+          "program data after FLUSH CACHE did not affect cache knowledge");
+  }
+}
+
+void cache_rejects_program_follower() {
+  const auto base = fixture::code_address;
+  const std::array words{pm_load, cache_flush, pm_load};
+  auto program = cache_program(words, base);
+  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  sharc::Core core(program.memory());
+  core.reset(base);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  const auto result = core.run(3);
+  check(result.has_fault && result.fault.address == base + 2 &&
+            result.progress == sharc::Progress{.instructions = 2, .base_cycles = 2} &&
+            core.instruction_cache().invalidation_pending && !core.instruction_cache().known_empty,
+        "a PM follower retired or changed the flush before the refused access");
+}
+
 } // namespace
 
 int main() {
@@ -901,5 +968,7 @@ int main() {
     flag_driver_latency();
     delayed_call_in_four_word_do();
     deferred_arithmetic_do_setup();
+    cache_invalidation();
+    cache_rejects_program_follower();
   });
 }

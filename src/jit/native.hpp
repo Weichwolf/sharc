@@ -83,7 +83,8 @@ inline constexpr std::size_t previous_flag_output_slot = flag_latch_slot + 1;
 inline constexpr std::size_t flag_effect_slot = previous_flag_output_slot + 1;
 inline constexpr std::size_t previous_interrupt_mode_slot = flag_effect_slot + 1;
 inline constexpr std::size_t interrupt_mode_effect_slot = previous_interrupt_mode_slot + 1;
-inline constexpr std::size_t register_pointer_count = interrupt_mode_effect_slot + 1;
+inline constexpr std::size_t cache_follower_slot = interrupt_mode_effect_slot + 1;
+inline constexpr std::size_t register_pointer_count = cache_follower_slot + 1;
 inline constexpr std::uint32_t flag_level_mask = 0x55555555;
 inline constexpr std::uint32_t flag_direction_mask = ~flag_level_mask;
 inline constexpr std::uint32_t interrupt_mode_bits = (1U << 11) | (1U << 12);
@@ -182,6 +183,8 @@ enum ControlSlot : std::uint8_t {
   fault_instruction,
   resume_entry,
   io_word,
+  cache_flush_latency,
+  cache_possible_fill,
   control_count
 };
 enum class NativeExit : std::uint8_t {
@@ -210,7 +213,9 @@ enum class NativeExit : std::uint8_t {
   unsupported_pm_loop_counter_write,
   unsupported_loop_address_write,
   unsupported_flag_write,
-  unsupported_deferred_loop
+  unsupported_deferred_loop,
+  cache_flush,
+  invalid_cache_follower
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

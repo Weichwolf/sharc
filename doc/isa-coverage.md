@@ -127,6 +127,14 @@ latching (PRM 2.4, Tables A-11 and A-12). Installed-image tests cover consecutiv
 writes, unrelated interrupt sources, cycle and instruction budgets, snapshot
 replay, and in-service latch suppression in both numerical modes.
 
+Standalone classic Type 20a FLUSH CACHE invalidates the tracked cache after
+one processor clock from internal RAM or two from external memory. The
+next retired instruction cannot use the program data bus. Snapshots retain
+both the effect deadline and the follower restriction. A PM data access
+can make entry validity unknown until the next flush. Cache tags and
+conflict-dependent fetch timing, combined stack operations and the delay-slot
+forms remain open.
+
 Single fixed multiplier computations include register and MR destinations,
 integer and fractional signedness combinations, MAC, MSUB, convergent rounding,
 saturation, clear, and MR0/MR1/MR2 transfers. Native code carries both logical
