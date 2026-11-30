@@ -25,6 +25,60 @@ constexpr std::uint64_t after_inner_return = 18;
 constexpr std::uint64_t after_outer_return = 22;
 constexpr std::uint64_t asleep = 24;
 
+void irq_mode_bit_write(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t set = 0x140200000000;
+  constexpr std::uint64_t clear = 0x142200000000;
+  constexpr std::uint64_t toggle = 0x144200000000;
+  const std::array main{std::uint64_t{0},
+                        set | interrupt_enable,
+                        clear | interrupt_enable,
+                        std::uint64_t{0},
+                        toggle | nesting_enable,
+                        std::uint64_t{0},
+                        idle};
+  const std::array handler{rti};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, handler);
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.imask |= irq2_mask;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().mode1 == interrupt_enable &&
+            !core.interrupt_ready(irq2),
+        "MODE1 enable affected IRQ admission before its Decode hold");
+  const auto pending_enable = core.save();
+  check(fixture::completed(core.run_until(3), 1, 2) && core.registers().mode1 == 0 &&
+            core.interrupt_ready(irq2),
+        "consecutive MODE1 writes lost the hold or delayed interrupt admission");
+  const auto pending_clear = core.save();
+  check(fixture::completed(core.run(1), 1, 2) && !core.interrupt_ready(irq2),
+        "MODE1 clear failed to take effect after its Decode hold");
+  const auto settled = core.state();
+  check(fixture::completed(core.run(2), 2, 3) && core.registers().mode1 == nesting_enable &&
+            !core.interrupt_ready(irq2),
+        "MODE1 nesting toggle changed IRPTEN or omitted its Decode hold");
+  core.restore(pending_enable);
+  check(!core.interrupt_ready(irq2) && fixture::completed(core.run(2), 2, 4) &&
+            !core.interrupt_ready(irq2) && core.state() == settled,
+        "snapshot lost the pending MODE1 enable or follower hold");
+  core.restore(pending_clear);
+  core.interrupt(irq2);
+  check(fixture::completed(core.run(1), 1, 4) && !core.interrupt_ready(irq2),
+        "MODE1 hold survived interrupt entry or dropped the visible IRQ mode");
+
+  core.reset(base);
+  registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  registers.imask |= irq2_mask;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(3), 3, 4) && core.interrupt_ready(irq2),
+        "unchanged MODE1 write skipped its Decode hold");
+}
+
 void irq_mask_write(sharc::ExecutionMode mode) {
   constexpr unsigned imask = 0x7b;
   constexpr std::uint32_t reserved = 1U << 7;
@@ -659,6 +713,7 @@ void irq_shadow_after_call_refill() {
 int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
+      irq_mode_bit_write(mode);
       irq_mask_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);

@@ -131,6 +131,7 @@ constexpr auto lcntr_register = static_cast<unsigned>(ControlRegister::lcntr);
 constexpr auto interrupt_latch_ureg = static_cast<unsigned>(ControlRegister::irptl);
 constexpr auto interrupt_mask_ureg = static_cast<unsigned>(ControlRegister::imask);
 constexpr auto flags_ureg = static_cast<unsigned>(ControlRegister::flags);
+constexpr auto mode1_ureg = static_cast<unsigned>(ControlRegister::mode1);
 constexpr unsigned ureg_mask = 127, byte_mask = 255;
 constexpr unsigned history_older_mask = 0xff00;
 constexpr unsigned history_loop_setup = 1U << 16;
@@ -486,6 +487,12 @@ unsigned system_bit_register(const Instruction &op) {
 bool writes_flags(const Instruction &op) {
   return op.type == system_bit_type && system_bit_register(op) == flags_ureg &&
          !tests_system_bits(system_bit_operation(op));
+}
+
+bool writes_interrupt_mode(const Instruction &op) {
+  return op.type == system_bit_type && system_bit_register(op) == mode1_ureg &&
+         !tests_system_bits(system_bit_operation(op)) &&
+         (static_cast<std::uint32_t>(op.word) & ~interrupt_mode_bits) == 0;
 }
 
 unsigned dag_number(unsigned reg) {
@@ -958,6 +965,7 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
     reject(op, identity, FaultReason::invalid_encoding, "reserved system bit operation or SREG");
   }
   const auto reg = system_bit_register(op);
+  if (writes_interrupt_mode(op)) { return; }
   if (writes_flags(op)) {
     const auto mask = static_cast<std::uint32_t>(op.word);
     const auto levels = mask & flag_level_mask;
@@ -1378,10 +1386,11 @@ void finalize_debug(llvm::Module &module, llvm::DIBuilder &debug) {
   debug.finalize();
 }
 
-struct StackWrites {
+struct PipelineWrites {
   bool pointer{};
   bool loop_counter{};
   bool loop_address{};
+  bool interrupt_mode{};
 };
 
 class Lowering {
@@ -1396,19 +1405,20 @@ public:
            std::vector<Instruction> instructions,
            const NativeUnit &unit,
            const LoopPlan &loops,
-           StackWrites stack_writes)
+           PipelineWrites writes)
       : module_(module),
         memory_mode_(options.memory_mode),
         execution_mode_(options.mode),
         code_transitions_(code_transitions),
-        stack_pointer_effects_(stack_writes.pointer),
-        loop_counter_writes_(stack_writes.loop_counter),
-        loop_address_writes_(stack_writes.loop_address &&
+        stack_pointer_effects_(writes.pointer),
+        loop_counter_writes_(writes.loop_counter),
+        loop_address_writes_(writes.loop_address &&
                              std::ranges::any_of(loops.shapes,
                                                  [](const auto &entry) {
                                                    return entry.second.counted() &&
                                                           !entry.second.short_body();
                                                  })),
+        tracks_interrupt_mode_(writes.interrupt_mode),
         abi_(abi),
         linked_io_(linked_io),
         unit_(unit),
@@ -1538,7 +1548,9 @@ private:
                                                        builder_.getInt64(cost.instructions));
     auto *enough_cycles =
         builder_.CreateICmpUGE(values[cycle_remaining_value], builder_.getInt64(cost.cycles));
-    auto *clean_status = builder_.CreateNot(pending_astat(values, history_astat_mask));
+    auto *pending = builder_.CreateOr(pending_astat(values, history_astat_mask),
+                                      pending_interrupt_mode(values));
+    auto *clean_status = builder_.CreateNot(pending);
     return builder_.CreateAnd(builder_.CreateAnd(memory_admitted_, clean_status),
                               builder_.CreateAnd(enough_instructions, enough_cycles));
   }
@@ -1939,8 +1951,12 @@ private:
   void write_system_register(unsigned reg, llvm::Value *raw, llvm::Value *selected);
   void write_px(llvm::Value *word, llvm::Value *enabled);
   void system_bit_instruction(Values &values, const Instruction &op);
+  llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
   void
   write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  void write_interrupt_mode(const Values &values, const Instruction &op, llvm::Value *stall);
+  llvm::Value *pending_interrupt_mode(const Values &values);
+  llvm::Value *control_effect_deadline(const Values &values, llvm::Value *stall);
   llvm::Value *read_register(const Values &values, const Instruction &op, unsigned reg);
   llvm::Value *read_stack_register(const Values &values, unsigned reg);
   llvm::Value *pc_stack_depth(const Values &values);
@@ -2010,6 +2026,7 @@ private:
   bool stack_pointer_effects_{};
   bool loop_counter_writes_{};
   bool loop_address_writes_{};
+  bool tracks_interrupt_mode_{};
   std::array<bool, 2> code_alias_buses_{};
   const NativeAbi &abi_;
   LinkedIoCallbacks linked_io_;
@@ -2347,6 +2364,38 @@ void Lowering::write_system_register(unsigned reg, llvm::Value *raw, llvm::Value
   store(builder_.CreateOr(low, builder_.CreateShl(high, builder_.getInt64(word_bits))), px_slot);
 }
 
+llvm::Value *
+Lowering::change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op) {
+  switch (op) {
+    case SystemBitOperation::set: return builder_.CreateOr(word, mask);
+    case SystemBitOperation::clear: return builder_.CreateAnd(word, builder_.CreateNot(mask));
+    case SystemBitOperation::toggle: return builder_.CreateXor(word, mask);
+    default: std::unreachable();
+  }
+}
+
+llvm::Value *Lowering::control_effect_deadline(const Values &values, llvm::Value *stall) {
+  constexpr std::uint64_t effect_cycles = 2; // Retirement plus one processor clock.
+  auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
+  return builder_.CreateAdd(now, builder_.CreateAdd(stall, builder_.getInt64(effect_cycles)));
+}
+
+void Lowering::write_interrupt_mode(const Values &values,
+                                    const Instruction &op,
+                                    llvm::Value *stall) {
+  auto *previous = load(32, mode_slot);
+  auto *mask = builder_.getInt32(static_cast<std::uint32_t>(op.word));
+  store(previous, previous_interrupt_mode_slot);
+  store(control_effect_deadline(values, stall), interrupt_mode_effect_slot);
+  store(change_system_bits(previous, mask, system_bit_operation(op)), mode_slot);
+}
+
+llvm::Value *Lowering::pending_interrupt_mode(const Values &values) {
+  if (!tracks_interrupt_mode_) { return builder_.getFalse(); }
+  auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
+  return builder_.CreateICmpULT(now, load(64, interrupt_mode_effect_slot));
+}
+
 void Lowering::write_flag_bits(const Values &values,
                                const Instruction &op,
                                bool partial,
@@ -2364,23 +2413,11 @@ void Lowering::write_flag_bits(const Values &values,
   auto *old =
       builder_.CreateOr(builder_.CreateAnd(flags, builder_.getInt32(flag_direction_mask)), latches);
   store(old, previous_flag_output_slot);
-  constexpr std::uint64_t effect_cycles = 2; // Retirement plus one processor clock.
-  auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
-  store(builder_.CreateAdd(now, builder_.CreateAdd(stall, builder_.getInt64(effect_cycles))),
-        flag_effect_slot);
-  switch (system_bit_operation(op)) {
-    case SystemBitOperation::set:
-      store(builder_.CreateOr(flags, builder_.getInt32(directions)), flags_slot);
-      store(builder_.CreateOr(latches, builder_.getInt32(levels)), flag_latch_slot);
-      break;
-    case SystemBitOperation::clear:
-      store(builder_.CreateAnd(flags, builder_.getInt32(~directions)), flags_slot);
-      store(builder_.CreateAnd(latches, builder_.getInt32(~levels)), flag_latch_slot);
-      break;
-    case SystemBitOperation::toggle:
-      store(builder_.CreateXor(flags, builder_.getInt32(directions)), flags_slot);
-      break;
-    default: std::unreachable();
+  store(control_effect_deadline(values, stall), flag_effect_slot);
+  const auto operation = system_bit_operation(op);
+  store(change_system_bits(flags, builder_.getInt32(directions), operation), flags_slot);
+  if (levels != 0) {
+    store(change_system_bits(latches, builder_.getInt32(levels), operation), flag_latch_slot);
   }
 }
 
@@ -2400,15 +2437,7 @@ void Lowering::system_bit_instruction(Values &values, const Instruction &op) {
     values[status_value] = builder_.CreateSelect(selected, updated, old);
     return;
   }
-  llvm::Value *updated{};
-  switch (operation) {
-    case SystemBitOperation::set: updated = builder_.CreateOr(word, immediate); break;
-    case SystemBitOperation::clear:
-      updated = builder_.CreateAnd(word, builder_.CreateNot(immediate));
-      break;
-    case SystemBitOperation::toggle: updated = builder_.CreateXor(word, immediate); break;
-    default: std::unreachable();
-  }
+  auto *updated = change_system_bits(word, immediate, operation);
   write_register(values, reg, raw_words(updated), selected);
 }
 
@@ -2748,7 +2777,7 @@ llvm::Value *Lowering::loop_count_loaded(const Values &values) {
 }
 
 llvm::Value *Lowering::pipeline_stall(const Values &values, const Instruction &op) {
-  llvm::Value *stall = builder_.getInt64(0);
+  auto *stall = builder_.CreateZExt(pending_interrupt_mode(values), builder_.getInt64Ty());
   std::vector<unsigned> dependencies;
   for (const auto &move : memory_moves(op)) {
     if (move.addressing == MemoryAddressing::absolute) { continue; }
@@ -3472,6 +3501,8 @@ void Lowering::instruction(Values &values,
   if (op.type == system_bit_type) {
     if (writes_flags(op)) {
       write_flag_bits(values, op, partial, stall);
+    } else if (writes_interrupt_mode(op)) {
+      write_interrupt_mode(values, op, stall);
     } else {
       system_bit_instruction(values, op);
     }
@@ -6819,6 +6850,7 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
   auto *admitted = builder_.CreateAnd(
       builder_.CreateAnd(frame.matches, clean),
       builder_.CreateAnd(memory_admitted_, builder_.CreateICmpNE(turns, builder_.getInt64(0))));
+  admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_interrupt_mode(values)));
   auto body = node("hardware.loop.body");
   auto *fallback = llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.exact", function_);
   auto initial = values;
@@ -7337,6 +7369,7 @@ void Lowering::emit_instruction(std::size_t i,
         memory_admitted_,
         builder_.CreateAnd(builder_.CreateICmpEQ(values[dag_history_value], builder_.getInt32(0)),
                            builder_.CreateICmpNE(turns, builder_.getInt64(0))));
+    admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_interrupt_mode(values)));
   } else if (grant.has_value()) {
     admitted = unit_admitted(values, *grant);
   }
@@ -7437,7 +7470,7 @@ void Lowering::build_instruction_nodes() {
   for (std::size_t i = 0; i < instructions_.size(); ++i) {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
-    if (writes_flags(op)) { timed_control_writes_.insert(op.address); }
+    if (writes_flags(op) || writes_interrupt_mode(op)) { timed_control_writes_.insert(op.address); }
     if (op.type == immediate_move_type) {
       const auto reg = loaded_register(op);
       if (reg == interrupt_mask_ureg || reg == interrupt_latch_ureg) {
@@ -8155,12 +8188,13 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
   }
   const NativeAbi abi(module, result->units, continuations);
   const auto linked_io = declare_io_callbacks(module, *result);
-  const StackWrites stack_writes{
+  const PipelineWrites pipeline_writes{
       .pointer = std::ranges::any_of(instructions, writes_stack_pointer),
       .loop_counter = std::ranges::any_of(
           instructions,
           [](const Instruction &op) { return loaded_register(op) == curlcntr_register; }),
-      .loop_address = std::ranges::any_of(instructions, edits_loop_address)};
+      .loop_address = std::ranges::any_of(instructions, edits_loop_address),
+      .interrupt_mode = std::ranges::any_of(instructions, writes_interrupt_mode)};
   for (const auto &unit : result->units) {
     const auto variant = std::ranges::find(image.variants, unit.variant, &CodeVariant::id);
     const auto &plan = variant_loops.at(unit.variant);
@@ -8179,7 +8213,7 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
                        entry_context(*result, *variant, unit.entry)),
         unit,
         plan,
-        stack_writes)
+        pipeline_writes)
         .emit();
   }
   finalize_debug(module, debug);

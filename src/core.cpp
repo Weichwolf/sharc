@@ -382,6 +382,10 @@ struct RegisterEffect {
   [[nodiscard]] std::uint32_t value(std::uint64_t cycle, std::uint32_t current) const noexcept {
     return cycle < deadline ? previous : current;
   }
+
+  void clear_if(bool replaced) noexcept {
+    if (replaced) { *this = {}; }
+  }
 };
 
 std::uint32_t flag_drivers(const Registers &registers) noexcept {
@@ -458,6 +462,8 @@ struct Core::Impl {
     pointers[detail::flag_latch_slot] = &state.registers.flag_latches;
     pointers[detail::previous_flag_output_slot] = &flag_effect.previous;
     pointers[detail::flag_effect_slot] = &flag_effect.deadline;
+    pointers[detail::previous_interrupt_mode_slot] = &interrupt_mode_effect.previous;
+    pointers[detail::interrupt_mode_effect_slot] = &interrupt_mode_effect.deadline;
     pointers[detail::io_slot] = &memory.io;
     pointers[detail::owner_events_slot] = &owner_events;
     pointers[detail::code_owner_slot] = this;
@@ -713,7 +719,7 @@ struct Core::Impl {
   std::uint64_t astat_effect{};
   std::uint64_t delayed_target{}; // Latched PC, next slot and optional loop fetch address.
   LoopPipeline loops;
-  RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect;
+  RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
   std::shared_ptr<const NativeImage::Impl> installed;
   std::uint32_t variant{};
   std::optional<Resume> resume;
@@ -733,7 +739,7 @@ struct Snapshot::Impl {
   std::uint64_t astat_effect{};
   std::uint64_t delayed_target{};
   LoopPipeline loops;
-  RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect;
+  RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
   std::vector<InterruptFrame> interrupt_frames;
 };
 
@@ -921,13 +927,14 @@ bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
   const auto &registers = state.registers;
   const auto imask =
       impl_->interrupt_mask_effect.value(state.progress.base_cycles, registers.imask);
+  const auto mode1 =
+      impl_->interrupt_mode_effect.value(state.progress.base_cycles, registers.mode1);
   if (impl_->executing || !impl_->installed || state.has_fault ||
       state.instruction_set != InstructionSet::isa || (registers.mode2 & timer_enable) != 0 ||
       impl_->delayed_target != 0 || impl_->loops.blocks_interrupt_at_setup(registers) ||
       state.progress.base_cycles < impl_->loops.interrupt_deadline || impl_->transfer ||
       request.source < first_maskable || request.source == reserved_interrupt_source ||
-      request.source >= detail::interrupt_source_count ||
-      (registers.mode1 & interrupt_enable) == 0 ||
+      request.source >= detail::interrupt_source_count || (mode1 & interrupt_enable) == 0 ||
       pc_depth_after_pending_write(registers, impl_->pipeline_history) >=
           Registers::pc_stack_capacity ||
       (saves_interrupt_status(request.source) &&
@@ -940,9 +947,8 @@ bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
       impl_->interrupt_frames.back().entry_instruction == state.progress.instructions) {
     return false; // The first instruction of the current vector must retire.
   }
-  const auto limit = (registers.mode1 & nesting_enable) != 0
-                         ? static_cast<unsigned>(request.source) + 1
-                         : detail::interrupt_source_count;
+  const auto limit = (mode1 & nesting_enable) != 0 ? static_cast<unsigned>(request.source) + 1
+                                                   : detail::interrupt_source_count;
   for (unsigned source = 0; source < limit; ++source) {
     if (interrupt_line(source).in_service(registers)) { return false; }
   }
@@ -1037,6 +1043,7 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   impl_->interrupt_mask_effect = {};
   impl_->interrupt_latch_effect = {};
   impl_->flag_effect = {};
+  impl_->interrupt_mode_effect = {};
 
   state.instruction_set = instruction_set;
   state.execution = ExecutionState::stopped;
@@ -1097,17 +1104,13 @@ void Core::set_registers(const Registers &registers) {
       throw std::invalid_argument("PC stack entry exceeds 26 bits");
     }
   }
-  const bool new_entry = registers.pc != impl_->state.registers.pc;
+  const auto &old = impl_->state.registers;
+  const bool new_entry = registers.pc != old.pc;
   if (new_entry) { impl_->clear_continuation(); }
-  if (new_entry || registers.imask != impl_->state.registers.imask) {
-    impl_->interrupt_mask_effect = {};
-  }
-  if (new_entry || registers.irptl != impl_->state.registers.irptl) {
-    impl_->interrupt_latch_effect = {};
-  }
-  if (new_entry || flag_drivers(registers) != flag_drivers(impl_->state.registers)) {
-    impl_->flag_effect = {};
-  }
+  impl_->interrupt_mask_effect.clear_if(new_entry || registers.imask != old.imask);
+  impl_->interrupt_latch_effect.clear_if(new_entry || registers.irptl != old.irptl);
+  impl_->flag_effect.clear_if(new_entry || flag_drivers(registers) != flag_drivers(old));
+  impl_->interrupt_mode_effect.clear_if(new_entry || registers.mode1 != old.mode1);
   impl_->state.registers = registers;
 }
 
@@ -1131,6 +1134,7 @@ Snapshot Core::save() const {
                      .interrupt_mask_effect = impl_->interrupt_mask_effect,
                      .interrupt_latch_effect = impl_->interrupt_latch_effect,
                      .flag_effect = impl_->flag_effect,
+                     .interrupt_mode_effect = impl_->interrupt_mode_effect,
                      .interrupt_frames = impl_->interrupt_frames});
   return snapshot;
 }
@@ -1152,6 +1156,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->interrupt_mask_effect = restored.interrupt_mask_effect;
   impl_->interrupt_latch_effect = restored.interrupt_latch_effect;
   impl_->flag_effect = restored.flag_effect;
+  impl_->interrupt_mode_effect = restored.interrupt_mode_effect;
   impl_->interrupt_frames = std::move(restored.interrupt_frames);
   impl_->refresh_interrupt_frame();
 }

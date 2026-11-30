@@ -443,6 +443,12 @@ samples. The output latch is independent and writes change effective drives
 one processor clock after retirement. A level write to an input faults before
 retirement. A single operation that selects both the direction and level of
 the same pin is invalid. Level toggle feedback timing remains open.
+Type 18a SET, CLR and TGL also write MODE1.IRPTEN and MODE1.NESTM. The
+register readback changes at retirement. Interrupt admission sees the new
+mode after one additional processor clock. The Decode hold applies to the
+next instruction even when the write leaves the value unchanged. Installed
+fixtures check successive writes, a nesting toggle, interrupt entry during
+a pending effect, and snapshot replay. Other MODE1 writes remain open.
 Other SREG operands and their architectural effects are tracked in #27.
 
 DAG loads retain two recent physical-register dependency tags across owner

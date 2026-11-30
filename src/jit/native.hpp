@@ -81,9 +81,12 @@ inline constexpr std::size_t interrupt_latch_effect_slot = previous_interrupt_la
 inline constexpr std::size_t flag_latch_slot = interrupt_latch_effect_slot + 1;
 inline constexpr std::size_t previous_flag_output_slot = flag_latch_slot + 1;
 inline constexpr std::size_t flag_effect_slot = previous_flag_output_slot + 1;
-inline constexpr std::size_t register_pointer_count = flag_effect_slot + 1;
+inline constexpr std::size_t previous_interrupt_mode_slot = flag_effect_slot + 1;
+inline constexpr std::size_t interrupt_mode_effect_slot = previous_interrupt_mode_slot + 1;
+inline constexpr std::size_t register_pointer_count = interrupt_mode_effect_slot + 1;
 inline constexpr std::uint32_t flag_level_mask = 0x55555555;
 inline constexpr std::uint32_t flag_direction_mask = ~flag_level_mask;
+inline constexpr std::uint32_t interrupt_mode_bits = (1U << 11) | (1U << 12);
 inline constexpr std::uint8_t owner_yield_event = 1;
 inline constexpr std::uint8_t code_write_event = 2;
 
