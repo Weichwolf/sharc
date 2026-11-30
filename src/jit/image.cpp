@@ -435,8 +435,11 @@ std::shared_ptr<const PreparedImage> load_image(const CodeImage &code,
         (std::ranges::find(variant->entries, unit.entry) != variant->entries.end() ||
          std::ranges::any_of(variant->interrupt_vectors,
                              [&](const auto &request) { return request.vector == unit.entry; }));
-    if (!declared || (unit.mask & ~allowed_modes) != 0 || (unit.context & ~unit.mask) != 0 ||
-        unit.symbol.empty() || !contexts.emplace(unit.variant, unit.entry, unit.context).second ||
+    const bool context_matches =
+        !options.mode1_context || (*options.mode1_context & unit.mask) == unit.context;
+    if (!declared || !context_matches || (unit.mask & ~allowed_modes) != 0 ||
+        (unit.context & ~unit.mask) != 0 || unit.symbol.empty() ||
+        !contexts.emplace(unit.variant, unit.entry, unit.context).second ||
         !names.insert(unit.symbol).second) {
       reader.invalid("invalid or duplicated native unit metadata");
     }

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <sharc/memory.hpp>
 #include <span>
 #include <stdexcept>
@@ -174,6 +175,9 @@ struct CompileOptions {
   ExecutionMode mode{ExecutionMode::strict};
   MemoryMode memory_mode{MemoryMode::exact};
   std::vector<CallbackBinding> callbacks;
+  // Compile only the relevant MODE1 bits from this supplied context.
+  // Execution checks those bits at each native entry or resume.
+  std::optional<std::uint32_t> mode1_context = std::nullopt;
 };
 
 struct NativeSymbol {

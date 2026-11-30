@@ -241,7 +241,7 @@ void immediate_rotations() {
   parallel_immediate_rotation();
   constexpr unsigned count_values = 256;
   constexpr std::uint64_t conditional_eq = 0x020000020000;
-  constexpr std::array refused{0x023e0802ff20ULL, 0x023e0082ff20ULL, 0x023e0003ff20ULL};
+  constexpr std::array refused{0x023e0082ff20ULL, 0x023e0003ff20ULL};
   for (const auto word : refused) {
     fixture::throws<sharc::PreparationError>(
         [&] { (void)sharc::Core::lower(fixture::image(sharc::InstructionSet::isa, word)); },
@@ -249,11 +249,14 @@ void immediate_rotations() {
   }
   constexpr std::array cases{Registers{.destination = 2, .source = 2, .count = 0},
                              Registers{.destination = 11, .source = 3, .count = 0}};
+  constexpr unsigned dataex_shift = 27;
+  constexpr unsigned dataex_mask = 15;
   for (const auto &registers : cases) {
     std::array<std::uint64_t, count_values> words{};
     for (unsigned count = 0; count < count_values; ++count) {
-      words[count] = conditional_eq | (std::uint64_t{count} << 8) |
-                     (std::uint64_t{registers.destination} << 4) | registers.source;
+      words[count] = conditional_eq | (std::uint64_t{count & dataex_mask} << dataex_shift) |
+                     (std::uint64_t{count} << 8) | (std::uint64_t{registers.destination} << 4) |
+                     registers.source;
     }
     fixture::Program program(words);
     exercise_configurations(program, registers, immediate_verify);

@@ -315,6 +315,46 @@ void identities() {
   fixture::throws<sharc::PreparationError>([&] { (void)Core::load(image, {}, {}); },
                                            "empty artifact accepted");
 }
+
+void mode1_context() {
+  constexpr std::uint32_t secondary_bank = 1U << 10;
+  constexpr std::uint32_t irrelevant_interrupt_enable = 1U << 12;
+  constexpr std::uint64_t lshift_right = 0x023e7800ff21;
+  constexpr std::uint64_t rotate_left = 0x023e78020132;
+  constexpr std::uint32_t operand = 0xfedcba98;
+  constexpr std::uint64_t shifted = 0x7f6e5d4c00;
+  const std::array words{
+      fixture::immediate(1, operand), lshift_right, rotate_left, std::uint64_t{0}};
+  fixture::Program program(words);
+  const sharc::CompileOptions options{.callbacks = {}, .mode1_context = secondary_bank};
+  const auto specialized = Core::lower(program.code, options);
+  check(specialized.exports().size() == 1 && Core::lower(program.code).exports().size() > 1,
+        "specified MODE1 context did not restrict the native exports");
+  const auto artifact = specialized.artifact();
+  check(Core::load(program.code, options, artifact).identity() == specialized.identity(),
+        "specialized artifact failed to round trip");
+  fixture::throws<sharc::PreparationError>([&] { (void)Core::load(program.code, {}, artifact); },
+                                           "unrestricted load admitted a specialized artifact");
+  const auto native = Core::compile(program.code, options);
+  Core core(program.memory());
+  sharc::Registers registers;
+  registers.pc = fixture::code_address;
+  registers.mode1 = secondary_bank | irrelevant_interrupt_enable;
+  fixture::install(core, native, registers);
+  check(fixture::completed(core.run(3), 3, 3) && core.registers().pe[0].data[1][2] == shifted &&
+            core.registers().pe[0].data[1][3] == (std::uint64_t{operand} << 8) &&
+            core.registers().pe[0].data[0][2] == 0 && core.registers().pe[0].data[0][3] == 0,
+        "scalar shift used DATAEX or the wrong register bank");
+  registers = core.registers();
+  registers.mode1 = irrelevant_interrupt_enable;
+  core.set_registers(registers);
+  const auto mismatch = core.run(1);
+  check(mismatch.has_fault && mismatch.fault.reason == FaultReason::unsupported_feature &&
+            mismatch.fault.address == registers.pc &&
+            mismatch.fault.detail == "no prepared MODE1 context" &&
+            mismatch.progress == sharc::Progress{},
+        "resume ran native code prepared for a different MODE1 context");
+}
 } // namespace
 
 int main() {
@@ -328,5 +368,6 @@ int main() {
     transitions();
     callback_bindings();
     identities();
+    mode1_context();
   });
 }

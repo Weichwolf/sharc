@@ -994,15 +994,14 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
 
 void validate_immediate_shift(const Instruction &instruction, std::string_view identity) {
   constexpr unsigned prefix_shift = 40;
-  constexpr auto canonical_fields = (std::uint64_t{2} << prefix_shift) |
-                                    (std::uint64_t{true_condition} << condition_shift) | 0x3fffff;
+  // DATAEX supplies the high four input bits for the 12-bit forms. The
+  // eight-bit forms take DATA alone (PRM 10-3 and 11-58).
   constexpr auto data_extension = std::uint64_t{15} << 27;
-  const bool wide =
-      shift::field(instruction.compute.opcode) || shift::fifo_transfer(instruction.compute.opcode);
-  const auto core_fields = conditional_memory(instruction)
-                               ? ~(data_extension | (std::uint64_t{1} << 22))
-                               : canonical_fields;
-  const auto allowed = core_fields | (wide ? data_extension : 0);
+  constexpr auto canonical_fields = (std::uint64_t{2} << prefix_shift) |
+                                    (std::uint64_t{true_condition} << condition_shift) |
+                                    data_extension | 0x3fffff;
+  const auto allowed =
+      conditional_memory(instruction) ? ~(std::uint64_t{1} << 22) : canonical_fields;
   if ((instruction.word & ~allowed) != 0) {
     reject(instruction,
            identity,
@@ -7725,6 +7724,18 @@ std::uint32_t context_mask(const std::vector<Instruction> &instructions,
   return mask;
 }
 
+std::vector<std::uint32_t> native_contexts(std::uint32_t mask,
+                                           std::optional<std::uint32_t> selected) {
+  if (selected) { return {*selected & mask}; }
+  std::vector<std::uint32_t> contexts{0};
+  for (std::uint32_t bit = 1; bit != 0; bit <<= 1) {
+    if ((mask & bit) == 0) { continue; }
+    const auto count = contexts.size();
+    for (std::size_t i = 0; i < count; ++i) { contexts.push_back(contexts[i] | bit); }
+  }
+  return contexts;
+}
+
 bool complementary_jumps(const Instruction &first, const Instruction &second) {
   constexpr auto complement_bit = 16;
   return delayed(second) && !call_branch_instruction(first) && !call_branch_instruction(second) &&
@@ -8167,13 +8178,7 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
           connected_code(code, plan.shapes, entry, entry_context(*result, variant, entry));
       collect_continuations(continuations, connected, variant, plan.reentry_calls, entry);
       const auto mask = context_mask(connected, plan, options.mode);
-      std::vector<std::uint32_t> contexts{0};
-      for (std::uint32_t bit = 1; bit != 0; bit <<= 1) {
-        if ((mask & bit) == 0) { continue; }
-        const auto count = contexts.size();
-        for (std::size_t i = 0; i < count; ++i) { contexts.push_back(contexts[i] | bit); }
-      }
-      for (const auto value : contexts) {
+      for (const auto value : native_contexts(mask, options.mode1_context)) {
         const auto symbol = "sharc_" + result->identity + "_v" + std::to_string(variant.id) + "_e" +
                             std::to_string(entry) + "_m" + std::to_string(value);
         NativeUnit unit{.variant = variant.id,

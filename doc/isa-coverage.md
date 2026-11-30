@@ -503,6 +503,9 @@ modes. The native results are checked against independent bit routing and
 leading-sign counts at instruction and cycle boundaries. The simulator-backed
 ASHIFT overflow rules are recorded in
 [numeric-reference.md](numeric-reference.md#shifter-and-bit-fifo-details).
+Signed-byte immediate forms consume DATA alone. DATAEX extends the separate
+12-bit field and FIFO operands. Owned LSHIFT and ROT packets with nonzero
+DATAEX verify the distinction in the installed image.
 
 The same ISA fixture runs 608 independent paired expectations for single-bit
 modify/test, exponent and leading counts, and all six field operations through
