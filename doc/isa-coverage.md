@@ -63,8 +63,11 @@ an immediate count of at least two. Its body occupies three short words.
 Uncompressed VISA direct ordinary flow, absolute memory, immediate register
 moves, system bit operations and NOP reuse the classic lowering. Type 5b
 uses the classic conditional register transfer with the compressed no-compute
-tag. Type 17b extends its signed 16-bit immediate to the 32-bit register
-input, following the legacy `imm16visa` range in the SHARC+ programming
+tag. Type 4b uses the same signed six-bit offset, predicate and DAG writeback
+as Type 4a transfers. Installed images exercise a predicated premodified DM
+read and a postmodified PM write at two-parcel boundaries. Type 17b extends
+its signed 16-bit immediate to the 32-bit register input, following the
+legacy `imm16visa` range in the SHARC+ programming
 reference. The compact register fixture verifies two-parcel PC advances,
 signed boundaries, a false predicate and a DAG modifier write. Compact NOP
 and immediate RTS/RTI use their one-parcel length. Interrupts at an unlooped
