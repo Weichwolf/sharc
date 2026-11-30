@@ -86,6 +86,16 @@ validation and arithmetic as classic ISA. An installed VISA image checks
 its three-parcel step, mixed-width successor, logical left shift and signed
 arithmetic right shift. The compound Type 6a memory form remains open in VISA.
 
+MODE1 bit operations can update interrupt controls, rounding, circular
+buffer control, register banks and multiplier register selection. Immediate
+writes and unconditional USTAT transfers preserve bits outside the writable
+register and guard changes to other control fields. A changed data mode
+requires a declared mode-independent successor outside live loops and delay
+slots. A native grant retires the write, preserves the pending effect and
+resumes in the matching prepared mode. Installed fixtures check bank changes,
+reserved bits, exact clock bounds and snapshot replay, including a refused
+write before a mode-dependent successor. Other MODE1 mutations remain open.
+
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode
 or compile. Artifacts include bitcode and mode-unit metadata, a compiler/input

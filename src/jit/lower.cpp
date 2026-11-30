@@ -491,10 +491,39 @@ bool writes_flags(const Instruction &op) {
          !tests_system_bits(system_bit_operation(op));
 }
 
-bool writes_interrupt_mode(const Instruction &op) {
+// Programming Reference rev. 2.4, A-5. Preserve the other bits on full writes.
+constexpr std::uint32_t writable_mode_bits = 0x01e1fcff;
+constexpr std::uint32_t supported_mode_data_bits =
+    circular_mode | rounding32_mode | dag1_low_mode | dag1_high_mode | dag2_low_mode |
+    dag2_high_mode | low_bank_mode | high_bank_mode | multiplier_swap_mode;
+
+bool writes_mode_bits(const Instruction &op) {
+  constexpr auto writable = interrupt_mode_bits | supported_mode_data_bits;
   return op.type == system_bit_type && system_bit_register(op) == mode1_ureg &&
          !tests_system_bits(system_bit_operation(op)) &&
-         (static_cast<std::uint32_t>(op.word) & ~interrupt_mode_bits) == 0;
+         (static_cast<std::uint32_t>(op.word) & ~writable) == 0;
+}
+
+bool writes_mode_value(const Instruction &op) {
+  if (op.type == immediate_move_type) {
+    return ((op.word >> immediate_register_shift) & ureg_mask) == mode1_ureg;
+  }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && move.destination == mode1_ureg && user_status(move.source) &&
+         ((op.word >> condition_shift) & true_condition) == true_condition;
+}
+
+bool writes_mode(const Instruction &op) {
+  return writes_mode_bits(op) || writes_mode_value(op);
+}
+
+bool mode_write_successor(const Instruction &op) {
+  if (op.type == nop_type || op.type == system_bit_type || writes_mode_value(op)) { return true; }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && user_status(move.destination) &&
+         (user_status(move.source) || move.source == mode1_ureg);
 }
 
 bool writes_interrupt_bits(const Instruction &op) {
@@ -928,7 +957,8 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   }
   const bool readable = ordinary_ureg(move.source) || move.source == px_register ||
                         readable_control_register(move.source);
-  if (!readable || !writable_ureg(move.destination) || !supported_compute(instruction.compute)) {
+  if (!readable || (!writable_ureg(move.destination) && !writes_mode_value(instruction)) ||
+      !supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
@@ -995,7 +1025,10 @@ void validate_immediate_move(const Instruction &instruction, std::string_view id
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved ISA immediate-move bit");
   }
   const auto reg = loaded_register(instruction);
-  if (writable_ureg(reg) || reg == interrupt_latch_ureg || reg == interrupt_mask_ureg) { return; }
+  if (writable_ureg(reg) || reg == interrupt_latch_ureg || reg == interrupt_mask_ureg ||
+      writes_mode_value(instruction)) {
+    return;
+  }
   reject(instruction,
          identity,
          FaultReason::unsupported_instruction,
@@ -1010,7 +1043,7 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
     reject(op, identity, FaultReason::invalid_encoding, "reserved system bit operation or SREG");
   }
   const auto reg = system_bit_register(op);
-  if (writes_interrupt_mode(op) || writes_interrupt_bits(op)) { return; }
+  if (writes_mode_bits(op) || writes_interrupt_bits(op)) { return; }
   if (writes_flags(op)) {
     const auto mask = static_cast<std::uint32_t>(op.word);
     const auto levels = mask & flag_level_mask;
@@ -1474,7 +1507,7 @@ struct PipelineWrites {
   bool pointer{};
   bool loop_counter{};
   bool loop_address{};
-  bool interrupt_mode{};
+  bool mode{};
 };
 
 class Lowering {
@@ -1503,7 +1536,7 @@ public:
                                                           !entry.second.short_body();
                                                  })),
         deferred_loops_(loops.deferred),
-        tracks_interrupt_mode_(writes.interrupt_mode),
+        tracks_mode_writes_(writes.mode),
         abi_(abi),
         linked_io_(linked_io),
         unit_(unit),
@@ -1633,8 +1666,8 @@ private:
                                                        builder_.getInt64(cost.instructions));
     auto *enough_cycles =
         builder_.CreateICmpUGE(values[cycle_remaining_value], builder_.getInt64(cost.cycles));
-    auto *pending = builder_.CreateOr(pending_astat(values, history_astat_mask),
-                                      pending_interrupt_mode(values));
+    auto *pending =
+        builder_.CreateOr(pending_astat(values, history_astat_mask), pending_mode_write(values));
     auto *clean_status = builder_.CreateNot(pending);
     return builder_.CreateAnd(builder_.CreateAnd(memory_admitted_, clean_status),
                               builder_.CreateAnd(enough_instructions, enough_cycles));
@@ -2044,8 +2077,10 @@ private:
   llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
   void
   write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
-  void write_interrupt_mode(const Values &values, const Instruction &op, llvm::Value *stall);
-  llvm::Value *pending_interrupt_mode(const Values &values);
+  void write_mode(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
+  void finish_mode_write(Values values, std::uint32_t next, bool partial);
+  llvm::Value *updated_mode(const Instruction &op, llvm::Value *previous, std::uint32_t mask);
+  llvm::Value *pending_mode_write(const Values &values);
   llvm::Value *control_effect_deadline(const Values &values, llvm::Value *stall);
   llvm::Value *read_register(const Values &values, const Instruction &op, unsigned reg);
   llvm::Value *read_stack_register(const Values &values, unsigned reg);
@@ -2117,7 +2152,7 @@ private:
   bool loop_counter_writes_{};
   bool loop_address_writes_{};
   bool deferred_loops_{};
-  bool tracks_interrupt_mode_{};
+  bool tracks_mode_writes_{};
   std::array<bool, 2> code_alias_buses_{};
   const NativeAbi &abi_;
   LinkedIoCallbacks linked_io_;
@@ -2472,18 +2507,55 @@ llvm::Value *Lowering::control_effect_deadline(const Values &values, llvm::Value
   return builder_.CreateAdd(now, builder_.CreateAdd(stall, builder_.getInt64(effect_cycles)));
 }
 
-void Lowering::write_interrupt_mode(const Values &values,
-                                    const Instruction &op,
-                                    llvm::Value *stall) {
+void Lowering::write_mode(const Values &values,
+                          const Instruction &op,
+                          llvm::Value *stall,
+                          bool partial) {
+  const bool full = writes_mode_value(op);
+  const auto write_mask = full ? writable_mode_bits : static_cast<std::uint32_t>(op.word);
   auto *previous = load(32, mode_slot);
-  auto *mask = builder_.getInt32(static_cast<std::uint32_t>(op.word));
+  auto *updated = updated_mode(op, previous, write_mask);
+  constexpr auto unsupported =
+      writable_mode_bits & ~(supported_mode_data_bits | interrupt_mode_bits);
+  if (full) {
+    auto *change =
+        builder_.CreateAnd(builder_.CreateXor(previous, updated), builder_.getInt32(unsupported));
+    instruction_guard(
+        values, op, builder_.CreateIsNull(change), partial, NativeExit::unsupported_mode_write);
+  }
+  if ((write_mask & supported_mode_data_bits) != 0) {
+    auto *changed = builder_.CreateAnd(builder_.CreateXor(previous, updated),
+                                       builder_.getInt32(supported_mode_data_bits));
+    auto *allowed = builder_.CreateIsNull(changed);
+    const auto next = addresses_.find(next_pc(op));
+    if (next != addresses_.end() && mode_write_successor(instructions_[next->second])) {
+      // The already decoded successor must be independent of the older mode.
+      auto *ordinary = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
+                                          builder_.CreateIsNull(load(64, delayed_target_slot)));
+      allowed = builder_.CreateOr(allowed, ordinary);
+    }
+    instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
+  }
   store(previous, previous_interrupt_mode_slot);
   store(control_effect_deadline(values, stall), interrupt_mode_effect_slot);
-  store(change_system_bits(previous, mask, system_bit_operation(op)), mode_slot);
+  store(updated, mode_slot);
 }
 
-llvm::Value *Lowering::pending_interrupt_mode(const Values &values) {
-  if (!tracks_interrupt_mode_) { return builder_.getFalse(); }
+llvm::Value *
+Lowering::updated_mode(const Instruction &op, llvm::Value *previous, std::uint32_t mask) {
+  if (op.type == system_bit_type) {
+    return change_system_bits(previous, builder_.getInt32(mask), system_bit_operation(op));
+  }
+  auto *replacement =
+      op.type == immediate_move_type
+          ? static_cast<llvm::Value *>(builder_.getInt32(immediate_register_value(op)))
+          : load(32, user_status_slot(register_move(op).source));
+  return builder_.CreateOr(builder_.CreateAnd(previous, builder_.getInt32(~mask)),
+                           builder_.CreateAnd(replacement, builder_.getInt32(mask)));
+}
+
+llvm::Value *Lowering::pending_mode_write(const Values &values) {
+  if (!tracks_mode_writes_) { return builder_.getFalse(); }
   auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
   return builder_.CreateICmpULT(now, load(64, interrupt_mode_effect_slot));
 }
@@ -2869,7 +2941,7 @@ llvm::Value *Lowering::loop_count_loaded(const Values &values) {
 }
 
 llvm::Value *Lowering::pipeline_stall(const Values &values, const Instruction &op) {
-  auto *stall = builder_.CreateZExt(pending_interrupt_mode(values), builder_.getInt64Ty());
+  auto *stall = builder_.CreateZExt(pending_mode_write(values), builder_.getInt64Ty());
   std::vector<unsigned> dependencies;
   for (const auto &move : memory_moves(op)) {
     if (move.addressing == MemoryAddressing::absolute) { continue; }
@@ -3581,6 +3653,10 @@ void Lowering::instruction(Values &values,
     return;
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
+  if (writes_mode(op)) {
+    write_mode(values, op, stall, partial);
+    return;
+  }
   if (op.type == immediate_move_type) {
     immediate_instruction(values, op, partial);
     return;
@@ -3588,8 +3664,6 @@ void Lowering::instruction(Values &values,
   if (op.type == system_bit_type) {
     if (writes_flags(op)) {
       write_flag_bits(values, op, partial, stall);
-    } else if (writes_interrupt_mode(op)) {
-      write_interrupt_mode(values, op, stall);
     } else if (writes_interrupt_bits(op)) {
       write_interrupt_control(values, op, stall);
     } else {
@@ -7048,7 +7122,7 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
   auto *admitted = builder_.CreateAnd(
       builder_.CreateAnd(frame.matches, clean),
       builder_.CreateAnd(memory_admitted_, builder_.CreateICmpNE(turns, builder_.getInt64(0))));
-  admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_interrupt_mode(values)));
+  admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_mode_write(values)));
   auto body = node("hardware.loop.body");
   auto *fallback = llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.exact", function_);
   auto initial = values;
@@ -7157,9 +7231,24 @@ void Lowering::finish_instruction(Values values,
     exit(values, builder_.getInt32(next), NativeExit::cache_flush);
   } else if (idle(op)) {
     exit(values, builder_.getInt32(next), NativeExit::sleeping);
+  } else if (writes_mode(op) && (unit_.mask & supported_mode_data_bits) != 0 &&
+             addresses_.contains(next)) {
+    finish_mode_write(values, next, partial);
   } else {
     finish(values, next, partial);
   }
+}
+
+void Lowering::finish_mode_write(Values values, std::uint32_t next, bool partial) {
+  auto *context = builder_.CreateAnd(load(32, mode_slot), builder_.getInt32(unit_.mask));
+  auto *resume = llvm::BasicBlock::Create(module_.getContext(), "mode.transition", function_);
+  auto *unchanged = llvm::BasicBlock::Create(module_.getContext(), "mode.unchanged", function_);
+  builder_.CreateCondBr(
+      builder_.CreateICmpNE(context, builder_.getInt32(context_)), resume, unchanged);
+  builder_.SetInsertPoint(resume);
+  exit(values, builder_.getInt32(next), NativeExit::mode_transition);
+  builder_.SetInsertPoint(unchanged);
+  finish(values, next, partial);
 }
 
 void Lowering::observe_program_cache_access() {
@@ -7589,7 +7678,7 @@ void Lowering::emit_instruction(std::size_t i,
         memory_admitted_,
         builder_.CreateAnd(builder_.CreateICmpEQ(values[dag_history_value], builder_.getInt32(0)),
                            builder_.CreateICmpNE(turns, builder_.getInt64(0))));
-    admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_interrupt_mode(values)));
+    admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_mode_write(values)));
   } else if (grant.has_value()) {
     admitted = unit_admitted(values, *grant);
   }
@@ -7692,7 +7781,7 @@ void Lowering::build_instruction_nodes() {
   for (std::size_t i = 0; i < instructions_.size(); ++i) {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
-    if (writes_flags(op) || writes_interrupt_mode(op)) { timed_control_writes_.insert(op.address); }
+    if (writes_flags(op) || writes_mode(op)) { timed_control_writes_.insert(op.address); }
     if (flush_cache(op)) { timed_control_writes_.insert(op.address); }
     unsigned control{};
     if (writes_interrupt_bits(op)) {
@@ -8492,7 +8581,7 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
           instructions,
           [](const Instruction &op) { return loaded_register(op) == curlcntr_register; }),
       .loop_address = std::ranges::any_of(instructions, edits_loop_address),
-      .interrupt_mode = std::ranges::any_of(instructions, writes_interrupt_mode)};
+      .mode = std::ranges::any_of(instructions, writes_mode)};
   for (const auto &unit : result->units) {
     const auto variant = std::ranges::find(image.variants, unit.variant, &CodeVariant::id);
     const auto &plan = variant_loops.at(unit.variant);

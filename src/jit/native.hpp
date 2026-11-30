@@ -216,7 +216,9 @@ enum class NativeExit : std::uint8_t {
   unsupported_flag_write,
   unsupported_deferred_loop,
   cache_flush,
-  invalid_cache_follower
+  invalid_cache_follower,
+  mode_transition,
+  unsupported_mode_write
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

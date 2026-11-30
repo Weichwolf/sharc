@@ -1290,6 +1290,89 @@ void visa_immediate_shift() {
         "VISA Type 6a ASHIFT lost the negative immediate, sign, or source");
 }
 
+void mode_data_write() {
+  constexpr std::uint32_t circular = 1U << 24;
+  constexpr std::uint32_t rounding = 1U << 16;
+  constexpr std::uint64_t set_circular = 0x140200000000 | circular;
+  constexpr std::uint64_t clear_rounding = 0x142200000000 | rounding;
+  constexpr std::uint64_t modify_i7 = 0x160700000001;
+  constexpr std::uint32_t base = fixture::code_address;
+  constexpr std::uint32_t dag_base = 0x80001;
+  fixture::Program program(std::array{clear_rounding, set_circular, std::uint64_t{}, modify_i7});
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = rounding;
+  registers.dag[0][7].base = dag_base;
+  registers.dag[0][7].index = dag_base;
+  core.set_registers(registers);
+  const auto initial = core.save();
+  constexpr std::uint32_t dag_latch = 1U << 20;
+  const auto check_result = [&core] {
+    const auto result = core.registers();
+    return result.mode1 == circular && result.dag[0][7].index == dag_base + 1 &&
+           (result.irptl & dag_latch) != 0 && result.pc == base + 4;
+  };
+  check(fixture::completed(core.run(4), 4, 6) && check_result(),
+        "MODE1 control writes lost a timing stall or used the earlier circular context");
+  const auto final = core.state();
+  core.restore(initial);
+  check(fixture::completed(core.run(2), 2, 3) && core.registers().mode1 == circular &&
+            core.registers().pc == base + 2 && (core.registers().irptl & dag_latch) == 0,
+        "MODE1 write did not leave the exact prefix before its held successor");
+  const auto held = core.save();
+  check(fixture::completed(core.run(2), 2, 3) && core.state() == final,
+        "bounded MODE1 execution lost the redispatched continuation");
+  core.restore(held);
+  check(fixture::completed(core.run(2), 2, 3) && core.state() == final,
+        "restored MODE1 write lost its pending stall");
+
+  fixture::Program unsafe(std::array{set_circular, modify_i7});
+  const auto unsafe_image = sharc::Core::compile(unsafe.code);
+  sharc::Core guarded(unsafe.memory());
+  (void)guarded.install(unsafe_image, fixture::Program::variant_id);
+  guarded.reset(base);
+  const auto before = guarded.registers();
+  const auto refused = guarded.run(2);
+  check(refused.has_fault && refused.fault.instruction == set_circular &&
+            refused.progress.instructions == 0 && guarded.registers() == before,
+        "MODE1 write with a mode-dependent decoded successor did not refuse atomically");
+}
+
+void mode_register_moves() {
+  constexpr std::uint32_t base = fixture::code_address;
+  constexpr std::uint32_t mode1 = 0x72;
+  constexpr std::uint32_t bank = 1U << 10;
+  constexpr std::uint32_t reserved = 1U << 29;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint64_t from_ustat1 = 0x773e39000000;
+  constexpr std::uint32_t first_value = 0x1122;
+  constexpr std::uint32_t second_value = 0x3344;
+  fixture::Program program(std::array{fixture::immediate(mode1, bank),
+                                      nop,
+                                      fixture::immediate(2, first_value),
+                                      from_ustat1,
+                                      nop,
+                                      fixture::immediate(2, second_value)});
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = reserved;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(3), 3, 4) && core.registers().mode1 == (bank | reserved) &&
+            core.registers().pe[0].data[1][2] == (first_value << 8) &&
+            core.registers().pe[0].data[0][2] == 0,
+        "MODE1 immediate write used the old bank or changed reserved bits");
+  check(fixture::completed(core.run(3), 3, 4) && core.registers().mode1 == reserved &&
+            core.registers().pe[0].data[0][2] == (second_value << 8) &&
+            core.registers().pe[0].data[1][2] == (first_value << 8),
+        "MODE1 restore from USTAT1 failed to select the primary bank");
+}
+
 void visa_interrupt_return() {
   constexpr std::uint32_t foreground = 0x120114;
   constexpr std::uint32_t handler = 0x120241;
@@ -1417,6 +1500,8 @@ int main() {
     visa_compact_register_moves();
     visa_compact_compute();
     visa_immediate_shift();
+    mode_data_write();
+    mode_register_moves();
     visa_interrupt_return();
     visa_code_alias();
   });

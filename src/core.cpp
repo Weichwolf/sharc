@@ -566,6 +566,15 @@ struct Core::Impl {
     return {.progress = {}, .execution = state.execution, .has_fault = true, .fault = state.fault};
   }
 
+  RunResult encoded_failure(const detail::ControlWords &control, const char *message) {
+    auto result = fail(FaultReason::unsupported_feature, message);
+    result.fault.instruction = control[detail::fault_instruction];
+    result.fault.instruction_bits =
+        static_cast<std::uint8_t>(control[detail::fault_instruction_bits]);
+    state.fault = result.fault;
+    return result;
+  }
+
   std::optional<RunResult> native_failure(const detail::ControlWords &control, Progress progress) {
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
     RunResult result;
@@ -648,12 +657,8 @@ struct Core::Impl {
         state.fault = result.fault;
         break;
       case detail::NativeExit::invalid_interrupt_return:
-        result = fail(FaultReason::unsupported_feature,
-                      "RTI has no matching stack frame or uses DB with automatic status restore");
-        result.fault.instruction = control[detail::fault_instruction];
-        result.fault.instruction_bits =
-            static_cast<std::uint8_t>(control[detail::fault_instruction_bits]);
-        state.fault = result.fault;
+        result = encoded_failure(
+            control, "RTI has no matching stack frame or uses DB with automatic status restore");
         break;
       case detail::NativeExit::invalid_fifo:
         result = fail(FaultReason::unsupported_feature,
@@ -664,10 +669,11 @@ struct Core::Impl {
         state.fault = result.fault;
         break;
       case detail::NativeExit::unsupported_flag_write:
-        result = fail(FaultReason::unsupported_feature, "FLAGS level write requires an output pin");
-        result.fault.instruction = control[detail::fault_instruction];
-        result.fault.instruction_bits = detail::full_instruction_bits;
-        state.fault = result.fault;
+        result = encoded_failure(control, "FLAGS level write requires an output pin");
+        break;
+      case detail::NativeExit::unsupported_mode_write:
+        result = encoded_failure(
+            control, "MODE1 write needs qualified data controls and a mode-independent successor");
         break;
       case detail::NativeExit::invalid_cache_follower:
         result = fail(FaultReason::unsupported_feature,
@@ -1440,7 +1446,8 @@ void Core::Impl::enter_idle() {
 bool Core::Impl::continue_after(detail::NativeExit reason, bool cache_step, Progress retired) {
   switch (reason) {
     case detail::NativeExit::bound: return cache_step && retired.instructions != 0;
-    case detail::NativeExit::cache_flush: return true;
+    case detail::NativeExit::cache_flush:
+    case detail::NativeExit::mode_transition: return true;
     case detail::NativeExit::interrupt_return:
       interrupt_line(interrupt_frames.back().source).set_service(state.registers, false);
       [[fallthrough]];
@@ -1564,6 +1571,7 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
   switch (reason) {
     case detail::NativeExit::bound:
     case detail::NativeExit::cache_flush:
+    case detail::NativeExit::mode_transition:
     case detail::NativeExit::undeclared:
     case detail::NativeExit::indirect:
     case detail::NativeExit::returned:
