@@ -98,7 +98,7 @@ concurrent whole-image preparation, not partitioning within one image. The curre
 complete normal-word layout binds read and write directions separately and
 explicitly wraps paired word addresses at the top of the space.
 
-Classic ISA support currently includes NOP, immediate moves into data/DAG registers, and
+Classic ISA support currently includes NOP, immediate moves into data/DAG registers or IMASK, and
 conditional compute with the 21 fixed ALU opcodes ADD/SUB, carry/borrow forms,
 AVG, CMP/COMP, PASS, NEG, INC/DEC, ABS, AND/OR/XOR/NOT, MIN/MAX and CLIP. Fixed
 dual ADD/SUB with distinct outputs is lowered but lacks installed ISA qualification.
@@ -111,6 +111,12 @@ state, stored at exits and included in snapshots. Cycle bounds may cross the
 deadline to finish the current instruction; cycle credit cannot wrap under zero.
 External conditions refuse preparation. VISA, timer evolution and remaining
 shifter and memory forms remain unimplemented.
+
+Type 17a writes to IMASK preserve its read-only and reserved bits. The new value
+is readable at retirement, with one further processor clock before it affects
+primary interrupt eligibility (PRM 2.4, Tables A-11 and A-12). Installed-image
+tests cover ordered consecutive writes, cycle and instruction budgets, and
+cross-Core snapshot replay with a pending mask effect in both numerical modes.
 
 Single fixed multiplier computations include register and MR destinations,
 integer and fractional signedness combinations, MAC, MSUB, convergent rounding,

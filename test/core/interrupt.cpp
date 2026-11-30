@@ -25,6 +25,51 @@ constexpr std::uint64_t after_inner_return = 18;
 constexpr std::uint64_t after_outer_return = 22;
 constexpr std::uint64_t asleep = 24;
 
+void irq_mask_write(sharc::ExecutionMode mode) {
+  constexpr unsigned imask = 0x7b;
+  constexpr std::uint32_t reserved = 1U << 7;
+  constexpr std::uint32_t reset_mask = 3;
+  const std::array main{std::uint64_t{0},
+                        fixture::immediate(imask, irq2_mask | reserved),
+                        fixture::immediate(imask, 0),
+                        std::uint64_t{0},
+                        idle};
+  const std::array handler{rti};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, handler);
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  core.set_registers(registers);
+
+  check(fixture::completed(core.run(2), 2, 2) &&
+            core.registers().imask == (irq2_mask | reset_mask) && !core.interrupt_ready(irq2),
+        "immediate IMASK changed interrupt eligibility before its effect clock");
+  const auto enabled = core.save();
+  check(fixture::completed(core.run_until(3), 1, 1) && core.registers().imask == reset_mask &&
+            core.interrupt_ready(irq2),
+        "consecutive IMASK writes failed to apply in order");
+  const auto disabled = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && !core.interrupt_ready(irq2),
+        "clearing IMASK failed to take effect after one processor clock");
+  const auto settled = core.state();
+
+  sharc::Core replay(program.memory(), mode);
+  (void)replay.install(native, fixture::Program::variant_id);
+  replay.restore(enabled);
+  check(!replay.interrupt_ready(irq2) && fixture::completed(replay.run(2), 2, 2) &&
+            !replay.interrupt_ready(irq2) && replay.state() == settled,
+        "snapshot lost the pending IMASK set");
+  replay.restore(disabled);
+  check(replay.interrupt_ready(irq2) && fixture::completed(replay.run(1), 1, 1) &&
+            !replay.interrupt_ready(irq2) && replay.state() == settled,
+        "snapshot lost the pending IMASK clear");
+}
+
 void nested_service(sharc::Core &core,
                     const sharc::NativeImage &native,
                     fixture::Program &program,
@@ -542,6 +587,7 @@ void irq_shadow_after_call_refill() {
 int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
+      irq_mask_write(mode);
       irq_deadlines(mode);
       irq_in_counted_loop(mode);
       irq_shadow_after_arithmetic_abort(mode);
