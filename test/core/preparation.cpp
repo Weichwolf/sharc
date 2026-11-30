@@ -3,6 +3,7 @@
 #include "../support/isa.hpp"
 #include "sharc/core.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <initializer_list>
@@ -10,7 +11,14 @@
 
 namespace {
 constexpr unsigned full_width = 48, wide_width = 32;
+constexpr unsigned register_offset_type = 3;
+constexpr unsigned immediate_offset_type = 4;
+constexpr unsigned immediate_shift_type = 6;
+constexpr unsigned register_modify_type = 7;
+constexpr unsigned absolute_memory_type = 14;
+constexpr unsigned immediate_store_type = 16;
 constexpr unsigned immediate_move_type = 17, index_modify_type = 19, nop_type = 21, idle_type = 22;
+constexpr unsigned flush_cache_type = 20;
 constexpr std::uint64_t classic_branch = 0xc00000001123;
 constexpr std::uint16_t compact_immediate_head = 0x0f81;
 constexpr std::uint16_t immediate_high = 0x1234, immediate_low = 0xabcd;
@@ -38,13 +46,44 @@ sharc::Fault refusal(const sharc::CodeImage &image, const sharc::CompileOptions 
   return {};
 }
 
-void formats() {
-  struct Format {
-    std::uint64_t word;
-    unsigned type, bits;
-  };
+struct Format {
+  std::uint64_t word;
+  unsigned type, bits;
+};
 
+void verify_visa_format(const Format &item, const std::string &name) {
+  constexpr unsigned short_width = 16;
+  constexpr unsigned compute_type = 2;
+  constexpr unsigned register_move_type = 5;
+  constexpr unsigned direct_type = 8;
+  constexpr unsigned return_type = 11;
+  constexpr unsigned counted_type = 12;
+  const auto visa =
+      fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits));
+  constexpr unsigned opcode_shift = 40;
+  const bool standalone_shift =
+      item.type == immediate_shift_type && (item.word >> opcode_shift) == 2;
+  const bool shared = item.type == direct_type || item.type == absolute_memory_type ||
+                      item.type == immediate_move_type || standalone_shift;
+  const bool compact_move = item.bits == wide_width &&
+                            (item.type == immediate_move_type || item.type == register_move_type);
+  if (item.type == nop_type || item.type == compute_type || (item.bits == full_width && shared) ||
+      compact_move || (item.type == return_type && item.bits == short_width)) {
+    check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
+    return;
+  }
+  const auto fault = refusal(visa);
+  const auto expected = item.type == counted_type ? FaultReason::undeclared_entry
+                                                  : FaultReason::unsupported_instruction;
+  check(fault.reason == expected, "format misclassified");
+  check(fault.instruction_bits == item.bits && fault.instruction == item.word,
+        "wrong width or MSB alignment");
+  check(fault.detail.starts_with(name), "wrong instruction class");
+}
+
+void formats() {
   // Synthetic field combinations cover every documented top-level format.
+  constexpr std::uint64_t standalone_shift = 0x020000001123;
   constexpr std::array cases{Format{.word = 0x200000001123, .type = 1, .bits = 48},
                              Format{.word = 0x2000003f0000, .type = 1, .bits = 32},
                              Format{.word = 0x013e00001123, .type = 2, .bits = 48},
@@ -58,7 +97,7 @@ void formats() {
                              Format{.word = 0x700000001123, .type = 5, .bits = 48},
                              Format{.word = 0x7000003f0000, .type = 5, .bits = 32},
                              Format{.word = 0x800000001123, .type = 6, .bits = 48},
-                             Format{.word = 0x020000001123, .type = 6, .bits = 48},
+                             Format{.word = standalone_shift, .type = 6, .bits = 48},
                              Format{.word = 0x040000001123, .type = 7, .bits = 48},
                              Format{.word = 0x0400003f0000, .type = 7, .bits = 32},
                              Format{.word = 0x063e00000100, .type = 8, .bits = 48},
@@ -85,21 +124,20 @@ void formats() {
                              Format{.word = 0x180400000123, .type = 25, .bits = 48},
                              Format{.word = 0x190100000000, .type = 25, .bits = 16}};
   for (const auto &item : cases) {
-    const auto fault = refusal(
-        fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits)));
-    check(fault.reason == FaultReason::unsupported_instruction, "format misclassified");
-    check(fault.instruction_bits == item.bits && fault.instruction == item.word,
-          "wrong width or MSB alignment");
     char suffix = 'c';
     if (item.bits == full_width) { suffix = 'a'; }
     if (item.bits == wide_width) { suffix = 'b'; }
     const auto name = "type " + std::to_string(item.type) + suffix;
-    check(fault.detail.starts_with(name), "wrong instruction class");
+    verify_visa_format(item, name);
     if (item.bits == full_width) {
       const auto image = fixture::image(InstructionSet::isa, item.word);
-      if (item.type == 1 || item.type == 2 || item.type == 5 || item.type == 8 || item.type == 9 ||
-          item.type == 15 || item.type == immediate_move_type || item.type == index_modify_type ||
-          item.type == nop_type || item.type == idle_type) {
+      if (item.type == 1 || item.type == 2 || item.type == register_offset_type ||
+          item.type == immediate_offset_type || item.type == 5 ||
+          item.type == immediate_shift_type || item.type == 8 || item.type == 9 ||
+          item.type == register_modify_type || item.type == absolute_memory_type ||
+          item.type == 15 || item.type == immediate_store_type ||
+          item.type == immediate_move_type || item.type == index_modify_type ||
+          item.type == flush_cache_type || item.type == nop_type || item.type == idle_type) {
         const auto semantic = Core::lower(image);
         check(!semantic.bitcode().empty() && !semantic.exports().empty(),
               "supported classic form has no semantic image");
@@ -126,6 +164,42 @@ void formats() {
   check(fault.instruction_bits == full_width, "VISA marker must not shorten ISA");
 }
 
+void register_modify_encoding() {
+  constexpr std::uint64_t modify_with_add = 0x0441f2001412;
+  constexpr std::array<std::uint64_t, 2> padding{1ULL << 23, 1ULL << 39};
+  for (const auto bit : padding) {
+    const auto word = modify_with_add | bit;
+    const auto fault = refusal(fixture::image(InstructionSet::isa, word));
+    check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
+              fault.address == fixture::code_address && fault.instruction_bits == full_width,
+          "reserved register MODIFY bit lost its encoding fault");
+  }
+}
+
+void dag_transfer_encoding() {
+  constexpr std::array same_address_dag{0x52c008800000ULL,  // IF EQ I1 = DM(I1,M3).
+                                        0xb33900000002ULL}; // PM(2,I9) = L9.
+  for (const auto word : same_address_dag) {
+    const auto fault = refusal(fixture::image(InstructionSet::isa, word));
+    check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
+              fault.address == fixture::code_address && fault.instruction_bits == full_width,
+          "an indexed transfer involving its address DAG must fail preparation");
+  }
+}
+
+void immediate_store_encoding() {
+  constexpr std::uint64_t store = 0x92c0765432ab;
+  constexpr unsigned first_reserved = 32;
+  constexpr unsigned reserved_count = 5;
+  for (unsigned bit = first_reserved; bit < first_reserved + reserved_count; ++bit) {
+    const auto word = store | (std::uint64_t{1} << bit);
+    const auto fault = refusal(fixture::image(InstructionSet::isa, word));
+    check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
+              fault.address == fixture::code_address && fault.instruction_bits == full_width,
+          "reserved immediate-store bit lost its encoding fault");
+  }
+}
+
 void boundaries() {
   auto image = fixture::image(InstructionSet::visa,
                               {0x0001,
@@ -136,7 +210,7 @@ void boundaries() {
                                add_operands});
   for (const auto entry : {0x100U, next_classic_pc, next_visa_pc}) {
     image.variants.front().entries = {entry};
-    check(refusal(image).reason == FaultReason::unsupported_instruction, "valid VISA PC refused");
+    check(!Core::lower(image).exports().empty(), "valid VISA PC refused");
   }
   for (const auto entry : {0x102U, 0x104U, 0x105U, 0x106U}) {
     image.variants.front().entries = {entry};
@@ -233,6 +307,37 @@ void callback_bindings() {
         "duplicate I/O role accepted");
 }
 
+void absolute_data_accesses() {
+  constexpr std::uint64_t dm_read = 0x100100000321;
+  constexpr std::uint64_t compact_move = 0x0f8200010000;
+  constexpr std::uint64_t dm_write = 0x110200000654;
+  constexpr std::uint64_t pm_read = 0x120300000765;
+  constexpr std::uint64_t indexed_dm = 0xa00000000432;
+  auto code = fixture::image(InstructionSet::visa, dm_read);
+  auto &spans = code.variants.front().spans;
+  fixture::append(spans.front(), compact_move, fixture::Width::wide_word);
+  fixture::append(spans.front(), dm_write, fixture::Width::full_word);
+  fixture::append(spans.front(), pm_read, fixture::Width::full_word);
+  constexpr std::uint32_t classic_pc = 0x200;
+  spans.push_back({.address = classic_pc, .instruction_set = InstructionSet::isa, .parcels = {}});
+  fixture::append(spans.back(), indexed_dm, fixture::Width::full_word);
+  const sharc::CompileOptions options{.callbacks = {}, .mode1_context = 0};
+  const auto native = Core::compile(code, options);
+  constexpr std::uint32_t load_address = 0x0321;
+  constexpr std::uint32_t store_address = 0x0654;
+  constexpr std::uint32_t store_pc = 0x0105;
+  constexpr std::array expected{sharc::AbsoluteDataAccess{.variant = fixture::Program::variant_id,
+                                                          .pc = fixture::code_address,
+                                                          .address = load_address,
+                                                          .write = false},
+                                sharc::AbsoluteDataAccess{.variant = fixture::Program::variant_id,
+                                                          .pc = store_pc,
+                                                          .address = store_address,
+                                                          .write = true}};
+  check(std::ranges::equal(expected, native.absolute_data_accesses()),
+        "prepared operands lost the DM address, direction or VISA PC");
+}
+
 void identities() {
   constexpr std::uint64_t floating_add = 0x013e00081123;
   auto image = fixture::image(InstructionSet::isa, floating_add);
@@ -261,22 +366,67 @@ void identities() {
   const auto seed = Core::lower(seed_image);
   check(seed.identity() == Core::load(seed_image, {}, seed.artifact()).identity(),
         "floating seed table failed artifact load");
-  constexpr std::uint64_t logical_shift = 0x013e00200123;
+  constexpr std::uint64_t compiler_jump = 0x180400000123;
   fixture::throws<sharc::PreparationError>(
-      [&] { (void)Core::compile(fixture::image(InstructionSet::isa, logical_shift)); },
+      [&] { (void)Core::compile(fixture::image(InstructionSet::isa, compiler_jump)); },
       "compile bypassed unsupported lowering");
   fixture::throws<sharc::PreparationError>([&] { (void)Core::load(image, {}, {}); },
                                            "empty artifact accepted");
+}
+
+void mode1_context() {
+  constexpr std::uint32_t secondary_bank = 1U << 10;
+  constexpr std::uint32_t irrelevant_interrupt_enable = 1U << 12;
+  constexpr std::uint64_t lshift_right = 0x023e7800ff21;
+  constexpr std::uint64_t rotate_left = 0x023e78020132;
+  constexpr std::uint32_t operand = 0xfedcba98;
+  constexpr std::uint64_t shifted = 0x7f6e5d4c00;
+  const std::array words{
+      fixture::immediate(1, operand), lshift_right, rotate_left, std::uint64_t{0}};
+  fixture::Program program(words);
+  const sharc::CompileOptions options{.callbacks = {}, .mode1_context = secondary_bank};
+  const auto specialized = Core::lower(program.code, options);
+  check(specialized.exports().size() == 1 && Core::lower(program.code).exports().size() > 1,
+        "specified MODE1 context did not restrict the native exports");
+  const auto artifact = specialized.artifact();
+  check(Core::load(program.code, options, artifact).identity() == specialized.identity(),
+        "specialized artifact failed to round trip");
+  fixture::throws<sharc::PreparationError>([&] { (void)Core::load(program.code, {}, artifact); },
+                                           "unrestricted load admitted a specialized artifact");
+  const auto native = Core::compile(program.code, options);
+  Core core(program.memory());
+  sharc::Registers registers;
+  registers.pc = fixture::code_address;
+  registers.mode1 = secondary_bank | irrelevant_interrupt_enable;
+  fixture::install(core, native, registers);
+  check(fixture::completed(core.run(3), 3, 3) && core.registers().pe[0].data[1][2] == shifted &&
+            core.registers().pe[0].data[1][3] == (std::uint64_t{operand} << 8) &&
+            core.registers().pe[0].data[0][2] == 0 && core.registers().pe[0].data[0][3] == 0,
+        "scalar shift used DATAEX or the wrong register bank");
+  registers = core.registers();
+  registers.mode1 = irrelevant_interrupt_enable;
+  core.set_registers(registers);
+  const auto mismatch = core.run(1);
+  check(mismatch.has_fault && mismatch.fault.reason == FaultReason::unsupported_feature &&
+            mismatch.fault.address == registers.pc &&
+            mismatch.fault.detail == "no prepared MODE1 context" &&
+            mismatch.progress == sharc::Progress{},
+        "resume ran native code prepared for a different MODE1 context");
 }
 } // namespace
 
 int main() {
   return fixture::run_test([] {
     formats();
+    register_modify_encoding();
+    dag_transfer_encoding();
+    immediate_store_encoding();
     boundaries();
     declarations();
     transitions();
     callback_bindings();
+    absolute_data_accesses();
     identities();
+    mode1_context();
   });
 }

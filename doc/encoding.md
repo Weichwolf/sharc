@@ -50,6 +50,40 @@ this standalone prefix; malformed-span and reserved-prefix fixtures incorrectly
 called it reserved. The malformed span now uses `0x03`, and explicit
 standalone type-6 fixtures cover recognition and installed execution.
 
+Classic type 18a uses prefix `0x14`, BOP in bits 39:37, the SREG selector
+in bits 35:32 and a 32-bit immediate. BOP values 0, 1, 2, 4 and 5 select
+SET, CLR, TGL, TST and XOR respectively. Bit 36 and BOP values 3, 6 and 7
+are reserved. The low four bits of the SREG-column UREG code select the
+operand, including 0, 1, 14 and 15 for USTAT1–4. See Programming Reference
+2.4, sections 10-1, 10-24 and 10-31.
+
+For the classic bit FIFO opcodes in Table 12-11, CCES assembly of authored
+programs places the register length of BITDEP and BITEXT in the Y field. BITDEP
+reads the data to append from X. `BFFWRP = Rn` also reads the Y field, and
+`Rn = BFFWRP` writes the result field. The standalone immediate forms take the
+length or pointer from DATA and, for a 12-bit length, DATAEX. The installed
+FIFO execution coverage is tracked separately in `isa-coverage.md`.
+
+Authored type-7a register `MODIFY` probes encode the DAG in bit 38, the
+condition in bits 37:33, the source index in 32:30 and the modifier in 29:27.
+Bits 26:24 hold the within-DAG XOR of destination and source. The classic
+full form uses bits 22:0 for compute and leaves bits 39 and 23 clear.
+
+Type 14a uses bits 41 and 40 for PM/DM and direction, bit 39 for the long-word
+override, bits 38:32 for UREG and bits 31:0 for the full address. Type 16a
+places I in bits 43:41, M in 40:38, the DAG selector in bit 37 and the immediate
+in bits 31:0. CCES assembly of authored probes left bits 36:32 clear. Classic
+preparation rejects those five reserved bits on type 16a.
+
+Classic types 3a, 4a and 6 place I in bits 43:41. Types 3a and 6 select M in
+40:38, the bus in 32 and the direction in 31. Type 3a uses bit 44 for
+post-modification, bit 30 for the long-word override and 29:23 for UREG.
+Type 4a puts the bus, direction and post-modification in bits 40:38 and
+the signed six-bit displacement in 32:27. Type 6 always post-modifies I.
+Types 4a and 6 both select the transfer data register in 26:23. The type-6
+memory form uses the `0x8` prefix in bits 47:44 and retains the separate
+immediate shifter fields.
+
 The 1001 VISA prefix uses additional discriminator bits to separate full-width
 immediate stores, compact immediate stores/offset transfers and short transfers.
 The optional-compute marker is tested only in the families that define it;

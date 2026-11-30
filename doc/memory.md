@@ -1,21 +1,24 @@
 # Prepared memory access
 
-The core executes classic type 15 pre-indexed and type 1a parallel post-indexed
-data-register transfers over the declared storage views, with checked runtime
-I/O. Forced long-word instruction encodings and code-changing stores remain
-open. The reference is Programming Reference 2.4,
-sections 2-6–2-7, 4-110, 6-10–6-31, 7-36–7-40, 9-7–9-9, 9-56–9-59 and
-10-5/21/31/32, pinned in `reference-manifest.json`.
+The core executes classic absolute type 14, pre-indexed type 15 and parallel
+post-indexed type 1a data-register transfers, and type 16 immediate stores.
+Types 14 and 15 include the data-register long-word override. These forms use
+the declared storage views and checked runtime I/O. The reference is Programming
+Reference 2.4, sections 2-6–2-13, 4-110, 6-10–6-31, 7-36–7-40, 9-7–9-9,
+9-53–9-61 and 10-5/20–22, pinned in `reference-manifest.json`.
 
 ## Layout and storage
 
 A region in the instruction's program or data address space selects the view and
-permissions. Data views must be disjoint within each space, as must instruction
-views. An instruction view may alias a data view. Zero-length regions contribute
-no addresses. A region must fit the 32-bit address space.
+permissions. Instruction-fetch views, packed 48-bit data views and ordinary data
+views are each disjoint within their own group and address space. For example,
+one address can select three views for a classic instruction fetch, a combined
+PX move and a normal 32-bit data move. Zero-length regions contribute no
+addresses. A region must fit the 32-bit address space.
 
-Values are serialized little-endian. One short, normal, long, extended or
-instruction word occupies 2, 4, 8, 5 or 6 bytes respectively. The address selects
+Values are serialized little-endian. Short, normal, long and extended words
+occupy 2, 4, 8 and 5 bytes respectively. Packed 48-bit data and classic
+instruction words occupy 6 bytes. The address selects
 `byte_offset + (address - first) * byte_stride` in the lent storage id. An
 initialized data region needs a stride at least as large as its word width and
 storage for its entire declared range. Padding and unaligned byte offsets are
@@ -34,18 +37,128 @@ through the explicit register and the upper 32 bits through its same-PE neighbor
 (`register ^ 1`). An extended word transfers all 40 raw bits. Transfers preserve
 flags and use the same raw format in Strict and FastFP32.
 
+The `(LW)` qualifier on a normal-word address uses the original address and
+the following word. The explicit register supplies the first word and its
+same-PE neighbor supplies the second, including in SIMD. An indexed broadcast
+read copies both results into the other PE. The qualifier leaves the short,
+long and extended addressing rules unchanged, as specified by Programming
+Reference 2.4, section 6-8. The core resolves both normal-word layouts before
+access and uses their declared strides and callbacks in address order. A
+completed odd-address normal-word pair sets STKYx.U64MA and IRPTL.IICDI when
+MODE2.U64MAE is set. See `numeric-reference.md` for the unaligned placement
+and short-word differences observed in CCES.
+
 ## Address and lane behavior
 
-The address is I plus the instruction's 32-bit displacement. A type 15 transfer
-leaves I unchanged. Circular and bit-reverse post-modification do not apply to
-this pre-indexed operation. Programs must obey the manual's restriction that
-pre-indexing does not change the address space.
+Type 15 takes its address from I plus the instruction's 32-bit displacement.
+It leaves I unchanged. Circular and bit-reverse post-modification do not apply
+to this pre-indexed operation. Programs must obey the manual's restriction
+that pre-indexing does not change the address space.
+
+Type 14 takes the full unsigned address from the instruction. It leaves the
+DAGs unchanged and ignores their broadcast and bit-reverse settings. An
+explicit S register selects PEy first, with the complementary register used
+for a paired access.
+
+Classic type 3a selects a DAG modifier register, type 4a carries a signed
+six-bit modifier, and type 6 pairs an immediate shifter operation with a DAG
+register post-modification. Types 3a and 4a can pre-index without changing I,
+or access the old I and post-modify it once. Circular and bit-reverse settings
+apply to the post-modified form. The type-3a data-register forms can also
+select S registers and the long-word override.
+
+In conditional single-bus packets, SIMD predicates gate the explicit and
+complementary transfers independently. With explicit S, the PEx predicate
+still controls the explicit memory transfer. SISD broadcast copies an admitted
+read to both data files. An inactive transfer performs no permission check,
+callback or store check. The explicit address's declared view determines the
+stride even when only the complementary transfer is active. If that view is
+absent, the checked path can infer it from a unique normal word at offset one
+or short word at offset two. Two matching views are ambiguous and cause an
+explicit memory refusal. A fault-free post-modifying packet updates the shared
+index once if either predicate is true, including an implicit-only wide read
+whose explicit register pair is masked. Either selected lane admits a long-word
+store from the explicit register pair. Compute and stores use the old operands,
+and an admitted load takes precedence over an aliased compute result.
+
+Classic types 3a, 14a and 15a also transfer I, M, L or B. Indexed transfers
+must use a register from the other DAG. The register operand and address use
+their independently selected physical banks. A load into a DAG register
+uses the explicit address when either PE is selected. SIMD normal- and
+short-word stores use the same DAG register for each selected word.
+Short loads apply SSE. Extended transfers use bits 39:8 for the 32-bit
+register and store with a zero extension byte. A long access transfers the
+named register and its even/odd neighbor within the same register class,
+with the named register supplying or receiving the low word. A forced
+long access uses successive normal-word addresses, including when the
+address is odd. Register writeback waits for both reads to succeed.
+
+USTAT1/2, USTAT3/4 and PX1/PX2 each form a complementary pair. In scalar
+memory views the explicit and implicit transfers use separate lane predicates.
+An indexed long-word load or store uses the named register for the low word
+and its peer for the high word. Broadcast copies the pair in complementary
+order when the implicit read is selected. Absolute long-word loads into one
+USTAT or PX half select the high word, following the simulator observations.
+Absolute stores use the named register and its peer as specified for USTAT
+in the programming reference. The simulator duplicates the named word in
+this form, so silicon confirmation remains open for both register classes.
+
+Types 3a, 14a and 15a also store the current loop preload, mode, flag and
+interrupt registers listed in [ISA coverage](isa-coverage.md). ASTATx/y and
+STKYx/y supply the named register to the explicit transfer and its counterpart
+to the implicit transfer. An unconditional extended store uses the named
+word in bits 39:8. The named register supplies the low word in a long store,
+including forced normal-word pairs. ASTAT and STKY supply their counterpart
+as the high word, and an unpaired register supplies the same word twice.
+Parallel compute leaves the old status available to the store.
+
+Loads into LCNTR in types 3a, 14a and 15a use one register destination.
+The explicit predicate enables the read and writeback. An implicit-only
+post-modifying packet still advances the shared index. Short loads use SSE
+and extended loads discard the extension byte. A long load selects the upper
+word for absolute addressing and the lower word for indexed addressing. Both
+normal-word reads of a forced long pair must succeed before the register,
+parallel compute or index changes.
+
+Loads into ASTATx/y and STKYx/y use separate explicit and complementary predicates in
+normal and short views. Indexed long loads deliver the low word to the named
+register and the high word to its peer when the explicit lane is selected.
+Absolute long loads use the high word and write only the named register.
+A forced long load in a normal view follows the same writeback rules after
+both reads. ASTAT readback and the conditional pipeline observe the result
+at different points. STKY readback reflects the completed load immediately
+and preserves the sequencer-managed stack flags in STKYx.
+
+Combined PX can transfer all 64 bits through a long-word view or a forced
+long-word access to two successive normal words. Long-word broadcast selects
+the reversed halves if its implicit transfer is selected. For an unqualified
+move at a normal-word address, declare a `MemoryView::packed_48` layout for
+the three-column access, alongside any ordinary layout at the same addresses.
+The packed access takes PX bits 63:16 as a six-byte payload and clears the
+low 16 bits on a load. At a short-word address, three consecutive 16-bit
+cells hold the same payload, with the lowest address supplying bits 31:16.
+The `(LW)` override applies to normal-word layouts. Masked reads have no
+memory effects. A 48-bit load needs PEx or an enabled broadcast selected
+by PEy. Either selected lane permits a store of the complete payload. A
+post-modifying transfer updates the shared index once if either lane is selected.
+Checked short-word callbacks run in address order and report the faulting
+cell. A refused callback keeps the instruction from retiring. Successful
+earlier stores remain visible, and the register, compute and index effects
+wait for the whole transfer. Code coherence checks use the selected physical
+view, including for a packed layout that aliases executable storage.
 
 Type 1a transfers address DM using DAG1 and PM using DAG2. Both addresses use
 their old I. The packet updates each I once using the selected signed M from the
 same DAG. CBUFEN enables circular limits and the documented I7/I15 overflow
 effects. BR0 and BR8 reverse the I0/I8 bus address before the paired lane offset.
 The post-modifier still updates the original unreversed I.
+
+Type 16 uses the same post-modification for its selected bus. Paired stores
+use the same immediate in both lanes. The extended view receives the 32-bit
+immediate in bits 39:8 with a zero extension, and the long view receives the
+32-bit value in both halves. The shared index update follows the transfer. If
+an implicit callback refuses a store, a completed explicit write remains
+visible and the index retains its original value.
 
 The I register comes from the selected physical DAG bank: I0–3, I4–7, I8–11 and
 I12–15 have independent bank selections. Data-file bank selection remains separate.
@@ -183,6 +296,11 @@ at that transfer. Earlier effects remain visible, and the faulting instruction
 has no register writeback, index update or retirement. Callback code may call
 `request_yield()` to return at the next complete instruction boundary, including
 the resolved destination after a delay slot. Execution re-entry is rejected.
+
+`NativeImage::absolute_data_accesses()` lists the variant, guest PC, word
+address and direction of prepared absolute DM operands. The consumer can
+match these against its device map before scheduling a transfer. Indexed, PM
+and forced long-word operands are outside this list.
 
 `CompileOptions::callbacks` can bind `read` and `write` to definitions
 provided by the consumer's LLVM link. The semantic artifact declares each used

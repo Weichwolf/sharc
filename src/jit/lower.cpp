@@ -56,23 +56,98 @@ constexpr unsigned average = 0x09, compare = 0x0a, compare_unsigned = 0x0b;
 constexpr unsigned pass = 0x21, negate = 0x22, add_carry_only = 0x25, subtract_borrow = 0x26;
 constexpr unsigned increment = 0x29, decrement = 0x2a, absolute = 0x30;
 constexpr unsigned bit_and = 0x40, bit_or = 0x41, bit_xor = 0x42, bit_not = 0x43;
-constexpr unsigned minimum = 0x61, maximum = 0x62, clip = 0x63, dual_add_subtract = 0x70;
+constexpr unsigned minimum = 0x61, maximum = 0x62, clip = 0x63;
 } // namespace alu
+
+namespace shift {
+constexpr unsigned logical = 0x00, arithmetic = 0x04, rotate = 0x08;
+constexpr unsigned logical_or = 0x20, arithmetic_or = 0x24;
+constexpr unsigned extract = 0x40, deposit = 0x44, extract_signed = 0x48, deposit_signed = 0x4c;
+constexpr unsigned deposit_or = 0x64, deposit_or_signed = 0x6c;
+constexpr unsigned fifo_extract = 0x50, fifo_peek = 0x58, fifo_read = 0x70, fifo_deposit = 0x74,
+                   fifo_write = 0x7c;
+constexpr unsigned fifo_bits = 64;
+constexpr unsigned fifo_pointer_mask = 127;
+constexpr unsigned fifo_length_limit = 32;
+constexpr unsigned exponent = 0x80, exponent_extended = 0x84, leading_zero = 0x88,
+                   leading_one = 0x8c;
+constexpr unsigned set_bit = 0xc0, clear_bit = 0xc4, toggle_bit = 0xc8, test_bit = 0xcc;
+constexpr std::array count_ops{logical,
+                               arithmetic,
+                               rotate,
+                               logical_or,
+                               arithmetic_or,
+                               set_bit,
+                               clear_bit,
+                               toggle_bit,
+                               test_bit};
+constexpr std::array field_ops{
+    extract, deposit, extract_signed, deposit_signed, deposit_or, deposit_or_signed};
+constexpr std::array leading_ops{exponent, exponent_extended, leading_zero, leading_one};
+
+bool field(unsigned opcode) {
+  return std::ranges::find(field_ops, opcode) != field_ops.end();
+}
+
+bool fifo_transfer(unsigned opcode) {
+  return opcode == fifo_deposit || opcode == fifo_extract || opcode == fifo_peek;
+}
+
+bool fifo(const Compute &compute) {
+  return ((compute.kind == ComputeKind::shifter || compute.kind == ComputeKind::shift_immediate) &&
+          (fifo_transfer(compute.opcode) || compute.opcode == fifo_write)) ||
+         (compute.kind == ComputeKind::shifter && compute.opcode == fifo_read);
+}
+
+bool fifo_transfer(const Compute &compute) {
+  return fifo(compute) && fifo_transfer(compute.opcode);
+}
+} // namespace shift
 
 constexpr unsigned shadow_register_first = 0x50;
 constexpr unsigned system_register_first = 0x60;
-constexpr unsigned interrupt_mask_ureg = 0x7b;
+constexpr unsigned pc_register = 0x63, pcstk_register = 0x64, pcstkp_register = 0x65;
+constexpr unsigned laddr_register = 0x66, curlcntr_register = 0x67;
+constexpr unsigned px_register = 0x6b;
+constexpr unsigned px1_register = 0x6c, px2_register = 0x6d;
+constexpr unsigned emuclk_register = 0x69, emuclk2_register = 0x6a;
+constexpr unsigned ustat1_register = 0x70, ustat3_register = 0x7e;
+enum class ControlRegister : std::uint8_t {
+  lcntr = 0x68,
+  mode1 = 0x72,
+  mmask = 0x73,
+  mode2 = 0x74,
+  flags = 0x75,
+  astat_x = 0x76,
+  astat_y = 0x77,
+  stky_x = 0x78,
+  stky_y = 0x79,
+  irptl = 0x7a,
+  imask = 0x7b,
+  imaskp = 0x7c,
+  lirptl = 0x7d
+};
+constexpr auto lcntr_register = static_cast<unsigned>(ControlRegister::lcntr);
+constexpr auto interrupt_latch_ureg = static_cast<unsigned>(ControlRegister::irptl);
+constexpr auto interrupt_mask_ureg = static_cast<unsigned>(ControlRegister::imask);
+constexpr auto flags_ureg = static_cast<unsigned>(ControlRegister::flags);
+constexpr auto mode1_ureg = static_cast<unsigned>(ControlRegister::mode1);
 constexpr unsigned ureg_mask = 127, byte_mask = 255;
 constexpr unsigned history_older_mask = 0xff00;
 constexpr unsigned history_loop_setup = 1U << 16;
-constexpr unsigned rotate_opcode = 0x08;
+constexpr unsigned history_astat_write = 1U << 17, history_astat_effect = 1U << 18;
+constexpr unsigned history_astat_mask = history_astat_write | history_astat_effect;
+constexpr unsigned history_dag_pair = 1U << 7;
 constexpr unsigned conditional_compute_type = 2;
-constexpr unsigned immediate_shift_type = 6;
 constexpr unsigned register_move_type = 5;
+constexpr unsigned register_modify_type = 7;
 constexpr unsigned immediate_move_type = 17;
+constexpr unsigned system_bit_type = 18;
+constexpr unsigned stack_cache_type = 20;
 constexpr unsigned nop_type = 21;
 constexpr unsigned idle_type = 22;
 constexpr std::uint64_t idle_word = std::uint64_t{1} << 39;
+constexpr std::uint64_t flush_cache_word = 0x170200000000;
 constexpr unsigned direct_branch_type = 8;
 constexpr unsigned computed_branch_type = 9;
 constexpr unsigned return_branch_type = 11;
@@ -81,7 +156,6 @@ constexpr unsigned rti_opcode = 0x0b;
 constexpr unsigned counted_loop_type = 12;
 constexpr unsigned conditional_loop_type = 13;
 constexpr unsigned index_modify_type = 19;
-constexpr std::uint64_t forced_long = std::uint64_t{1} << 39;
 constexpr std::uint64_t relative_branch = std::uint64_t{1} << 40;
 constexpr std::uint64_t call_branch = std::uint64_t{1} << 39;
 constexpr std::uint64_t abort_branch = std::uint64_t{1} << 38;
@@ -96,6 +170,12 @@ constexpr std::uint32_t true_condition = 31;
 constexpr unsigned condition_shift = 33;
 constexpr unsigned immediate_register_shift = 32;
 constexpr unsigned raw_extension_bits = 8;
+constexpr std::uint32_t bit_test_flag = 1U << 18;
+constexpr unsigned compute_hazard = 1, bit_test_hazard = 2, hazard_bits = 2;
+constexpr unsigned pc_stack_history_shift = pending_pc_stack_shift - hazard_bits;
+constexpr unsigned prior_pc_stack_history_shift = prior_pc_stack_shift - hazard_bits;
+constexpr std::uint32_t pc_stack_history_mask = pending_pc_stack_mask >> hazard_bits;
+constexpr std::uint32_t prior_pc_stack_history_mask = prior_pc_stack_mask >> hazard_bits;
 constexpr unsigned loop_opcode_shift = 40;
 constexpr unsigned immediate_count_shift = 24;
 constexpr unsigned loop_count_register_opcode = 0x0d;
@@ -219,25 +299,43 @@ unsigned multifunction_alu_opcode(const Compute &compute) {
 
 bool supported_compute(const Compute &compute) {
   return compute.kind == ComputeKind::none || fixed_multiplier(compute) ||
-         floating_compute(compute) || floating_dual(compute) || floating_multifunction(compute) ||
-         fixed_multifunction(compute) || compute.kind == ComputeKind::mr_transfer ||
+         floating_compute(compute) || compute.kind == ComputeKind::dual_alu ||
+         floating_multifunction(compute) || fixed_multifunction(compute) ||
+         compute.kind == ComputeKind::mr_transfer || shift::fifo(compute) ||
          (compute.kind == ComputeKind::alu &&
           std::ranges::find(fixed_operations, compute.opcode) != fixed_operations.end()) ||
          ((compute.kind == ComputeKind::shifter || compute.kind == ComputeKind::shift_immediate) &&
-          compute.opcode == rotate_opcode);
+          (std::ranges::find(shift::count_ops, compute.opcode) != shift::count_ops.end() ||
+           shift::field(compute.opcode))) ||
+         (compute.kind == ComputeKind::shifter &&
+          std::ranges::find(shift::leading_ops, compute.opcode) != shift::leading_ops.end());
 }
 
 struct IndexModify {
-  unsigned source{}, destination{};
+  unsigned source{}, destination{}, modifier{};
   bool reverse{};
 };
 
+bool modifies_index(const Instruction &op) {
+  return op.type == index_modify_type || op.type == register_modify_type;
+}
+
 IndexModify index_modify(const Instruction &instruction) {
   constexpr unsigned dag_shift = 38;
+  const auto dag = static_cast<unsigned>((instruction.word >> dag_shift) & 1) * 8;
+  if (instruction.type == register_modify_type) {
+    constexpr unsigned source_shift = 30;
+    constexpr unsigned modifier_shift = 27;
+    constexpr unsigned destination_shift = 24;
+    const auto source = static_cast<unsigned>((instruction.word >> source_shift) & 7);
+    const auto change = static_cast<unsigned>((instruction.word >> destination_shift) & 7);
+    return {.source = source + dag,
+            .destination = (source ^ change) + dag,
+            .modifier = static_cast<unsigned>((instruction.word >> modifier_shift) & 7) + dag};
+  }
   constexpr unsigned destination_shift = 35;
   constexpr unsigned source_shift = 32;
   constexpr auto reverse = std::uint64_t{1} << 39;
-  const auto dag = static_cast<unsigned>((instruction.word >> dag_shift) & 1) * 8;
   const auto source = static_cast<unsigned>((instruction.word >> source_shift) & 7);
   return {.source = source + dag,
           .destination =
@@ -279,8 +377,194 @@ bool dag_register(unsigned reg) {
   return reg >= 0x10 && reg < shadow_register_first;
 }
 
+bool px_half(unsigned reg) {
+  return reg == px1_register || reg == px2_register;
+}
+
+bool user_status(unsigned reg) {
+  return (reg & ~1U) == ustat1_register || (reg & ~1U) == ustat3_register;
+}
+
+bool paired_system_register(unsigned reg) {
+  return px_half(reg) || user_status(reg);
+}
+
+unsigned complementary_register(unsigned reg) {
+  return data_register(reg) ? reg ^ shadow_register_first : reg ^ 1;
+}
+
+bool ordinary_ureg(unsigned reg) {
+  return data_register(reg) || dag_register(reg) || paired_system_register(reg);
+}
+
+bool astat_register(unsigned reg) {
+  return (reg & ~1U) == static_cast<unsigned>(ControlRegister::astat_x);
+}
+
+bool stky_register(unsigned reg) {
+  return (reg & ~1U) == static_cast<unsigned>(ControlRegister::stky_x);
+}
+
+bool lane_status_register(unsigned reg) {
+  return astat_register(reg) || stky_register(reg);
+}
+
+bool clock_register(unsigned reg) {
+  return reg == emuclk_register || reg == emuclk2_register;
+}
+
+bool stack_register(unsigned reg) {
+  return reg == pcstk_register || reg == pcstkp_register || reg == laddr_register ||
+         reg == curlcntr_register;
+}
+
+bool writable_ureg(unsigned reg) {
+  return ordinary_ureg(reg) || reg == px_register || reg == lcntr_register || stack_register(reg) ||
+         lane_status_register(reg);
+}
+
+std::optional<std::size_t> scalar_control_slot(unsigned reg) {
+  using enum ControlRegister;
+  switch (reg) {
+    case std::to_underlying(lcntr): return lcntr_slot;
+    case std::to_underlying(mode1): return mode_slot;
+    case std::to_underlying(mmask): return mode_mask_slot;
+    case std::to_underlying(mode2): return mode2_slot;
+    case std::to_underlying(flags): return flags_slot;
+    case std::to_underlying(irptl): return interrupt_latch_slot;
+    case std::to_underlying(imask): return interrupt_mask_slot;
+    case std::to_underlying(imaskp): return interrupt_mask_pointer_slot;
+    case std::to_underlying(lirptl): return extended_interrupt_slot;
+    default: return std::nullopt;
+  }
+}
+
+bool unpaired_control_register(unsigned reg) {
+  return reg == pc_register || stack_register(reg) || clock_register(reg) ||
+         scalar_control_slot(reg).has_value();
+}
+
+bool readable_control_register(unsigned reg) {
+  return lane_status_register(reg) || unpaired_control_register(reg);
+}
+
+std::size_t user_status_slot(unsigned reg) {
+  return ustat_slot + ((reg < ustat3_register ? 0U : 2U) + (reg & 1U));
+}
+
+enum class SystemBitOperation : std::uint8_t {
+  set = 0,
+  clear = 1,
+  toggle = 2,
+  test = 4,
+  compare = 5
+};
+
+SystemBitOperation system_bit_operation(const Instruction &op) {
+  constexpr unsigned operation_shift = 37;
+  return static_cast<SystemBitOperation>((op.word >> operation_shift) & 7);
+}
+
+bool tests_system_bits(SystemBitOperation operation) {
+  return operation == SystemBitOperation::test || operation == SystemBitOperation::compare;
+}
+
+unsigned condition_hazard(const Instruction &op) {
+  if (op.compute.kind != ComputeKind::none) { return compute_hazard; }
+  return op.type == system_bit_type && tests_system_bits(system_bit_operation(op)) ? bit_test_hazard
+                                                                                   : 0U;
+}
+
+unsigned condition_hazard_mask(unsigned condition) {
+  constexpr unsigned bit_test_condition = 13;
+  return (condition & 15) == bit_test_condition ? compute_hazard | bit_test_hazard : compute_hazard;
+}
+
+unsigned system_bit_register(const Instruction &op) {
+  constexpr unsigned register_shift = 32;
+  constexpr unsigned sreg_prefix = 0x70;
+  return sreg_prefix | static_cast<unsigned>((op.word >> register_shift) & 15);
+}
+
+bool writes_flags(const Instruction &op) {
+  return op.type == system_bit_type && system_bit_register(op) == flags_ureg &&
+         !tests_system_bits(system_bit_operation(op));
+}
+
+// Programming Reference rev. 2.4, A-5. Preserve the other bits on full writes.
+constexpr std::uint32_t writable_mode_bits = 0x01e1fcff;
+constexpr std::uint32_t supported_mode_data_bits =
+    circular_mode | rounding32_mode | dag1_low_mode | dag1_high_mode | dag2_low_mode |
+    dag2_high_mode | low_bank_mode | high_bank_mode | multiplier_swap_mode;
+
+bool writes_mode_bits(const Instruction &op) {
+  constexpr auto writable = interrupt_mode_bits | supported_mode_data_bits;
+  return op.type == system_bit_type && system_bit_register(op) == mode1_ureg &&
+         !tests_system_bits(system_bit_operation(op)) &&
+         (static_cast<std::uint32_t>(op.word) & ~writable) == 0;
+}
+
+bool writes_mode_value(const Instruction &op) {
+  if (op.type == immediate_move_type) {
+    return ((op.word >> immediate_register_shift) & ureg_mask) == mode1_ureg;
+  }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && move.destination == mode1_ureg && user_status(move.source) &&
+         ((op.word >> condition_shift) & true_condition) == true_condition;
+}
+
+bool loads_mode_from_memory(const Instruction &op) {
+  if (op.type != absolute_memory_type) { return false; }
+  const auto move = memory_move(op);
+  return !move.write && move.reg == mode1_ureg;
+}
+
+bool writes_mode(const Instruction &op) {
+  return writes_mode_bits(op) || writes_mode_value(op) || loads_mode_from_memory(op);
+}
+
+bool mode_write_successor(const Instruction &op) {
+  if (op.type == nop_type || op.type == system_bit_type || writes_mode_value(op)) { return true; }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && user_status(move.destination) &&
+         (user_status(move.source) || move.source == mode1_ureg);
+}
+
+bool writes_interrupt_bits(const Instruction &op) {
+  if (op.type != system_bit_type || tests_system_bits(system_bit_operation(op))) { return false; }
+  const auto reg = system_bit_register(op);
+  return reg == interrupt_latch_ureg || reg == interrupt_mask_ureg;
+}
+
+bool writes_lirptl_mask(const Instruction &op) {
+  return op.type == system_bit_type &&
+         system_bit_register(op) == std::to_underlying(ControlRegister::lirptl) &&
+         !tests_system_bits(system_bit_operation(op)) &&
+         (static_cast<std::uint32_t>(op.word) & ~lirptl_enable_mask) == 0;
+}
+
 unsigned dag_number(unsigned reg) {
   return reg - 0x10;
+}
+
+bool dag_memory_read(const MemoryMove &move) {
+  return !move.write && dag_register(move.reg);
+}
+
+bool unpaired_control_load(unsigned reg) {
+  return reg == lcntr_register || reg == mode1_ureg || stack_register(reg);
+}
+
+bool selects_packed_view(const MemoryMove &move) {
+  return move.reg == px_register && !move.force_long;
+}
+
+bool supported_memory_view(const MemoryMove &move, MemoryView view) {
+  if (view == MemoryView::packed_48) { return selects_packed_view(move); }
+  return move.reg != px_register || view == MemoryView::long_word ||
+         view == MemoryView::short_word || (view == MemoryView::normal_word && move.force_long);
 }
 
 unsigned loaded_register(const Instruction &op) {
@@ -288,7 +572,33 @@ unsigned loaded_register(const Instruction &op) {
   if (op.type == immediate_move_type) {
     return static_cast<unsigned>((op.word >> immediate_register_shift) & ureg_mask);
   }
+  if (single_memory_transfer(op.type) || conditional_memory(op)) {
+    const auto move = memory_move(op);
+    if (!move.write) { return move.reg; }
+  }
   return 0;
+}
+
+std::uint32_t immediate_register_value(const Instruction &op) {
+  if (op.bits == wide_instruction_bits) {
+    constexpr std::uint32_t sign = 0x8000;
+    const auto value = static_cast<std::uint16_t>(op.word >> short_instruction_bits);
+    return (value ^ sign) - sign;
+  }
+  return static_cast<std::uint32_t>(op.word);
+}
+
+bool writes_stack_pointer(const Instruction &op) {
+  const auto reg = loaded_register(op);
+  if (reg == pcstkp_register) { return true; }
+  return reg == pcstk_register && (single_memory_transfer(op.type) || conditional_memory(op)) &&
+         memory_move(op).addressing != MemoryAddressing::absolute;
+}
+
+bool edits_loop_address(const Instruction &op) {
+  return loaded_register(op) == laddr_register &&
+         (op.type == immediate_move_type ||
+          (op.type == register_move_type && op.compute.kind == ComputeKind::none));
 }
 
 bool branch(const Instruction &op) {
@@ -298,6 +608,15 @@ bool branch(const Instruction &op) {
 
 bool idle(const Instruction &op) {
   return op.type == idle_type && op.word == idle_word;
+}
+
+bool flush_cache(const Instruction &op) {
+  return op.type == stack_cache_type && op.word == flush_cache_word;
+}
+
+bool program_data_access(const Instruction &op) {
+  return std::ranges::any_of(
+      memory_moves(op), [](const MemoryMove &move) { return move.space == MemorySpace::program; });
 }
 
 bool interrupt_return(const Instruction &op) {
@@ -324,13 +643,30 @@ bool indirect_branch(const Instruction &op) {
 }
 
 unsigned branch_condition(const Instruction &op) {
+  if (op.type == conditional_compute_type && op.bits != full_instruction_bits) {
+    return true_condition;
+  }
   return static_cast<unsigned>((op.word >> condition_shift) & true_condition);
 }
 
 bool observes_not_lce(const Instruction &op) {
   return branch_condition(op) == loop_counter_expired &&
          (branch(op) || op.type == conditional_compute_type || op.type == immediate_shift_type ||
-          op.type == register_move_type);
+          conditional_memory(op) || op.type == register_move_type ||
+          op.type == register_modify_type);
+}
+
+bool observes_astat_condition(const Instruction &op) {
+  return branch_condition(op) != true_condition && !observes_not_lce(op) &&
+         (branch(op) || conditional_memory(op) || op.type == conditional_compute_type ||
+          op.type == immediate_shift_type || op.type == register_move_type ||
+          op.type == register_modify_type);
+}
+
+bool writes_astat(const Instruction &op) {
+  return astat_register(loaded_register(op)) ||
+         (op.type == system_bit_type && astat_register(system_bit_register(op)) &&
+          !tests_system_bits(system_bit_operation(op)));
 }
 
 bool delayed(const Instruction &op) {
@@ -338,7 +674,10 @@ bool delayed(const Instruction &op) {
 }
 
 std::uint32_t next_pc(const Instruction &op, unsigned words = 1) {
-  return (op.address + words) & maximum_pc;
+  const auto units = op.instruction_set == InstructionSet::visa
+                         ? static_cast<unsigned>(op.bits / short_instruction_bits)
+                         : 1U;
+  return (op.address + words * units) & maximum_pc;
 }
 
 std::uint32_t call_resume(const Instruction &op) {
@@ -352,15 +691,20 @@ bool loop_setup(const Instruction &op) {
 struct LoopShape {
   std::uint32_t start{}, end{};
   unsigned length{}, term{};
+  unsigned address_units{1};
   bool has_reentry{};
   bool has_tail_abort{};
   bool suspends_enclosing_tail{};
+  bool delayed_call{};
+  bool program_store_before_fetch{};
 
   bool operator==(const LoopShape &) const = default;
 
   [[nodiscard]] bool counted() const { return term == loop_counter_expired; }
 
   [[nodiscard]] bool arithmetic() const { return !counted() && term != true_condition; }
+
+  [[nodiscard]] bool deferred() const { return length > (maximum_pc >> 1); }
 
   [[nodiscard]] bool short_body() const {
     return length < loop_fetch_distance || (counted() && length == loop_fetch_distance);
@@ -428,9 +772,14 @@ std::uint64_t loop_return_payload(std::uint32_t call_pc, const LoopShape &shape)
 }
 
 const LoopShape *loop_return_at(std::uint32_t pc, const LoopMap &calls) {
+  const auto delayed_site = calls.find((pc - (delay_slot_count + 1)) & maximum_pc);
+  if (delayed_site != calls.end() && delayed_site->second.delayed_call) {
+    return &delayed_site->second;
+  }
   const auto call_pc = (pc - 1) & maximum_pc;
   const auto site = calls.find(call_pc);
-  if (site != calls.end() && loop_return_payload(call_pc, site->second) != 0) {
+  if (site != calls.end() && !site->second.delayed_call &&
+      loop_return_payload(call_pc, site->second) != 0) {
     return &site->second;
   }
   // A taken short endpoint CALL returns to the live buffer's header.
@@ -471,16 +820,19 @@ struct LoopPlan {
   std::set<std::size_t> lce_slots;
   std::map<std::uint32_t, std::size_t> long_tail_indices;
   std::size_t long_tail_count{};
+  bool deferred{};
 
   bool operator==(const LoopPlan &) const = default;
 };
 
 LoopShape loop_shape(const Instruction &op) {
-  const auto length = static_cast<std::uint32_t>(op.word) & maximum_pc;
+  const auto displacement = static_cast<std::uint32_t>(op.word) & maximum_pc;
+  const unsigned units = op.instruction_set == InstructionSet::visa ? 3 : 1;
   return {.start = next_pc(op),
-          .end = next_pc(op, length),
-          .length = length,
-          .term = op.type == counted_loop_type ? loop_counter_expired : branch_condition(op)};
+          .end = (op.address + displacement) & maximum_pc,
+          .length = displacement / units,
+          .term = op.type == counted_loop_type ? loop_counter_expired : branch_condition(op),
+          .address_units = units};
 }
 
 bool register_count(const Instruction &op) {
@@ -518,10 +870,21 @@ unsigned source_register(const Instruction &op) {
   return 0;
 }
 
+unsigned data_source_register(const Instruction &op) {
+  if (single_memory_transfer(op.type) || conditional_memory(op)) {
+    const auto move = memory_move(op);
+    return move.write ? move.reg : 0U;
+  }
+  return source_register(op);
+}
+
+bool reads_emuclk(const Instruction &op) {
+  return clock_register(data_source_register(op));
+}
+
 void validate_loop(const Instruction &op, std::string_view identity) {
   const auto shape = loop_shape(op);
-  constexpr auto negative_offset = 1U << 23;
-  if (shape.length == 0 || shape.length >= negative_offset) {
+  if (shape.length == 0 || (shape.deferred() && shape.counted())) {
     reject(op, identity, FaultReason::invalid_encoding, "DO endpoint must follow the setup");
   }
   if (register_count(op)) {
@@ -605,8 +968,9 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   if (move.swap && (instruction.word & ~swap_allowed) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved register-swap bits");
   }
-  if ((!data_register(move.source) && !dag_register(move.source)) ||
-      (!data_register(move.destination) && !dag_register(move.destination)) ||
+  const bool readable = ordinary_ureg(move.source) || move.source == px_register ||
+                        readable_control_register(move.source);
+  if (!readable || (!writable_ureg(move.destination) && !writes_mode_value(instruction)) ||
       !supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
@@ -635,50 +999,125 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   validate_condition(instruction, identity);
 }
 
-void validate_memory_move(const Instruction &instruction, std::string_view identity) {
-  constexpr unsigned register_shift = 32;
-  constexpr unsigned y_first = 0x50;
-  constexpr unsigned y_limit = 0x60;
-  const auto ureg = (instruction.word >> register_shift) & 0x7f;
-  if ((instruction.word & forced_long) == 0 && (ureg < 16 || (ureg >= y_first && ureg < y_limit))) {
+void validate_memory_register(const Instruction &instruction, std::string_view identity) {
+  const auto move = memory_move(instruction);
+  if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
+    reject(instruction,
+           identity,
+           FaultReason::unsupported_instruction,
+           "indexed MODE1 memory load is not lowered");
+  }
+  if (data_register(move.reg) || paired_system_register(move.reg) || move.reg == px_register ||
+      unpaired_control_load(move.reg) || lane_status_register(move.reg) ||
+      (move.write && readable_control_register(move.reg))) {
     return;
   }
-  reject(instruction,
-         identity,
-         FaultReason::unsupported_instruction,
-         "forced long-word or non-data-register memory transfer is not lowered");
+  if (!dag_register(move.reg)) {
+    reject(instruction,
+           identity,
+           FaultReason::unsupported_instruction,
+           "memory transfer involving a system register is not lowered");
+  }
+  if (move.addressing != MemoryAddressing::absolute && (move.reg & 15) / 8 == move.index / 8) {
+    reject(instruction,
+           identity,
+           FaultReason::invalid_encoding,
+           "indexed memory transfer cannot use a register from its address DAG");
+  }
+}
+
+void validate_memory_move(const Instruction &instruction, std::string_view identity) {
+  if (instruction.type == immediate_memory_store_type) {
+    constexpr auto reserved = std::uint64_t{31} << 32;
+    if ((instruction.word & reserved) != 0) {
+      reject(instruction, identity, FaultReason::invalid_encoding, "reserved immediate store bits");
+    }
+    return;
+  }
+  validate_memory_register(instruction, identity);
 }
 
 void validate_immediate_move(const Instruction &instruction, std::string_view identity) {
   constexpr std::uint64_t reserved_immediate_bit = std::uint64_t{1} << 39;
-  if ((instruction.word & reserved_immediate_bit) != 0) {
+  if (instruction.bits == full_instruction_bits &&
+      (instruction.word & reserved_immediate_bit) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved ISA immediate-move bit");
   }
   const auto reg = loaded_register(instruction);
-  if (data_register(reg) || dag_register(reg) || reg == interrupt_mask_ureg) { return; }
+  if (writable_ureg(reg) || reg == interrupt_latch_ureg || reg == interrupt_mask_ureg ||
+      writes_mode_value(instruction)) {
+    return;
+  }
   reject(instruction,
          identity,
          FaultReason::unsupported_instruction,
          "this universal-register immediate move is not lowered");
 }
 
-void validate_immediate_shift(const Instruction &instruction, std::string_view identity) {
-  constexpr unsigned prefix_shift = 40;
-  if ((instruction.word >> prefix_shift) != 2) {
-    reject(instruction,
+void validate_system_bit(const Instruction &op, std::string_view identity) {
+  constexpr auto reserved_register_bit = std::uint64_t{1} << 36;
+  const auto operation = system_bit_operation(op);
+  if ((op.word & reserved_register_bit) != 0 ||
+      (operation > SystemBitOperation::toggle && !tests_system_bits(operation))) {
+    reject(op, identity, FaultReason::invalid_encoding, "reserved system bit operation or SREG");
+  }
+  const auto reg = system_bit_register(op);
+  if (writes_mode_bits(op) || writes_interrupt_bits(op) || writes_lirptl_mask(op)) { return; }
+  if (writes_flags(op)) {
+    const auto mask = static_cast<std::uint32_t>(op.word);
+    const auto levels = mask & flag_level_mask;
+    if ((mask & (levels << 1)) != 0) {
+      reject(op,
+             identity,
+             FaultReason::invalid_encoding,
+             "FLAGS direction and level write to the same pin");
+    }
+    if (operation == SystemBitOperation::toggle && levels != 0) {
+      reject(op,
+             identity,
+             FaultReason::unsupported_instruction,
+             "FLAGS level toggle timing is not lowered");
+    }
+    return;
+  }
+  if (!user_status(reg) && !lane_status_register(reg) &&
+      !(tests_system_bits(operation) && readable_control_register(reg))) {
+    reject(op,
            identity,
            FaultReason::unsupported_instruction,
-           "parallel immediate shift and memory transfer is not lowered");
+           "system bit operand has effects that are not lowered");
   }
-  constexpr auto allowed = (std::uint64_t{2} << prefix_shift) |
-                           (std::uint64_t{true_condition} << condition_shift) | 0x3fffff;
+}
+
+void validate_immediate_shift(const Instruction &instruction, std::string_view identity) {
+  constexpr unsigned prefix_shift = 40;
+  // DATAEX supplies the high four input bits for the 12-bit forms. The
+  // eight-bit forms take DATA alone (PRM 10-3 and 11-58).
+  constexpr auto data_extension = std::uint64_t{15} << 27;
+  constexpr auto canonical_fields = (std::uint64_t{2} << prefix_shift) |
+                                    (std::uint64_t{true_condition} << condition_shift) |
+                                    data_extension | 0x3fffff;
+  const auto allowed =
+      conditional_memory(instruction) ? ~(std::uint64_t{1} << 22) : canonical_fields;
   if ((instruction.word & ~allowed) != 0) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
-           "standalone immediate shift requires canonical unused fields");
+           "immediate shift requires canonical unused fields");
   }
   validate_condition(instruction, identity);
+  constexpr unsigned last_bit = 31;
+  if (instruction.compute.opcode == shift::test_bit && instruction.compute.immediate > last_bit) {
+    reject(
+        instruction, identity, FaultReason::invalid_encoding, "BTST immediate position exceeds 31");
+  }
+  if (instruction.compute.opcode == shift::fifo_write &&
+      instruction.compute.immediate > shift::fifo_pointer_mask) {
+    reject(instruction,
+           identity,
+           FaultReason::invalid_encoding,
+           "BFFWRP immediate exceeds seven bits");
+  }
   if (!supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
@@ -687,35 +1126,72 @@ void validate_immediate_shift(const Instruction &instruction, std::string_view i
   }
 }
 
-void validate_compute_writeback(const Instruction &instruction, std::string_view identity) {
-  const auto &compute = instruction.compute;
-  const bool tied_alu =
-      compute.kind == ComputeKind::dual_alu && compute.outputs[0] == compute.outputs[1];
-  const bool tied_multifunction =
-      compute.kind == ComputeKind::multiply_dual_alu && compute.outputs[1] == compute.outputs[2];
-  if (tied_alu || tied_multifunction) {
+void validate_conditional_memory(const Instruction &instruction, std::string_view identity) {
+  if (instruction.type == immediate_shift_type) {
+    validate_immediate_shift(instruction, identity);
+    return;
+  }
+  validate_condition(instruction, identity);
+  if (instruction.type == register_offset_memory_type) {
+    validate_memory_register(instruction, identity);
+  }
+  if (!supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
-           "duplicate dual-ALU output priority is unqualified");
+           "single-bus compute operation has no LLVM lowering");
   }
 }
 
-bool supported_standalone_compute(const Compute &compute) {
-  return supported_compute(compute) ||
-         (compute.kind == ComputeKind::dual_alu && compute.opcode == alu::dual_add_subtract);
-}
-
-void validate(const Instruction &instruction, std::string_view identity) {
-  if (instruction.instruction_set != InstructionSet::isa) {
+void validate_register_modify(const Instruction &instruction, std::string_view identity) {
+  constexpr auto reserved = (std::uint64_t{1} << 39) | (std::uint64_t{1} << 23);
+  if ((instruction.word & reserved) != 0) {
+    reject(instruction, identity, FaultReason::invalid_encoding, "reserved register MODIFY bits");
+  }
+  validate_condition(instruction, identity);
+  if (!supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
-           "VISA native pipeline lowering is not implemented");
+           "register MODIFY compute is not lowered");
   }
-  validate_compute_writeback(instruction, identity);
-  if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction)) { return; }
+}
+
+bool visa_compact_flow(const Instruction &op) {
+  if (op.bits != short_instruction_bits) { return false; }
+  if (op.type == nop_type) { return op.word == (std::uint64_t{1} << 32); }
+  constexpr auto compact_delay_or_lr = (std::uint64_t{1} << 38) | (std::uint64_t{1} << 32);
+  return op.type == return_branch_type && (op.word & compact_delay_or_lr) == 0;
+}
+
+bool visa_classic_lowering(const Instruction &op) {
+  if (op.type == conditional_compute_type) { return true; }
+  if (op.bits == wide_instruction_bits) {
+    return op.type == immediate_move_type || op.type == register_move_type;
+  }
+  if (op.bits != full_instruction_bits) { return false; }
+  if (op.type == return_branch_type) { return !delayed(op) && (op.word & loop_reentry) == 0; }
+  if (op.type == counted_loop_type) {
+    constexpr unsigned parcels_per_word = full_instruction_bits / short_instruction_bits;
+    const auto count = static_cast<std::uint16_t>(op.word >> immediate_count_shift);
+    return !register_count(op) && count >= 2 && (op.word & maximum_pc) == parcels_per_word;
+  }
+  return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
+         op.type == absolute_memory_type || op.type == immediate_move_type ||
+         (op.type == immediate_shift_type && !conditional_memory(op)) ||
+         op.type == system_bit_type || op.type == nop_type;
+}
+
+void validate_classic_fields(const Instruction &instruction, std::string_view identity) {
+  if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction) ||
+      flush_cache(instruction)) {
+    return;
+  }
   if (instruction.type == index_modify_type) { return; }
+  if (instruction.type == register_modify_type) {
+    validate_register_modify(instruction, identity);
+    return;
+  }
   if (instruction.type == register_move_type) {
     validate_register_move(instruction, identity);
     return;
@@ -736,38 +1212,63 @@ void validate(const Instruction &instruction, std::string_view identity) {
     validate_loop(instruction, identity);
     return;
   }
-  if (instruction.type == memory_move_type) {
+  if (single_memory_transfer(instruction.type)) {
     validate_memory_move(instruction, identity);
+    return;
+  }
+  if (conditional_memory(instruction)) {
+    validate_conditional_memory(instruction, identity);
     return;
   }
   if (instruction.type == immediate_move_type) {
     validate_immediate_move(instruction, identity);
     return;
   }
+  if (instruction.type == system_bit_type) {
+    validate_system_bit(instruction, identity);
+    return;
+  }
   if (instruction.type == immediate_shift_type) {
     validate_immediate_shift(instruction, identity);
     return;
   }
-  if (instruction.type == parallel_memory_type &&
-      supported_standalone_compute(instruction.compute)) {
+  if (instruction.type == parallel_memory_type && supported_compute(instruction.compute)) {
     return;
   }
   if (instruction.type == conditional_compute_type) {
-    constexpr auto allowed =
-        (std::uint64_t{1} << 40) | (std::uint64_t{true_condition} << condition_shift) | 0x7fffff;
-    if ((instruction.word & ~allowed) != 0) {
-      reject(instruction,
-             identity,
-             FaultReason::invalid_encoding,
-             "reserved conditional-compute bits");
+    if (instruction.bits == full_instruction_bits) {
+      constexpr auto allowed =
+          (std::uint64_t{1} << 40) | (std::uint64_t{true_condition} << condition_shift) | 0x7fffff;
+      if ((instruction.word & ~allowed) != 0) {
+        reject(instruction,
+               identity,
+               FaultReason::invalid_encoding,
+               "reserved conditional-compute bits");
+      }
+      validate_condition(instruction, identity);
     }
-    validate_condition(instruction, identity);
-    if (supported_standalone_compute(instruction.compute)) { return; }
+    if (supported_compute(instruction.compute)) { return; }
   }
   reject(instruction,
          identity,
          FaultReason::unsupported_instruction,
          "instruction family or compute operation has no LLVM lowering");
+}
+
+void validate(const Instruction &instruction, std::string_view identity) {
+  if (instruction.instruction_set == InstructionSet::visa) {
+    if (visa_compact_flow(instruction)) {
+      if (branch(instruction)) { validate_condition(instruction, identity); }
+      return;
+    }
+    if (!visa_classic_lowering(instruction)) {
+      reject(instruction,
+             identity,
+             FaultReason::unsupported_instruction,
+             "VISA form has no qualified native lowering");
+    }
+  }
+  validate_classic_fields(instruction, identity);
 }
 
 constexpr std::size_t status_value = 16;
@@ -783,13 +1284,16 @@ constexpr std::size_t interrupt_latch_value = pc_stack_depth_value + 1;
 constexpr std::size_t loop_grant_value = interrupt_latch_value + 1;
 constexpr std::size_t loop_remaining_value = loop_grant_value + 1;
 constexpr std::size_t tail_value = loop_remaining_value + 1;
-constexpr std::size_t dag_history_value = tail_value + 1;
+constexpr std::size_t astat_written_value = tail_value + 1;
+constexpr std::size_t dag_history_value = astat_written_value + 1;
 constexpr std::size_t index_value = dag_history_value + 1;
 constexpr std::size_t modifier_value = index_value + 16;
 constexpr std::size_t length_value = modifier_value + 16;
 constexpr std::size_t base_value = length_value + 16;
 constexpr std::size_t accumulator_value = base_value + 16;
-constexpr std::size_t state_value_count = accumulator_value + accumulator_banks;
+constexpr std::size_t fifo_value = accumulator_value + accumulator_banks;
+constexpr std::size_t fifo_pointer_value = fifo_value + 1;
+constexpr std::size_t state_value_count = fifo_pointer_value + 1;
 using Values = std::array<llvm::Value *, state_value_count>;
 
 struct Node {
@@ -821,6 +1325,15 @@ struct FixedResult {
   llvm::Value *value{}, *carry{}, *overflow{}, *sign{};
 };
 
+struct ShiftOperands {
+  llvm::Value *source{}, *amount{};
+};
+
+struct ShifterResult {
+  llvm::Value *word{}, *overflow{}, *sign{};
+  bool writes{true}, clears_zero{};
+};
+
 struct MemoryPlan {
   std::array<llvm::Value *, 2> pointers{};
   std::uint64_t stride{};
@@ -829,6 +1342,8 @@ struct MemoryPlan {
 struct MemoryWord {
   llvm::Value *address{}, *host{}, *view{}, *code_event{};
 };
+
+using MemoryRead = std::array<llvm::Value *, 3>;
 
 llvm::Value *resolved_phi(llvm::PHINode *phi) {
   auto *value = phi->getNumIncomingValues() == 0 ? llvm::PoisonValue::get(phi->getType())
@@ -839,9 +1354,13 @@ llvm::Value *resolved_phi(llvm::PHINode *phi) {
 }
 
 struct MemoryOperands {
-  std::array<MemoryWord, 2> words{};
+  std::array<MemoryWord, 3> words{};
+  std::array<llvm::Value *, 2> selected{};
   llvm::Value *callback{};
+  llvm::Value *first_enabled{};
   llvm::Value *paired{};
+  llvm::Value *forced_pair{};
+  llvm::Value *short_px{};
   std::size_t callback_owner{io_slot};
   bool broadcast{};
 };
@@ -886,13 +1405,22 @@ LinkedIoCallbacks declare_io_callbacks(llvm::Module &module, const PreparedImage
 }
 
 bool callback_region(const RegionLayout &layout) {
-  return !layout.initialized && layout.view != MemoryView::instruction && layout.count != 0;
+  return !layout.initialized && !is_instruction_view(layout.view) && layout.count != 0;
 }
 
 std::uint32_t broadcast_mode(const MemoryMove &move) {
-  if (move.write) { return 0; }
+  if (move.write || dag_memory_read(move) || unpaired_control_load(move.reg) ||
+      move.addressing == MemoryAddressing::absolute) {
+    return 0;
+  }
   if (move.index == 1) { return broadcast1_mode; }
   return move.index == 9 ? broadcast9_mode : 0;
+}
+
+bool simd_memory_pair(const MemoryMove &move, std::uint32_t context) {
+  return !dag_memory_read(move) && (move.write || !unpaired_control_load(move.reg)) &&
+         move.reg != px_register && (context & simd_mode) != 0 &&
+         (context & broadcast_mode(move)) == 0;
 }
 
 std::uint32_t reverse_mode(unsigned index) {
@@ -911,7 +1439,7 @@ struct BlockCost {
 };
 
 struct LoopFrame {
-  llvm::Value *index{}, *metadata{}, *matches{};
+  llvm::Value *index{}, *metadata{}, *matches{}, *address{}, *start{};
 };
 
 struct OverlappingLoopFetch {
@@ -921,6 +1449,16 @@ struct OverlappingLoopFetch {
 
 struct LoopConditionSample {
   llvm::Value *status{}, *enabled{}, *interrupt_clocks{};
+};
+
+struct LoopFetchSample {
+  const LoopShape *shape{};
+  llvm::Value *enabled{}, *edited_end{}, *age{};
+  bool returning{};
+};
+
+struct LoopAddressWrite {
+  llvm::Value *raw{}, *selected{};
 };
 
 enum class RefillSample : std::uint8_t { instruction, whole_turn, call_return };
@@ -984,6 +1522,13 @@ void finalize_debug(llvm::Module &module, llvm::DIBuilder &debug) {
   debug.finalize();
 }
 
+struct PipelineWrites {
+  bool pointer{};
+  bool loop_counter{};
+  bool loop_address{};
+  bool mode{};
+};
+
 class Lowering {
 public:
   Lowering(llvm::Module &module,
@@ -995,11 +1540,22 @@ public:
            bool code_transitions,
            std::vector<Instruction> instructions,
            const NativeUnit &unit,
-           const LoopPlan &loops)
+           const LoopPlan &loops,
+           PipelineWrites writes)
       : module_(module),
         memory_mode_(options.memory_mode),
         execution_mode_(options.mode),
         code_transitions_(code_transitions),
+        stack_pointer_effects_(writes.pointer),
+        loop_counter_writes_(writes.loop_counter),
+        loop_address_writes_(writes.loop_address &&
+                             std::ranges::any_of(loops.shapes,
+                                                 [](const auto &entry) {
+                                                   return entry.second.counted() &&
+                                                          !entry.second.short_body();
+                                                 })),
+        deferred_loops_(loops.deferred),
+        tracks_mode_writes_(writes.mode),
         abi_(abi),
         linked_io_(linked_io),
         unit_(unit),
@@ -1109,23 +1665,58 @@ private:
     return builder_.CreateICmpNE(builder_.CreateAnd(status, vector(32, mask)), vector(32, 0));
   }
 
+  llvm::Value *fixed_word(llvm::Value *raw) {
+    return builder_.CreateTrunc(builder_.CreateLShr(raw, vector(64, raw_extension_bits)),
+                                vector_type(32));
+  }
+
+  llvm::Value *raw_words(llvm::Value *words) {
+    return builder_.CreateShl(builder_.CreateZExt(words, vector_type(64)),
+                              vector(64, raw_extension_bits));
+  }
+
+  llvm::Value *pending_astat(const Values &values, unsigned phase) {
+    return builder_.CreateIsNotNull(
+        builder_.CreateAnd(values[dag_history_value], builder_.getInt32(phase)));
+  }
+
+  llvm::Value *unit_admitted(const Values &values, BlockCost cost) {
+    auto *enough_instructions = builder_.CreateICmpUGE(values[instruction_remaining_value],
+                                                       builder_.getInt64(cost.instructions));
+    auto *enough_cycles =
+        builder_.CreateICmpUGE(values[cycle_remaining_value], builder_.getInt64(cost.cycles));
+    auto *pending =
+        builder_.CreateOr(pending_astat(values, history_astat_mask), pending_mode_write(values));
+    auto *clean_status = builder_.CreateNot(pending);
+    return builder_.CreateAnd(builder_.CreateAnd(memory_admitted_, clean_status),
+                              builder_.CreateAnd(enough_instructions, enough_cycles));
+  }
+
+  llvm::Type *state_type(std::size_t index) {
+    if (index < status_value || index == fifo_value) { return vector_type(64); }
+    if (index < instruction_remaining_value || index == fifo_pointer_value) {
+      return vector_type(32);
+    }
+    if (index >= accumulator_value) { return vector_type(accumulator_bits); }
+    if (index == hazard_value) { return builder_.getIntNTy(hazard_bits); }
+    if (index == tail_value || index == astat_written_value) { return builder_.getInt1Ty(); }
+    if (index >= dag_history_value || index == pc_stack_depth_value ||
+        index == interrupt_latch_value) {
+      return builder_.getInt32Ty();
+    }
+    return builder_.getInt64Ty();
+  }
+
   Node node(const std::string &name) {
     Node result;
     result.block = llvm::BasicBlock::Create(module_.getContext(), name, function_);
     llvm::IRBuilder<> start(result.block);
     for (std::size_t i = 0; i < state_value_count; ++i) {
-      if (i >= accumulator_value && !uses_multiplier_) { continue; }
+      if (i >= fifo_value ? !uses_fifo_ : i >= accumulator_value && !uses_multiplier_) { continue; }
       if (i >= index_value && i < accumulator_value && dag_[i - index_value] == nullptr) {
         continue;
       }
-      llvm::Type *type = builder_.getInt64Ty();
-      if (i < instruction_remaining_value) { type = vector_type(32); }
-      if (i < status_value) { type = vector_type(64); }
-      if (i == hazard_value || i == tail_value) { type = builder_.getInt1Ty(); }
-      if (i >= dag_history_value) { type = builder_.getInt32Ty(); }
-      if (i >= accumulator_value) { type = vector_type(accumulator_bits); }
-      if (i == pc_stack_depth_value || i == interrupt_latch_value) { type = builder_.getInt32Ty(); }
-      result.phi[i] = start.CreatePHI(type, 2);
+      result.phi[i] = start.CreatePHI(state_type(i), 2);
     }
     return result;
   }
@@ -1145,6 +1736,7 @@ private:
 
   llvm::Value *condition(const Values &values, unsigned code);
   llvm::Value *condition(const Values &values, const Instruction &op);
+  llvm::Value *compute_condition(const Values &values, const Instruction &op);
   Arithmetic arithmetic(const Values &values, const Compute &compute, unsigned opcode);
   Arithmetic floating(const Values &before, const Compute &compute, FloatingOp operation);
   Arithmetic multiplier(Values &values, const Compute &compute, llvm::Value *selected);
@@ -1165,25 +1757,47 @@ private:
   void spill_accumulator(unsigned bank, llvm::Value *value);
   void write_accumulator(Values &values, unsigned bank, llvm::Value *value, llvm::Value *selected);
   FixedResult word_step(llvm::Value *input, bool decrement);
-  Arithmetic rotation(const Values &values, const Compute &compute);
+  Arithmetic shifter(const Values &values, const Compute &compute);
+  Arithmetic shifter_result(const Values &values, ShifterResult result);
+  ShifterResult shifting(const Values &values, const Compute &compute, ShiftOperands operands);
+  ShifterResult single_bit(unsigned opcode, ShiftOperands operands);
+  ShifterResult shift_field(const Values &values, const Compute &compute, ShiftOperands operands);
+  ShifterResult leading_bits(const Values &values, unsigned opcode, llvm::Value *source);
+  llvm::Value *fifo_operand(const Values &values, const Compute &compute);
+  llvm::Value *fifo_length(const Values &values, const Compute &compute);
+  void guard_fifo(const Values &values, const Instruction &op, bool partial);
+  Arithmetic
+  bit_fifo(Values &values, const Values &before, const Compute &compute, llvm::Value *selected);
+  void load_fifo(Values &values);
+  void spill_fifo(const Values &values);
   Arithmetic status_result(const Values &values,
                            const FixedResult &result,
                            llvm::Value *x,
                            llvm::Value *y,
                            unsigned opcode);
-  void instruction(Values &values, const Instruction &op, bool partial);
-  void memory_instruction(Values &values, const Instruction &op, bool partial);
+  void instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  void memory_instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  void data_transfer(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   void parallel_memory_instruction(Values &values, const Instruction &op, bool partial);
   void modify_instruction(Values &values, const Instruction &op);
-  void dag_modify(Values &values, IndexModify modify, llvm::Value *delta, bool circular);
+  void dag_modify(
+      Values &values, IndexModify modify, llvm::Value *delta, bool circular, llvm::Value *selected);
   void dag_overflow(Values &values, unsigned index, llvm::Value *overflow);
+  void latch_memory_event(Values &values,
+                          llvm::Value *raised,
+                          std::uint32_t sticky,
+                          std::uint32_t interrupt);
   llvm::Value *planned_pointer(const MemoryPlan &plan, llvm::Value *address, unsigned transfer);
   bool plan_changing_memory(const Instruction &op, const MemoryMove &move);
+  llvm::Value *effective_address(const MemoryMove &move, llvm::Value *index, llvm::Value *delta);
+  void postmodify_memory(Values &values, const MemoryMove &move, llvm::Value *selected);
   void resolve_memory(const Values &values,
                       const Instruction &op,
                       const MemoryMove &move,
                       MemoryWord &word,
                       llvm::Value *callback);
+  std::optional<NativeExit>
+  memory_region_failure(const MemoryMove &move, llvm::Value *callback, std::size_t region) const;
   void memory_failure(const Values &values,
                       const Instruction &op,
                       const MemoryMove &move,
@@ -1192,12 +1806,25 @@ private:
   MemoryOperands memory_operands(const Values &values,
                                  const Instruction &op,
                                  const MemoryMove &move,
-                                 bool partial);
-  void resolve_implicit(const Values &values,
-                        const Instruction &op,
-                        const MemoryMove &move,
-                        MemoryOperands &operands);
+                                 bool partial,
+                                 llvm::Value *selected = nullptr);
+  void select_memory_callback(const MemoryMove &move, MemoryOperands &operands);
+  void planned_memory_operands(const Instruction &op,
+                               const MemoryMove &move,
+                               bool simd_pair,
+                               MemoryOperands &operands);
+  llvm::Value *packed_view_at(const MemoryMove &move, llvm::Value *address);
+  llvm::Value *memory_view(const MemoryMove &move, llvm::Value *address);
+  llvm::Value *wide_memory_view(const MemoryMove &move, llvm::Value *view);
+  void resolve_masked_explicit(const Values &values,
+                               const Instruction &op,
+                               const MemoryMove &move,
+                               bool simd_pair,
+                               MemoryOperands &operands);
+  void memory_pair(const MemoryMove &move, bool simd_pair, MemoryOperands &operands);
+  void observe_memory_alignment(Values &values, const MemoryOperands &operands);
   void plan_code_writes();
+  void build_instruction_nodes();
   llvm::Value *check_code_store(const Values &values,
                                 const Instruction &op,
                                 const MemoryMove &move,
@@ -1229,29 +1856,34 @@ private:
     return joined;
   }
 
-  std::array<llvm::Value *, 2> memory_transfer(const Values &values,
-                                               const Instruction &op,
-                                               const MemoryMove &move,
-                                               const MemoryOperands &operands);
+  MemoryRead memory_transfer(const Values &values,
+                             const Instruction &op,
+                             const MemoryMove &move,
+                             const MemoryOperands &operands);
   llvm::Value *direct_word(const MemoryMove &move, const MemoryWord &word, llvm::Value *payload);
   llvm::Value *memory_word(const Values &values,
                            const Instruction &op,
                            const MemoryMove &move,
                            const MemoryOperands &operands,
                            unsigned lane);
-  llvm::Value *
-  store_word(const Values &values, const MemoryMove &move, const MemoryWord &word, unsigned lane);
+  llvm::Value *store_word(const Values &values,
+                          const Instruction &op,
+                          const MemoryMove &move,
+                          const MemoryOperands &operands,
+                          unsigned lane);
   llvm::Value *load_word(llvm::Value *payload, llvm::Value *view);
-  void write_memory_register(Values &values,
-                             const MemoryMove &move,
-                             llvm::Value *raw,
-                             llvm::Value *enabled);
+  llvm::Value *high_memory_word(const MemoryOperands &operands, const MemoryRead &read);
+  llvm::Value *primary_memory_raw(const MemoryMove &move,
+                                  const MemoryOperands &operands,
+                                  const MemoryRead &read);
+  void write_memory_register(Values &values, unsigned reg, llvm::Value *raw, llvm::Value *enabled);
   void memory_writeback(Values &values,
                         const MemoryMove &move,
                         const MemoryOperands &operands,
-                        const std::array<llvm::Value *, 2> &read);
+                        const MemoryRead &read);
   void finish(Values values, std::uint32_t next, bool partial);
   void finish_instruction(Values values, const Instruction &op, std::uint32_t next, bool partial);
+  void observe_program_cache_access();
   void readmit(const Values &values, std::uint32_t next);
   void credit(Values &values, llvm::Value *count, llvm::Value *cycles, bool partial);
   void block_interrupt_after_loop_sample(const Values &values, llvm::Value *clocks = nullptr);
@@ -1287,6 +1919,8 @@ private:
                            llvm::Value *count,
                            const LoopShape &shape);
   void loop_push(Values &values, const Instruction &op, bool partial);
+  [[nodiscard]] bool delayed_idle_jump(const Instruction &op) const;
+  void guard_deferred_loop(const Values &values, const Instruction &op, bool partial);
   void suspend_short_parent(Values &values,
                             const Instruction &op,
                             const LoopShape &parent,
@@ -1309,6 +1943,7 @@ private:
   llvm::Value *
   abort_target_in_parent(llvm::Value *target, const Values &values, llvm::Value *already_exited);
   void loop_status(Values &values, llvm::Value *depth);
+  [[nodiscard]] LoopFrame owned_loop(const Values &values);
   [[nodiscard]] LoopFrame active_loop(const Values &values, const LoopShape &shape);
   llvm::Value *repeat_scheduled(const LoopFrame &frame);
   void clear_loop_repeat(const LoopFrame &frame);
@@ -1317,6 +1952,7 @@ private:
                   llvm::Value *enabled,
                   bool returning = false,
                   llvm::Value *age = nullptr);
+  void commit_loop_fetch(Values &values, const LoopFrame &frame, LoopFetchSample sample);
   void loop_test(Values &values, const LoopShape &shape, LoopConditionSample sample);
   [[nodiscard]] llvm::Value *refill_at(llvm::Value *refill, std::uint32_t child_end);
   void overlapping_loop_fetches(Values &values,
@@ -1328,7 +1964,13 @@ private:
                     llvm::Value *old_status,
                     std::uint32_t pc,
                     llvm::Value *refill,
-                    RefillSample sample = RefillSample::instruction);
+                    RefillSample sample = RefillSample::instruction,
+                    bool fetch_already_sampled = false);
+  void sample_loop_fetch(Values &values,
+                         const LoopShape &shape,
+                         std::uint32_t pc,
+                         llvm::Value *refill,
+                         RefillSample sample);
   void loop_refill(Values &values, const Instruction &op);
   void check_loop_end(const Values &values, const Instruction &op, bool partial);
 
@@ -1405,11 +2047,11 @@ private:
   loop_retirement(Values &values, const Instruction &op, llvm::Value *old_status, bool partial);
   llvm::Value *branch_lanes(const Values &values, const Instruction &op, bool partial);
   llvm::Value *branch_taken(llvm::Value *lanes);
-  void stack_guard(const Values &values,
-                   const Instruction &op,
-                   llvm::Value *allowed,
-                   bool partial,
-                   NativeExit reason = NativeExit::unsupported_stack);
+  void instruction_guard(const Values &values,
+                         const Instruction &op,
+                         llvm::Value *allowed,
+                         bool partial,
+                         NativeExit reason = NativeExit::unsupported_stack);
   void stack_status(Values &values);
   void push_pc(Values &values, llvm::Value *address);
   void call(Values &values, const Instruction &op, bool partial);
@@ -1431,6 +2073,7 @@ private:
                                   std::uint32_t pc,
                                   llvm::Value *payload);
   llvm::Value *pop(Values &values, const Instruction &op, bool partial);
+  llvm::Value *plain_short_return(llvm::Value *payload);
   llvm::Value *check_loop_return(const Values &values,
                                  const Instruction &op,
                                  llvm::Value *popped_depth,
@@ -1446,15 +2089,80 @@ private:
   std::vector<BlockCost> block_costs() const;
   void emit_exit();
   void load_indices();
+  void load_memory_indices(const MemoryMove &move);
+  void load_modified_index(const Instruction &op);
   void load_dag(unsigned reg);
-  llvm::Value *read_register(const Values &values, unsigned reg);
+  llvm::Value *read_system_register(unsigned reg);
+  void write_system_register(unsigned reg, llvm::Value *raw, llvm::Value *selected);
+  void write_px(llvm::Value *word, llvm::Value *enabled);
+  void system_bit_instruction(Values &values, const Instruction &op);
+  llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
+  void
+  write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  void write_mode(const Values &values,
+                  const Instruction &op,
+                  llvm::Value *stall,
+                  bool partial,
+                  llvm::Value *replacement = nullptr);
+  void finish_mode_write(Values values, std::uint32_t next, bool partial);
+  llvm::Value *updated_mode(const Instruction &op,
+                            llvm::Value *previous,
+                            std::uint32_t mask,
+                            llvm::Value *replacement);
+  llvm::Value *pending_mode_write(const Values &values);
+  llvm::Value *control_effect_deadline(const Values &values, llvm::Value *stall);
+  llvm::Value *read_register(const Values &values, const Instruction &op, unsigned reg);
+  llvm::Value *read_stack_register(const Values &values, unsigned reg);
+  llvm::Value *pc_stack_depth(const Values &values);
+  llvm::Value *pc_stack_top_present(llvm::Value *depth);
+  llvm::Value *scalar_move_condition(const Values &values, const Instruction &op);
+  llvm::Value *pending_pc_stack(const Values &values);
+  llvm::Value *forwarded_pc_stack_depth(const Values &values);
+  void apply_pc_stack_pointer(Values &values, llvm::Value *enabled);
+  void apply_pc_stack_stall(Values &values, llvm::Value *stall);
+  void guard_pc_stack_write(const Values &values, const Instruction &op, bool partial);
+  void guard_pc_stack_pointer_write(const Values &values,
+                                    const Instruction &op,
+                                    llvm::Value *enabled,
+                                    bool partial);
+  void guard_loop_counter_write(const Values &values, const Instruction &op, bool partial);
+  void guard_loop_address_write(const Values &values,
+                                const Instruction &op,
+                                llvm::Value *selected,
+                                bool partial);
+  llvm::Value *loop_address_frame_live();
+  void prepare_loop_address_write(Values &values, const Instruction &op, LoopAddressWrite operands);
+  void guard_retargeted_loop(const Values &values,
+                             const Instruction &op,
+                             llvm::Value *lanes,
+                             PipelineEffects pipeline);
+  void sample_retargeted_loop(Values &values, std::uint32_t pc);
+  llvm::Value *decrement_loop_counter(const LoopFrame &frame);
+  void retargeted_backedge(const Values &values, std::uint32_t pc);
+  void emit_retargeted_dispatch();
+  void age_loop_counter_write(const Values &values,
+                              const Instruction &op,
+                              llvm::Value *stall,
+                              bool partial);
+  [[nodiscard]] bool loop_fetch_before_write(const Instruction &op, bool partial) const;
+  void sample_before_loop_write(Values &values, const Instruction &op, bool partial);
+  void mark_loop_counter_write(const Values &values, const Instruction &op);
+  llvm::Value *stack_top(llvm::Value *depth, std::size_t slot, llvm::ConstantInt *empty_value);
   void write_register(Values &values, unsigned reg, llvm::Value *raw, llvm::Value *selected);
-  void write_interrupt_mask(const Values &values, std::uint32_t immediate);
-  llvm::Value *current_cycle(const Values &values);
-  void register_instruction(Values &values, const Instruction &op, const Values &before);
+  void immediate_instruction(Values &values, const Instruction &op, bool partial);
+  void write_interrupt_control(Values &values, const Instruction &op, llvm::Value *stall);
+  void
+  write_lirptl_mask(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
+  void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
+  void
+  register_instruction(Values &values, const Instruction &op, const Values &before, bool partial);
   llvm::Value *pipeline_stall(const Values &values, const Instruction &op);
+  llvm::Value *elapsed_cycles(const Values &values);
+  unsigned dag_access_tag(unsigned slot, bool paired = false) const;
   llvm::Value *loop_count_loaded(const Values &values);
   llvm::Value *loaded_tag(const Values &values, const Instruction &op);
+  PipelineEffects
+  begin_pipeline(Values &values, const Instruction &op, llvm::Value *lanes, bool partial);
   void retire_pipeline(Values &values, PipelineEffects effects);
   void plan_memory();
   void plan_memory(const Instruction &op, const MemoryMove &move);
@@ -1471,6 +2179,11 @@ private:
   ExecutionMode execution_mode_;
   bool runtime_io_{};
   bool code_transitions_{}, code_storage_known_{};
+  bool stack_pointer_effects_{};
+  bool loop_counter_writes_{};
+  bool loop_address_writes_{};
+  bool deferred_loops_{};
+  bool tracks_mode_writes_{};
   std::array<bool, 2> code_alias_buses_{};
   const NativeAbi &abi_;
   LinkedIoCallbacks linked_io_;
@@ -1493,8 +2206,12 @@ private:
   llvm::IRBuilder<> builder_;
   llvm::Function *function_{};
   std::map<std::uint32_t, std::size_t> addresses_;
+  std::set<std::uint32_t> loop_address_edits_;
+  Node retarget_dispatch_;
+  llvm::PHINode *retarget_start_{};
   std::set<std::uint32_t> delay_slots_;
-  std::set<std::uint32_t> interrupt_mask_writes_;
+  std::set<std::uint32_t> timed_control_writes_;
+  std::set<std::uint32_t> delayed_short_returns_;
   std::map<std::uint32_t, const Instruction *> delay_starts_, delay_ends_;
   std::map<std::uint32_t, LoopShape> loop_fetches_, loop_tests_, hardware_ends_;
   std::map<std::uint32_t, std::vector<OverlappingLoopFetch>> overlapping_fetches_;
@@ -1504,16 +2221,21 @@ private:
   std::map<std::uint32_t, LoopShape> hardware_grants_, short_bodies_;
   std::set<std::uint32_t> short_successors_;
   std::set<std::uint32_t> loop_setups_;
+  std::set<std::uint32_t> clock_reads_;
   std::vector<Node> admission_, fast_entry_, fast_, partial_;
   std::map<std::pair<std::uint32_t, MemorySpace>, MemoryPlan> memory_plan_;
   llvm::Value *memory_admitted_{};
+  llvm::Value *clock_sample_{};
+  llvm::Value *pc_stack_write_{};
+  llvm::Value *loop_count_written_{};
   std::set<unsigned> written_;
   std::set<unsigned> y_written_;
   std::array<bool, accumulator_banks> accumulator_written_{};
   bool uses_multiplier_{};
+  bool uses_fifo_{}, fifo_written_{}, fifo_pointer_written_{};
   std::array<llvm::Value *, 64> dag_{};
   std::set<unsigned> dag_written_;
-  bool dag_status_written_{};
+  bool interrupt_latch_written_{};
   bool has_plain_loop_returns_{};
   bool has_loop_sample_returns_{};
   bool has_short_loop_returns_{};
@@ -1547,7 +2269,7 @@ llvm::Value *Lowering::condition(const Values &values, unsigned code) {
       if (base == 2) { result = builder_.CreateOr(result, zero); }
     } else {
       constexpr std::array<std::uint32_t, 16> masks{
-          0, 0, 0, 8, 2, 128, 64, 2048, 4096, 0, 0, 0, 0, 1U << 18, 1U << 14, 0};
+          0, 0, 0, 8, 2, 128, 64, 2048, 4096, 0, 0, 0, 0, bit_test_flag, 1U << 14, 0};
       result = bit(status, masks[base]);
     }
     if ((code & 16U) != 0) { result = builder_.CreateNot(result); }
@@ -1560,7 +2282,16 @@ llvm::Value *Lowering::condition(const Values &values, unsigned code) {
 
 llvm::Value *Lowering::condition(const Values &values, const Instruction &op) {
   const auto site = not_lce_.find(op.address);
-  if (site == not_lce_.end()) { return condition(values, branch_condition(op)); }
+  if (site == not_lce_.end()) {
+    if (!observes_astat_condition(op)) { return condition(values, branch_condition(op)); }
+    auto sample = values;
+    auto *early =
+        builder_.CreateAnd(pending_astat(values, history_astat_write),
+                           builder_.CreateICmpEQ(pipeline_stall(values, op), builder_.getInt64(0)));
+    auto *prior = builder_.CreateBitCast(load(64, astat_effect_slot), vector_type(32));
+    sample[status_value] = builder_.CreateSelect(early, prior, values[status_value]);
+    return condition(sample, branch_condition(op));
+  }
   auto *age = lce_age(load(64, counted_tail_slot_for(site->second)));
   age = builder_.CreateAdd(age, pipeline_stall(values, op));
   const auto limit = branch(op) ? lce_branch_age : lce_compute_age;
@@ -1577,12 +2308,8 @@ llvm::Value *Lowering::condition(const Values &values, const Instruction &op) {
 }
 
 Arithmetic Lowering::arithmetic(const Values &values, const Compute &compute, unsigned opcode) {
-  auto *x = builder_.CreateTrunc(
-      builder_.CreateLShr(values[compute.inputs[0]], vector(64, raw_extension_bits)),
-      vector_type(32));
-  auto *y = builder_.CreateTrunc(
-      builder_.CreateLShr(values[compute.inputs[1]], vector(64, raw_extension_bits)),
-      vector_type(32));
+  auto *x = fixed_word(values[compute.inputs[0]]);
+  auto *y = fixed_word(values[compute.inputs[1]]);
   auto *sx = builder_.CreateSExt(x, vector_type(64));
   auto *sy = builder_.CreateSExt(y, vector_type(64));
   auto *ux = builder_.CreateZExt(x, vector_type(64));
@@ -1741,21 +2468,391 @@ Arithmetic Lowering::status_result(const Values &values,
   return {.raw = raw, .status = status, .sticky = sticky};
 }
 
-llvm::Value *Lowering::read_register(const Values &values, unsigned reg) {
-  if (dag_register(reg)) {
-    auto *word = builder_.CreateShl(
-        builder_.CreateZExt(values[index_value + dag_number(reg)], builder_.getInt64Ty()),
-        builder_.getInt64(raw_extension_bits));
-    return pair(word, word, 64);
+llvm::Value *Lowering::read_system_register(unsigned reg) {
+  if (user_status(reg)) {
+    auto *first = load(32, user_status_slot(reg));
+    auto *second = load(32, user_status_slot(reg ^ 1));
+    return raw_words(pair(first, second, 32));
   }
+  auto *px = load(64, px_slot);
+  if (reg == px_register) {
+    constexpr unsigned register_alignment = 24;
+    auto *raw = builder_.CreateLShr(px, builder_.getInt64(register_alignment));
+    return pair(raw, raw, 64);
+  }
+  constexpr unsigned word_bits = 32;
+  auto *low = builder_.CreateTrunc(px, builder_.getInt32Ty());
+  auto *high = builder_.CreateTrunc(builder_.CreateLShr(px, builder_.getInt64(word_bits)),
+                                    builder_.getInt32Ty());
+  return raw_words(reg == px1_register ? pair(low, high, 32) : pair(high, low, 32));
+}
+
+void Lowering::write_px(llvm::Value *word, llvm::Value *enabled) {
+  store(builder_.CreateSelect(enabled, word, load(64, px_slot)), px_slot);
+}
+
+void Lowering::write_system_register(unsigned reg, llvm::Value *raw, llvm::Value *selected) {
+  if (reg == lcntr_register) {
+    auto *first = builder_.getInt32(0);
+    auto *word = builder_.CreateExtractElement(fixed_word(raw), first);
+    auto *enabled = builder_.CreateExtractElement(selected, first);
+    store(builder_.CreateSelect(enabled, word, load(32, lcntr_slot)), lcntr_slot);
+    return;
+  }
+  if (reg == px_register) {
+    constexpr unsigned register_alignment = 24;
+    auto *word = builder_.CreateExtractElement(raw, builder_.getInt32(0));
+    write_px(builder_.CreateShl(word, builder_.getInt64(register_alignment)),
+             builder_.CreateExtractElement(selected, builder_.getInt32(0)));
+    return;
+  }
+  auto *merged = builder_.CreateSelect(selected, raw, read_system_register(reg));
+  auto *words = builder_.CreateTrunc(builder_.CreateLShr(merged, vector(64, raw_extension_bits)),
+                                     vector_type(32));
+  auto *first = builder_.CreateExtractElement(words, builder_.getInt32(0));
+  auto *second = builder_.CreateExtractElement(words, builder_.getInt32(1));
+  if (user_status(reg)) {
+    store(first, user_status_slot(reg));
+    store(second, user_status_slot(reg ^ 1));
+    return;
+  }
+  constexpr unsigned word_bits = 32;
+  auto *low = builder_.CreateZExt(reg == px1_register ? first : second, builder_.getInt64Ty());
+  auto *high = builder_.CreateZExt(reg == px1_register ? second : first, builder_.getInt64Ty());
+  store(builder_.CreateOr(low, builder_.CreateShl(high, builder_.getInt64(word_bits))), px_slot);
+}
+
+llvm::Value *
+Lowering::change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op) {
+  switch (op) {
+    case SystemBitOperation::set: return builder_.CreateOr(word, mask);
+    case SystemBitOperation::clear: return builder_.CreateAnd(word, builder_.CreateNot(mask));
+    case SystemBitOperation::toggle: return builder_.CreateXor(word, mask);
+    default: std::unreachable();
+  }
+}
+
+constexpr std::uint64_t control_effect_cycles = 2; // Retirement plus one processor clock.
+
+llvm::Value *Lowering::control_effect_deadline(const Values &values, llvm::Value *stall) {
+  auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
+  return builder_.CreateAdd(now,
+                            builder_.CreateAdd(stall, builder_.getInt64(control_effect_cycles)));
+}
+
+void Lowering::write_mode(const Values &values,
+                          const Instruction &op,
+                          llvm::Value *stall,
+                          bool partial,
+                          llvm::Value *replacement) {
+  const bool full = writes_mode_value(op) || replacement != nullptr;
+  const auto write_mask = full ? writable_mode_bits : static_cast<std::uint32_t>(op.word);
+  auto *previous = load(32, mode_slot);
+  auto *updated = updated_mode(op, previous, write_mask, replacement);
+  constexpr auto unsupported =
+      writable_mode_bits & ~(supported_mode_data_bits | interrupt_mode_bits);
+  if (full) {
+    auto *change =
+        builder_.CreateAnd(builder_.CreateXor(previous, updated), builder_.getInt32(unsupported));
+    instruction_guard(
+        values, op, builder_.CreateIsNull(change), partial, NativeExit::unsupported_mode_write);
+  }
+  if ((write_mask & supported_mode_data_bits) != 0) {
+    auto *changed = builder_.CreateAnd(builder_.CreateXor(previous, updated),
+                                       builder_.getInt32(supported_mode_data_bits));
+    auto *allowed = builder_.CreateIsNull(changed);
+    const auto next = addresses_.find(next_pc(op));
+    if (next != addresses_.end() && mode_write_successor(instructions_[next->second])) {
+      // The already decoded successor must be independent of the older mode.
+      auto *ordinary = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
+                                          builder_.CreateIsNull(load(64, delayed_target_slot)));
+      allowed = builder_.CreateOr(allowed, ordinary);
+    }
+    instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
+  }
+  store(previous, previous_interrupt_mode_slot);
+  store(control_effect_deadline(values, stall), interrupt_mode_effect_slot);
+  store(updated, mode_slot);
+}
+
+llvm::Value *Lowering::updated_mode(const Instruction &op,
+                                    llvm::Value *previous,
+                                    std::uint32_t mask,
+                                    llvm::Value *replacement) {
+  if (op.type == system_bit_type) {
+    return change_system_bits(previous, builder_.getInt32(mask), system_bit_operation(op));
+  }
+  if (replacement == nullptr) {
+    replacement = op.type == immediate_move_type
+                      ? static_cast<llvm::Value *>(builder_.getInt32(immediate_register_value(op)))
+                      : load(32, user_status_slot(register_move(op).source));
+  }
+  return builder_.CreateOr(builder_.CreateAnd(previous, builder_.getInt32(~mask)),
+                           builder_.CreateAnd(replacement, builder_.getInt32(mask)));
+}
+
+llvm::Value *Lowering::pending_mode_write(const Values &values) {
+  if (!tracks_mode_writes_) { return builder_.getFalse(); }
+  auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
+  return builder_.CreateICmpULT(now, load(64, interrupt_mode_effect_slot));
+}
+
+void Lowering::write_flag_bits(const Values &values,
+                               const Instruction &op,
+                               bool partial,
+                               llvm::Value *stall) {
+  const auto mask = static_cast<std::uint32_t>(op.word);
+  const auto directions = mask & flag_direction_mask;
+  const auto levels = mask & flag_level_mask;
+  auto *flags = load(32, flags_slot);
+  if (levels != 0) {
+    auto *required = builder_.getInt32(levels << 1);
+    auto *output = builder_.CreateICmpEQ(builder_.CreateAnd(flags, required), required);
+    instruction_guard(values, op, output, partial, NativeExit::unsupported_flag_write);
+  }
+  auto *latches = load(32, flag_latch_slot);
+  auto *old =
+      builder_.CreateOr(builder_.CreateAnd(flags, builder_.getInt32(flag_direction_mask)), latches);
+  store(old, previous_flag_output_slot);
+  store(control_effect_deadline(values, stall), flag_effect_slot);
+  const auto operation = system_bit_operation(op);
+  store(change_system_bits(flags, builder_.getInt32(directions), operation), flags_slot);
+  if (levels != 0) {
+    store(change_system_bits(latches, builder_.getInt32(levels), operation), flag_latch_slot);
+  }
+}
+
+void Lowering::system_bit_instruction(Values &values, const Instruction &op) {
+  const auto operation = system_bit_operation(op);
+  const auto reg = system_bit_register(op);
+  auto *selected = condition(values, true_condition);
+  auto *word = fixed_word(read_register(values, op, reg));
+  auto *immediate = vector(32, static_cast<std::uint32_t>(op.word));
+  if (tests_system_bits(operation)) {
+    auto *tested =
+        operation == SystemBitOperation::test ? builder_.CreateAnd(word, immediate) : word;
+    auto *match = builder_.CreateICmpEQ(tested, immediate);
+    auto *old = values[status_value];
+    auto *updated = builder_.CreateOr(builder_.CreateAnd(old, vector(32, ~bit_test_flag)),
+                                      flag(match, bit_test_flag));
+    values[status_value] = builder_.CreateSelect(selected, updated, old);
+    return;
+  }
+  auto *updated = change_system_bits(word, immediate, operation);
+  write_register(values, reg, raw_words(updated), selected);
+}
+
+llvm::Value *
+Lowering::stack_top(llvm::Value *depth, std::size_t slot, llvm::ConstantInt *empty_value) {
+  auto *empty = builder_.CreateIsNull(depth);
+  auto *index = builder_.CreateSub(
+      depth, builder_.CreateZExt(builder_.CreateNot(empty), builder_.getInt32Ty()));
+  auto *word = builder_.CreateLoad(builder_.getInt32Ty(), loop_cell(slot, index));
+  return builder_.CreateSelect(empty, empty_value, word);
+}
+
+llvm::Value *Lowering::pc_stack_depth(const Values &values) {
+  return stack_written_ ? values[pc_stack_depth_value]
+                        : builder_.CreateZExt(load(8, stack_depth_slot), builder_.getInt32Ty());
+}
+
+llvm::Value *Lowering::pc_stack_top_present(llvm::Value *depth) {
+  auto *index = builder_.CreateSub(depth, builder_.getInt32(1));
+  return builder_.CreateICmpULT(index, builder_.getInt32(Registers::pc_stack_capacity));
+}
+
+llvm::Value *Lowering::pending_pc_stack(const Values &values) {
+  return builder_.CreateLShr(
+      builder_.CreateAnd(values[dag_history_value], builder_.getInt32(pc_stack_history_mask)),
+      builder_.getInt32(pc_stack_history_shift));
+}
+
+llvm::Value *Lowering::forwarded_pc_stack_depth(const Values &values) {
+  auto *depth = pc_stack_depth(values);
+  if (!stack_pointer_effects_) { return depth; }
+  auto *pending = pending_pc_stack(values);
+  return builder_.CreateSelect(
+      builder_.CreateIsNotNull(pending),
+      builder_.CreateAnd(pending, builder_.getInt32(pc_stack_pointer_mask)),
+      depth);
+}
+
+void Lowering::apply_pc_stack_pointer(Values &values, llvm::Value *enabled) {
+  if (!stack_pointer_effects_) { return; }
+  auto *pending = pending_pc_stack(values);
+  auto *apply = builder_.CreateAnd(enabled, builder_.CreateIsNotNull(pending));
+  auto *depth = builder_.CreateAnd(pending, builder_.getInt32(pc_stack_pointer_mask));
+  auto *old_sticky = values[sticky_value];
+  values[pc_stack_depth_value] = builder_.CreateSelect(apply, depth, values[pc_stack_depth_value]);
+  stack_status(values);
+  values[sticky_value] = builder_.CreateSelect(apply, values[sticky_value], old_sticky);
+  constexpr unsigned almost_full = Registers::pc_stack_capacity - 1;
+  constexpr std::uint32_t stack_overflow_interrupt = 1U << 3;
+  auto *requests_overflow =
+      builder_.CreateAnd(apply, builder_.CreateICmpEQ(depth, builder_.getInt32(almost_full)));
+  values[interrupt_latch_value] = builder_.CreateOr(
+      values[interrupt_latch_value],
+      builder_.CreateSelect(
+          requests_overflow, builder_.getInt32(stack_overflow_interrupt), builder_.getInt32(0)));
+  auto *history = values[dag_history_value];
+  values[dag_history_value] = builder_.CreateSelect(
+      apply, builder_.CreateAnd(history, builder_.getInt32(~pc_stack_history_mask)), history);
+}
+
+void Lowering::apply_pc_stack_stall(Values &values, llvm::Value *stall) {
+  if (stack_pointer_effects_) { apply_pc_stack_pointer(values, builder_.CreateIsNotNull(stall)); }
+}
+
+llvm::Value *Lowering::read_stack_register(const Values &values, unsigned reg) {
+  if (reg == pcstk_register || reg == pcstkp_register) {
+    auto *depth = pc_stack_depth(values);
+    if (reg == pcstkp_register) { return depth; }
+    auto *occupied =
+        builder_.CreateSelect(pc_stack_top_present(depth), depth, builder_.getInt32(0));
+    constexpr std::uint32_t empty_pc_stack = maximum_pc | pc_call_tag | pc_sequencer_tag;
+    return stack_top(occupied, stack_slot, builder_.getInt32(empty_pc_stack));
+  }
+  const bool counter = reg == curlcntr_register;
+  auto *depth = builder_.CreateZExt(
+      load(8, counter ? loop_counter_depth_slot : loop_address_depth_slot), builder_.getInt32Ty());
+  return stack_top(depth,
+                   counter ? loop_counter_slot : loop_address_slot,
+                   builder_.getInt32(std::numeric_limits<std::uint32_t>::max()));
+}
+
+llvm::Value *Lowering::read_register(const Values &values, const Instruction &op, unsigned reg) {
+  if (dag_register(reg)) {
+    auto *word = values[index_value + dag_number(reg)];
+    return raw_words(pair(word, word, 32));
+  }
+  if (lane_status_register(reg)) {
+    auto *words = values[astat_register(reg) ? status_value : sticky_value];
+    return raw_words((reg & 1) != 0 ? builder_.CreateShuffleVector(words, {1, 0}) : words);
+  }
+  if (clock_register(reg)) {
+    constexpr unsigned word_bits = 32;
+    auto *clock = reg == emuclk2_register
+                      ? builder_.CreateLShr(clock_sample_, builder_.getInt64(word_bits))
+                      : clock_sample_;
+    auto *word = builder_.CreateTrunc(clock, builder_.getInt32Ty());
+    return raw_words(pair(word, word, 32));
+  }
+  if (reg == pc_register) { return vector(64, std::uint64_t{op.address} << raw_extension_bits); }
+  if (stack_register(reg)) {
+    auto *word = read_stack_register(values, reg);
+    return raw_words(pair(word, word, 32));
+  }
+  if (const auto slot = scalar_control_slot(reg)) {
+    auto *word = *slot == interrupt_latch_slot && (stack_written_ || interrupt_latch_written_)
+                     ? values[interrupt_latch_value]
+                     : load(32, *slot);
+    return raw_words(pair(word, word, 32));
+  }
+  if (reg >= system_register_first) { return read_system_register(reg); }
   auto *raw = values[reg & 15];
   return reg < 16 ? raw : builder_.CreateShuffleVector(raw, {1, 0});
+}
+
+void Lowering::write_lane_status(Values &values,
+                                 unsigned reg,
+                                 llvm::Value *words,
+                                 llvm::Value *selected) {
+  if ((reg & 1) != 0) {
+    words = builder_.CreateShuffleVector(words, {1, 0});
+    selected = builder_.CreateShuffleVector(selected, {1, 0});
+  }
+  const bool astat = astat_register(reg);
+  const auto slot = astat ? status_value : sticky_value;
+  auto *old = values[slot];
+  llvm::Value *writable{};
+  llvm::Value *retained{};
+  if (astat) {
+    auto *written =
+        builder_.CreateOr(builder_.CreateExtractElement(selected, builder_.getInt32(0)),
+                          builder_.CreateExtractElement(selected, builder_.getInt32(1)));
+    // A wide memory write can update both destinations in sequence. Retain
+    // the sample taken before the first selected destination.
+    auto *saved = builder_.CreateSelect(values[astat_written_value],
+                                        load(64, astat_effect_slot),
+                                        builder_.CreateBitCast(old, builder_.getInt64Ty()));
+    store(saved, astat_effect_slot);
+    values[astat_written_value] = builder_.CreateOr(values[astat_written_value], written);
+    constexpr std::uint32_t astat_writable = 0xff043fff;
+    constexpr std::uint32_t fifo_flag = 1U << 14;
+    writable = vector(32, astat_writable);
+    retained = vector(32, fifo_flag);
+  } else {
+    constexpr std::uint32_t arithmetic_sticky = 0x000003e7;
+    constexpr std::uint32_t dag_and_memory_sticky = 0x001e0000;
+    constexpr std::uint32_t sequencer_stack_flags = 0x07e00000;
+    writable = pair(builder_.getInt32(arithmetic_sticky | dag_and_memory_sticky),
+                    builder_.getInt32(arithmetic_sticky),
+                    32);
+    retained = pair(builder_.getInt32(sequencer_stack_flags), builder_.getInt32(0), 32);
+  }
+  auto *update =
+      builder_.CreateOr(builder_.CreateAnd(old, retained), builder_.CreateAnd(words, writable));
+  values[slot] = builder_.CreateSelect(selected, update, old);
 }
 
 void Lowering::write_register(Values &values,
                               unsigned reg,
                               llvm::Value *raw,
                               llvm::Value *selected) {
+  if (lane_status_register(reg)) {
+    write_lane_status(values, reg, fixed_word(raw), selected);
+    return;
+  }
+  if (reg == laddr_register || reg == curlcntr_register) {
+    const bool counter = reg == curlcntr_register;
+    auto *depth =
+        builder_.CreateZExt(load(8, counter ? loop_counter_depth_slot : loop_address_depth_slot),
+                            builder_.getInt32Ty());
+    auto *word = builder_.CreateExtractElement(fixed_word(raw), builder_.getInt32(0));
+    auto *enabled =
+        builder_.CreateAnd(builder_.CreateIsNotNull(depth),
+                           builder_.CreateExtractElement(selected, builder_.getInt32(0)));
+    if (counter) { loop_count_written_ = enabled; }
+    optional_memory(
+        enabled,
+        [&] {
+          auto *index = builder_.CreateSub(depth, builder_.getInt32(1));
+          auto *cell = loop_cell(counter ? loop_counter_slot : loop_address_slot, index);
+          return builder_.CreateStore(word, cell);
+        },
+        nullptr);
+    return;
+  }
+  if (reg == pcstkp_register) {
+    auto *first = builder_.getInt32(0);
+    auto *word = builder_.CreateExtractElement(fixed_word(raw), first);
+    auto *depth = forwarded_pc_stack_depth(values);
+    auto *enabled =
+        builder_.CreateAnd(builder_.CreateExtractElement(selected, first),
+                           builder_.CreateICmpNE(depth, builder_.getInt32(pc_stack_pointer_mask)));
+    auto *request =
+        builder_.CreateOr(builder_.CreateAnd(word, builder_.getInt32(pc_stack_pointer_mask)),
+                          builder_.getInt32(pending_pc_stack_valid));
+    pc_stack_write_ = builder_.CreateSelect(enabled, request, builder_.getInt32(0));
+    return;
+  }
+  if (reg == pcstk_register) {
+    auto *depth = forwarded_pc_stack_depth(values);
+    auto *first = builder_.getInt32(0);
+    auto *enabled = builder_.CreateAnd(builder_.CreateExtractElement(selected, first),
+                                       pc_stack_top_present(depth));
+    optional_memory(
+        enabled,
+        [&] {
+          auto *word = builder_.CreateExtractElement(fixed_word(raw), first);
+          auto *masked = builder_.CreateAnd(
+              word, builder_.getInt32(maximum_pc | pc_call_tag | pc_sequencer_tag));
+          auto *index = builder_.CreateSub(depth, builder_.getInt32(1));
+          return builder_.CreateStore(masked, stack_cell(index));
+        },
+        nullptr);
+    return;
+  }
   if (dag_register(reg)) {
     const auto slot = index_value + dag_number(reg);
     auto *word = builder_.CreateTrunc(
@@ -1764,6 +2861,10 @@ void Lowering::write_register(Values &values,
         builder_.getInt32Ty());
     values[slot] = builder_.CreateSelect(
         builder_.CreateExtractElement(selected, builder_.getInt32(0)), word, values[slot]);
+    return;
+  }
+  if (reg >= system_register_first) {
+    write_system_register(reg, raw, selected);
     return;
   }
   if (reg >= 16) {
@@ -1775,11 +2876,59 @@ void Lowering::write_register(Values &values,
   written_.insert(reg & 15);
 }
 
-void Lowering::register_instruction(Values &values, const Instruction &op, const Values &before) {
+void Lowering::register_instruction(Values &values,
+                                    const Instruction &op,
+                                    const Values &before,
+                                    bool partial) {
   const auto move = register_move(op);
+  if (move.source == px_register && move.destination == px_register) { return; }
   auto *selected = condition(before, op);
+  if (move.source == pcstkp_register && move.destination == pcstkp_register) {
+    // The pointer write port forwards a pending value to itself.
+    auto *depth = forwarded_pc_stack_depth(before);
+    write_register(values, move.destination, raw_words(pair(depth, depth, 32)), selected);
+    return;
+  }
+  if (move.source == px_register &&
+      (dag_register(move.destination) || user_status(move.destination) ||
+       unpaired_control_load(move.destination))) {
+    // These destinations take PX1 from the combined register.
+    auto *x = builder_.CreateExtractElement(selected, builder_.getInt32(0));
+    auto *low = builder_.CreateTrunc(load(64, px_slot), builder_.getInt32Ty());
+    auto *raw = builder_.CreateShl(builder_.CreateZExt(low, builder_.getInt64Ty()),
+                                   builder_.getInt64(raw_extension_bits));
+    auto *source = pair(raw, raw, 64);
+    auto *lanes = pair(x, builder_.getFalse(), 1);
+    if (partial && loop_address_edits_.contains(op.address)) {
+      prepare_loop_address_write(values, op, {.raw = source, .selected = lanes});
+    } else {
+      sample_before_loop_write(values, op, partial);
+    }
+    write_register(values, move.destination, source, lanes);
+    return;
+  }
+  if (move.destination == px_register && (dag_register(move.source) || user_status(move.source) ||
+                                          readable_control_register(move.source))) {
+    constexpr unsigned half_bits = 32;
+    // read_register places the named USTAT first and its complement second.
+    // Other system registers supply the named word to both halves.
+    auto *words =
+        builder_.CreateLShr(read_register(before, op, move.source), vector(64, raw_extension_bits));
+    auto *low = builder_.CreateExtractElement(words, builder_.getInt32(0));
+    auto *high =
+        user_status(move.source) ? builder_.CreateExtractElement(words, builder_.getInt32(1)) : low;
+    auto *x = builder_.CreateExtractElement(selected, builder_.getInt32(0));
+    write_px(builder_.CreateOr(low, builder_.CreateShl(high, builder_.getInt64(half_bits))), x);
+    return;
+  }
   if (!move.swap) {
-    write_register(values, move.destination, read_register(before, move.source), selected);
+    auto *raw = read_register(before, op, move.source);
+    if (partial && loop_address_edits_.contains(op.address)) {
+      prepare_loop_address_write(values, op, {.raw = raw, .selected = selected});
+    } else {
+      sample_before_loop_write(values, op, partial);
+    }
+    write_register(values, move.destination, raw, selected);
     return;
   }
   auto *x = builder_.CreateExtractElement(selected, builder_.getInt32(0));
@@ -1788,12 +2937,20 @@ void Lowering::register_instruction(Values &values, const Instruction &op, const
                 : x;
   write_register(values,
                  move.destination,
-                 read_register(before, move.source),
+                 read_register(before, op, move.source),
                  pair(x, builder_.getFalse(), 1));
   write_register(values,
                  move.source,
-                 read_register(before, move.destination),
+                 read_register(before, op, move.destination),
                  pair(y, builder_.getFalse(), 1));
+}
+
+unsigned Lowering::dag_access_tag(unsigned slot, bool paired) const {
+  const auto index = slot & 15;
+  const auto bank = (context_ & dag_bank_mode(index)) != 0 ? 1U : 0U;
+  const bool modifier = slot >= 16 && slot < 32;
+  const auto tag = 1 + (paired ? index & ~1U : index) + (bank * 16) + (modifier ? 32U : 0U);
+  return tag | (paired ? history_dag_pair : 0U);
 }
 
 llvm::Value *Lowering::loaded_tag(const Values &values, const Instruction &op) {
@@ -1802,13 +2959,15 @@ llvm::Value *Lowering::loaded_tag(const Values &values, const Instruction &op) {
   }
   const auto reg = loaded_register(op);
   if (!dag_register(reg)) { return builder_.getInt32(0); }
-  const auto index = reg & 15;
-  const auto bank = (context_ & dag_bank_mode(index)) != 0 ? 1U : 0U;
-  const auto tag = 1 + index + (bank * 16) + (reg >= 0x20 && reg < 0x30 ? 32U : 0U);
+  const auto slot = dag_number(reg);
+  if (single_memory_transfer(op.type) || conditional_memory(op)) {
+    // Decode reserves the encoded destination before the memory predicate is known.
+    return builder_.getInt32(dag_access_tag(slot, memory_move(op).force_long));
+  }
   auto *selected =
       op.type == immediate_move_type ? condition(values, true_condition) : condition(values, op);
   return builder_.CreateSelect(builder_.CreateExtractElement(selected, builder_.getInt32(0)),
-                               builder_.getInt32(tag),
+                               builder_.getInt32(dag_access_tag(slot)),
                                builder_.getInt32(0));
 }
 
@@ -1819,39 +2978,58 @@ llvm::Value *Lowering::loop_count_loaded(const Values &values) {
 }
 
 llvm::Value *Lowering::pipeline_stall(const Values &values, const Instruction &op) {
-  llvm::Value *stall = builder_.getInt64(0);
+  auto *stall = builder_.CreateZExt(pending_mode_write(values), builder_.getInt64Ty());
   std::vector<unsigned> dependencies;
   for (const auto &move : memory_moves(op)) {
+    if (move.addressing == MemoryAddressing::absolute) { continue; }
     dependencies.push_back(move.index);
-    if (op.type == parallel_memory_type) { dependencies.push_back(16 + move.modifier); }
+    if (move.modifier) { dependencies.push_back(16 + *move.modifier); }
   }
-  if (op.type == index_modify_type) { dependencies.push_back(index_modify(op).source); }
+  if (modifies_index(op)) {
+    const auto modify = index_modify(op);
+    dependencies.push_back(modify.source);
+    if (op.type == register_modify_type) { dependencies.push_back(16 + modify.modifier); }
+  }
   if (indirect_branch(op)) {
     dependencies.push_back(branch_index(op));
     dependencies.push_back(16 + branch_modifier(op));
   }
   auto *previous = builder_.CreateAnd(values[dag_history_value], builder_.getInt32(byte_mask));
-  auto *older = values[dag_history_value];
-  if (!not_lce_.empty()) {
-    older = builder_.CreateAnd(older, builder_.getInt32(history_older_mask));
-  }
+  auto *older =
+      builder_.CreateAnd(values[dag_history_value], builder_.getInt32(history_older_mask));
   auto *earlier = builder_.CreateLShr(older, builder_.getInt32(8));
   llvm::Value *recent_match = builder_.getFalse();
   llvm::Value *earlier_match = builder_.getFalse();
   for (const auto dependency : dependencies) {
-    const auto index = dependency & 15;
-    const auto bank = (context_ & dag_bank_mode(index)) != 0 ? 1U : 0U;
-    auto *tag = builder_.getInt32(1 + index + (bank * 16) + (dependency >= 16 ? 32U : 0U));
-    recent_match = builder_.CreateOr(recent_match, builder_.CreateICmpEQ(previous, tag));
-    earlier_match = builder_.CreateOr(earlier_match, builder_.CreateICmpEQ(earlier, tag));
+    auto *tag = builder_.getInt32(dag_access_tag(dependency));
+    auto *paired = builder_.getInt32(dag_access_tag(dependency, true));
+    const auto matches = [&](llvm::Value *history) {
+      return builder_.CreateOr(builder_.CreateICmpEQ(history, tag),
+                               builder_.CreateICmpEQ(history, paired));
+    };
+    recent_match = builder_.CreateOr(recent_match, matches(previous));
+    earlier_match = builder_.CreateOr(earlier_match, matches(earlier));
   }
   stall = builder_.CreateSelect(recent_match,
                                 builder_.getInt64(2),
                                 builder_.CreateSelect(earlier_match, builder_.getInt64(1), stall));
   if (branch(op) && branch_condition(op) != true_condition && !observes_not_lce(op)) {
     // Concurrent Decode/Address hazards overlap, rather than adding sequential stalls.
-    auto *compute = builder_.CreateZExt(values[hazard_value], builder_.getInt64Ty());
+    auto *pending = builder_.CreateAnd(
+        values[hazard_value],
+        builder_.getIntN(hazard_bits, condition_hazard_mask(branch_condition(op))));
+    auto *compute = builder_.CreateZExt(builder_.CreateIsNotNull(pending), builder_.getInt64Ty());
+    compute = builder_.CreateAdd(
+        compute,
+        builder_.CreateZExt(builder_.CreateAnd(builder_.CreateIsNotNull(pending),
+                                               pending_astat(values, history_astat_write)),
+                            builder_.getInt64Ty()));
     stall = builder_.CreateSelect(builder_.CreateICmpUGT(compute, stall), compute, stall);
+  }
+  if (observes_astat_condition(op)) {
+    auto *interlock =
+        builder_.CreateZExt(pending_astat(values, history_astat_effect), builder_.getInt64Ty());
+    stall = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umax, stall, interlock);
   }
   const auto lce = not_lce_.find(op.address);
   if (lce != not_lce_.end() && op.address == lce->second.start) {
@@ -1862,38 +3040,308 @@ llvm::Value *Lowering::pipeline_stall(const Values &values, const Instruction &o
   return stall;
 }
 
+PipelineEffects
+Lowering::begin_pipeline(Values &values, const Instruction &op, llvm::Value *lanes, bool partial) {
+  const PipelineEffects pipeline{.stall = pipeline_stall(values, op),
+                                 .tag = loaded_tag(values, op)};
+  if (partial) { guard_retargeted_loop(values, op, lanes, pipeline); }
+  age_loop_counter_write(values, op, pipeline.stall, partial);
+  apply_pc_stack_stall(values, pipeline.stall);
+  return pipeline;
+}
+
 void Lowering::retire_pipeline(Values &values, PipelineEffects effects) {
   const auto [stall, tag] = effects;
   auto *history =
       builder_.CreateAnd(builder_.CreateShl(values[dag_history_value], builder_.getInt32(8)),
                          builder_.getInt32(history_older_mask));
+  auto *effect =
+      builder_.CreateAnd(builder_.CreateShl(values[dag_history_value], builder_.getInt32(1)),
+                         builder_.getInt32(history_astat_effect));
+  history = builder_.CreateOr(history, effect);
   history = builder_.CreateSelect(
       builder_.CreateICmpEQ(stall, builder_.getInt64(0)), history, builder_.getInt32(0));
+  auto *write = builder_.CreateSelect(
+      values[astat_written_value], builder_.getInt32(history_astat_write), builder_.getInt32(0));
+  history = builder_.CreateOr(history, write);
+  if (stack_pointer_effects_) {
+    auto *pending = builder_.CreateIsNotNull(pending_pc_stack(values));
+    auto *old_depth = builder_.CreateAdd(values[pc_stack_depth_value], builder_.getInt32(1));
+    auto *prior = builder_.CreateSelect(pending, old_depth, builder_.getInt32(0));
+    history = builder_.CreateOr(
+        history, builder_.CreateShl(prior, builder_.getInt32(prior_pc_stack_history_shift)));
+    apply_pc_stack_pointer(values, pending);
+    if (pc_stack_write_ != nullptr) {
+      history = builder_.CreateOr(
+          history, builder_.CreateShl(pc_stack_write_, builder_.getInt32(pc_stack_history_shift)));
+      pc_stack_write_ = nullptr;
+    }
+  }
   values[dag_history_value] = builder_.CreateOr(history, tag);
+  values[astat_written_value] = builder_.getFalse();
   values[extra_cycles_value] = builder_.CreateAdd(values[extra_cycles_value], stall);
 }
 
-Arithmetic Lowering::rotation(const Values &values, const Compute &compute) {
+Arithmetic Lowering::shifter(const Values &values, const Compute &compute) {
+  auto *source = fixed_word(values[compute.inputs[0]]);
+  if (std::ranges::find(shift::leading_ops, compute.opcode) != shift::leading_ops.end()) {
+    return shifter_result(values, leading_bits(values, compute.opcode, source));
+  }
+  const bool immediate = compute.kind == ComputeKind::shift_immediate;
+  ShiftOperands operands{.source = source,
+                         .amount = immediate ? vector(32, compute.immediate)
+                                             : fixed_word(values[compute.inputs[1]])};
+  if (shift::field(compute.opcode)) {
+    return shifter_result(values, shift_field(values, compute, operands));
+  }
+  const bool bit_operation = compute.opcode >= shift::set_bit && compute.opcode <= shift::test_bit;
+  if (bit_operation) { return shifter_result(values, single_bit(compute.opcode, operands)); }
+  if (immediate) {
+    operands.amount =
+        builder_.CreateSExt(vector(8, compute.immediate & byte_mask), vector_type(32));
+  }
+  return shifter_result(values, shifting(values, compute, operands));
+}
+
+Arithmetic Lowering::shifter_result(const Values &values, ShifterResult result) {
   constexpr std::uint32_t shifter_flags = 0x3800;
   constexpr std::uint32_t shifter_zero = 0x1000;
-  const auto word = [&](unsigned reg) {
-    return builder_.CreateTrunc(builder_.CreateLShr(values[reg], vector(64, raw_extension_bits)),
-                                vector_type(32));
-  };
-  auto *source = word(compute.inputs[0]);
-  // Funnel rotation reduces modulo 32, including signed byte counts.
-  auto *count = compute.kind == ComputeKind::shift_immediate
-                    ? vector(32, compute.immediate & byte_mask)
-                    : word(compute.inputs[1]);
-  auto *result =
-      builder_.CreateIntrinsic(llvm::Intrinsic::fshl, {vector_type(32)}, {source, source, count});
-  auto *zero = builder_.CreateICmpEQ(result, vector(32, 0));
-  auto *status =
-      builder_.CreateOr(builder_.CreateAnd(values[status_value], vector(32, ~shifter_flags)),
-                        flag(zero, shifter_zero));
-  auto *raw = builder_.CreateShl(builder_.CreateZExt(result, vector_type(64)),
-                                 vector(64, raw_extension_bits));
+  constexpr std::uint32_t shifter_overflow = 0x800;
+  constexpr std::uint32_t shifter_sign = 0x2000;
+  auto *status = builder_.CreateAnd(values[status_value], vector(32, ~shifter_flags));
+  if (!result.clears_zero) {
+    auto *zero = builder_.CreateICmpEQ(result.word, vector(32, 0));
+    status = builder_.CreateOr(status, flag(zero, shifter_zero));
+  }
+  if (result.overflow != nullptr) {
+    status = builder_.CreateOr(status, flag(result.overflow, shifter_overflow));
+  }
+  if (result.sign != nullptr) {
+    status = builder_.CreateOr(status, flag(result.sign, shifter_sign));
+  }
+  auto *raw = result.writes ? builder_.CreateShl(builder_.CreateZExt(result.word, vector_type(64)),
+                                                 vector(64, raw_extension_bits))
+                            : nullptr;
   return {.raw = raw, .status = status, .sticky = values[sticky_value]};
+}
+
+ShifterResult
+Lowering::shifting(const Values &values, const Compute &compute, ShiftOperands operands) {
+  const auto [source, count] = operands;
+  if (compute.opcode == shift::rotate) {
+    return {.word = builder_.CreateIntrinsic(
+                llvm::Intrinsic::fshl, {vector_type(32)}, {source, source, count})};
+  }
+  const bool arithmetic =
+      compute.opcode == shift::arithmetic || compute.opcode == shift::arithmetic_or;
+  auto *wide_type = vector_type(64);
+  auto *left = builder_.CreateICmpSGT(count, vector(32, 0));
+  auto *magnitude = builder_.CreateSelect(left, count, builder_.CreateNeg(count));
+  // Unsigned clamping also handles the two's-complement magnitude of INT32_MIN.
+  auto *bounded = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, magnitude, vector(32, 32));
+  auto *distance = builder_.CreateZExt(bounded, wide_type);
+  auto *wide =
+      arithmetic ? builder_.CreateSExt(source, wide_type) : builder_.CreateZExt(source, wide_type);
+  auto *up = builder_.CreateShl(wide, distance);
+  auto *down =
+      arithmetic ? builder_.CreateAShr(wide, distance) : builder_.CreateLShr(wide, distance);
+  auto *result = builder_.CreateTrunc(builder_.CreateSelect(left, up, down), vector_type(32));
+  auto *overflow = left;
+  if (arithmetic) {
+    overflow =
+        builder_.CreateAnd(left, builder_.CreateICmpNE(up, builder_.CreateSExt(result, wide_type)));
+  }
+  if (compute.opcode == shift::logical_or || compute.opcode == shift::arithmetic_or) {
+    result = builder_.CreateOr(result, fixed_word(values[compute.outputs[0]]));
+  }
+  if (compute.opcode == shift::arithmetic_or) {
+    overflow = builder_.CreateOr(overflow, builder_.CreateICmpSGE(count, vector(32, 32)));
+  }
+  return {.word = result, .overflow = overflow};
+}
+
+ShifterResult Lowering::single_bit(unsigned opcode, ShiftOperands operands) {
+  const auto [source, position] = operands;
+  constexpr unsigned last_bit = 31;
+  auto *outside = builder_.CreateICmpUGT(position, vector(32, last_bit));
+  auto *distance = builder_.CreateAnd(position, vector(32, last_bit));
+  auto *mask =
+      builder_.CreateSelect(outside, vector(32, 0), builder_.CreateShl(vector(32, 1), distance));
+  switch (opcode) {
+    case shift::set_bit: return {.word = builder_.CreateOr(source, mask), .overflow = outside};
+    case shift::clear_bit:
+      return {.word = builder_.CreateAnd(source, builder_.CreateNot(mask)), .overflow = outside};
+    case shift::toggle_bit: return {.word = builder_.CreateXor(source, mask), .overflow = outside};
+    default:
+      return {.word = builder_.CreateAnd(source, mask), .overflow = outside, .writes = false};
+  }
+}
+
+ShifterResult
+Lowering::shift_field(const Values &values, const Compute &compute, ShiftOperands operands) {
+  constexpr unsigned field_bits = 6;
+  constexpr unsigned field_mask = (1U << field_bits) - 1;
+  constexpr unsigned sign_extension = 8;
+  constexpr unsigned word_bits = 32;
+  const bool extract = compute.opcode == shift::extract || compute.opcode == shift::extract_signed;
+  const auto [source, argument] = operands;
+  auto *start = builder_.CreateAnd(argument, vector(32, field_mask));
+  auto *length = builder_.CreateAnd(builder_.CreateLShr(argument, vector(32, field_bits)),
+                                    vector(32, field_mask));
+  auto *end = builder_.CreateAdd(start, length);
+  auto *overflow = builder_.CreateICmpUGT(end, vector(32, word_bits));
+  auto *wide_type = vector_type(64);
+  auto *wide_start = builder_.CreateZExt(start, wide_type);
+  auto *wide_length = builder_.CreateZExt(length, wide_type);
+  auto *wide_source = builder_.CreateZExt(source, wide_type);
+  auto *mask = builder_.CreateSub(builder_.CreateShl(vector(64, 1), wide_length), vector(64, 1));
+  auto *field = extract ? builder_.CreateAnd(builder_.CreateLShr(wide_source, wide_start), mask)
+                        : builder_.CreateShl(builder_.CreateAnd(wide_source, mask), wide_start);
+  auto *word = builder_.CreateTrunc(field, vector_type(32));
+  if ((compute.opcode & sign_extension) != 0) {
+    auto *sign_end = extract ? length : end;
+    auto *shift_by = builder_.CreateAnd(builder_.CreateSub(vector(32, word_bits), sign_end),
+                                        vector(32, word_bits - 1));
+    auto *extended = builder_.CreateAShr(builder_.CreateShl(word, shift_by), shift_by);
+    auto *nonempty = builder_.CreateICmpNE(length, vector(32, 0));
+    auto *sign_valid = builder_.CreateAnd(nonempty, builder_.CreateNot(overflow));
+    word = builder_.CreateSelect(sign_valid, extended, word);
+  }
+  if (compute.opcode == shift::deposit_or || compute.opcode == shift::deposit_or_signed) {
+    word = builder_.CreateOr(word, fixed_word(values[compute.outputs[0]]));
+  }
+  return {.word = word, .overflow = overflow};
+}
+
+ShifterResult Lowering::leading_bits(const Values &values, unsigned opcode, llvm::Value *source) {
+  const auto count_zeros = [&](llvm::Value *word) {
+    return builder_.CreateIntrinsic(
+        llvm::Intrinsic::ctlz, {vector_type(32)}, {word, builder_.getFalse()});
+  };
+  auto *inverse = builder_.CreateNot(source);
+  if (opcode == shift::leading_zero || opcode == shift::leading_one) {
+    auto *count = count_zeros(opcode == shift::leading_zero ? source : inverse);
+    return {.word = count, .overflow = builder_.CreateICmpEQ(count, vector(32, 32))};
+  }
+  auto *sign = builder_.CreateICmpSLT(source, vector(32, 0));
+  auto *count = count_zeros(builder_.CreateSelect(sign, inverse, source));
+  auto *exponent = builder_.CreateSub(vector(32, 1), count);
+  if (opcode == shift::exponent_extended) {
+    constexpr std::uint32_t alu_overflow = 2;
+    auto *extended = bit(values[status_value], alu_overflow);
+    exponent = builder_.CreateSelect(extended, vector(32, 1), exponent);
+    sign = builder_.CreateXor(sign, extended);
+  }
+  return {.word = exponent, .sign = sign};
+}
+
+llvm::Value *Lowering::fifo_operand(const Values &values, const Compute &compute) {
+  return compute.kind == ComputeKind::shift_immediate ? vector(32, compute.immediate)
+                                                      : fixed_word(values[compute.inputs[1]]);
+}
+
+llvm::Value *Lowering::fifo_length(const Values &values, const Compute &compute) {
+  auto *operand = fifo_operand(values, compute);
+  constexpr unsigned length_mask = 63;
+  return compute.kind == ComputeKind::shift_immediate
+             ? operand
+             : builder_.CreateAnd(operand, vector(32, length_mask));
+}
+
+void Lowering::guard_fifo(const Values &values, const Instruction &op, bool partial) {
+  if (!shift::fifo_transfer(op.compute)) { return; }
+  auto *pointer = values[fifo_pointer_value];
+  auto *length = fifo_length(values, op.compute);
+  auto *capacity = vector(32, shift::fifo_bits);
+  auto *available =
+      op.compute.opcode == shift::fifo_deposit ? builder_.CreateSub(capacity, pointer) : pointer;
+  auto *invalid =
+      builder_.CreateOr(builder_.CreateICmpUGT(length, vector(32, shift::fifo_length_limit)),
+                        builder_.CreateOr(builder_.CreateICmpUGT(pointer, capacity),
+                                          builder_.CreateICmpUGT(length, available)));
+  auto *admitted = compute_condition(values, op);
+  auto *fault = builder_.CreateOrReduce(builder_.CreateAnd(admitted, invalid));
+  instruction_guard(values, op, builder_.CreateNot(fault), partial, NativeExit::invalid_fifo);
+}
+
+Arithmetic Lowering::bit_fifo(Values &values,
+                              const Values &before,
+                              const Compute &compute,
+                              llvm::Value *selected) {
+  constexpr std::uint32_t fifo_full = 0x4000;
+  auto *pointer = before[fifo_pointer_value];
+  if (compute.opcode == shift::fifo_read) {
+    return shifter_result(before, {.word = pointer, .clears_zero = true});
+  }
+  ShifterResult result{.writes = false, .clears_zero = true};
+  if (compute.opcode == shift::fifo_write) {
+    pointer =
+        builder_.CreateAnd(fifo_operand(before, compute), vector(32, shift::fifo_pointer_mask));
+    result.overflow = builder_.CreateICmpUGT(pointer, vector(32, shift::fifo_bits));
+  } else {
+    auto *length = fifo_length(before, compute);
+    auto *old = before[fifo_value];
+    auto *wide = vector_type(64);
+    auto *max_shift = vector(64, shift::fifo_bits - 1);
+    auto *distance = builder_.CreateAnd(builder_.CreateZExt(length, wide), max_shift);
+    const auto right_shift = [&](llvm::Value *width) {
+      return builder_.CreateAnd(builder_.CreateSub(vector(64, shift::fifo_bits), width), max_shift);
+    };
+    if (compute.opcode == shift::fifo_deposit) {
+      auto *old_shift = right_shift(builder_.CreateZExt(pointer, wide));
+      auto *prefix = builder_.CreateShl(vector(64, ~std::uint64_t{0}), old_shift);
+      prefix = builder_.CreateSelect(
+          builder_.CreateICmpEQ(pointer, vector(32, 0)), vector(64, 0), prefix);
+      pointer = builder_.CreateAdd(pointer, length);
+      auto *input = builder_.CreateZExt(fixed_word(before[compute.inputs[0]]), wide);
+      auto *mask = builder_.CreateSub(builder_.CreateShl(vector(64, 1), distance), vector(64, 1));
+      auto *appended = builder_.CreateShl(builder_.CreateAnd(input, mask),
+                                          right_shift(builder_.CreateZExt(pointer, wide)));
+      auto *next = builder_.CreateOr(builder_.CreateAnd(old, prefix), appended);
+      values[fifo_value] = builder_.CreateSelect(selected, next, old);
+    } else {
+      auto *word =
+          builder_.CreateTrunc(builder_.CreateLShr(old, right_shift(distance)), vector_type(32));
+      auto *empty = builder_.CreateICmpEQ(length, vector(32, 0));
+      result = {.word = builder_.CreateSelect(empty, vector(32, 0), word)};
+      if (compute.opcode == shift::fifo_peek) { return shifter_result(before, result); }
+      pointer = builder_.CreateSub(pointer, length);
+      values[fifo_value] = builder_.CreateSelect(selected, builder_.CreateShl(old, distance), old);
+    }
+    fifo_written_ = true;
+  }
+  fifo_pointer_written_ = true;
+  values[fifo_pointer_value] = builder_.CreateSelect(selected, pointer, before[fifo_pointer_value]);
+  auto effect = shifter_result(before, result);
+  effect.status = builder_.CreateOr(
+      builder_.CreateAnd(effect.status, vector(32, ~fifo_full)),
+      flag(builder_.CreateICmpUGE(pointer, vector(32, shift::fifo_length_limit)), fifo_full));
+  return effect;
+}
+
+void Lowering::load_fifo(Values &values) {
+  if (!uses_fifo_) { return; }
+  const bool simd = (context_ & simd_mode) != 0;
+  values[fifo_value] =
+      pair(load(64, fifo_slot), simd ? load(64, fifo_slot + 1) : builder_.getInt64(0), 64);
+  auto *x = builder_.CreateZExt(load(8, fifo_pointer_slot), builder_.getInt32Ty());
+  auto *y = simd ? builder_.CreateZExt(load(8, fifo_pointer_slot + 1), builder_.getInt32Ty())
+                 : builder_.getInt32(0);
+  values[fifo_pointer_value] = pair(x, y, 32);
+}
+
+void Lowering::spill_fifo(const Values &values) {
+  const unsigned lanes = (context_ & simd_mode) != 0 ? 2U : 1U;
+  for (unsigned lane = 0; lane < lanes; ++lane) {
+    auto *index = builder_.getInt32(lane);
+    if (fifo_written_) {
+      store(builder_.CreateExtractElement(values[fifo_value], index), fifo_slot + lane);
+    }
+    if (fifo_pointer_written_) {
+      auto *pointer = builder_.CreateExtractElement(values[fifo_pointer_value], index);
+      store(builder_.CreateTrunc(pointer, builder_.getInt8Ty()), fifo_pointer_slot + lane);
+    }
+  }
 }
 
 void Lowering::load_accumulators(Values &values) {
@@ -2125,8 +3573,10 @@ Arithmetic Lowering::multifunction(Values &values,
   if (compute.kind == ComputeKind::multiply_dual_alu) {
     const auto difference = is_floating ? floating(before, alu_inputs, FloatingOp::subtract)
                                         : arithmetic(before, alu_inputs, alu::subtract);
-    // ADSP-21489 floating butterfly gives the product priority over the subtraction.
-    if (!is_floating || compute.outputs[0] != compute.outputs[2]) {
+    // The simulator gives the sum priority over the difference on a shared output.
+    // Floating butterflies also give the product priority over the difference.
+    if (compute.outputs[1] != compute.outputs[2] &&
+        (!is_floating || compute.outputs[0] != compute.outputs[2])) {
       write_register(values, compute.outputs[2], difference.raw, selected);
     }
     result.status = builder_.CreateOr(result.status, difference.status);
@@ -2147,6 +3597,8 @@ void Lowering::compute_instruction(Values &values,
   Arithmetic result;
   if (floating_compute(compute)) {
     result = floating(before, compute, static_cast<FloatingOp>(compute.opcode));
+  } else if (shift::fifo(compute)) {
+    result = bit_fifo(values, before, compute, selected);
   } else if (compute.kind == ComputeKind::dual_alu) {
     const bool is_floating = floating_dual(compute);
     result = is_floating ? floating(before, compute, FloatingOp::add)
@@ -2155,9 +3607,10 @@ void Lowering::compute_instruction(Values &values,
                                         : arithmetic(before, compute, alu::subtract);
     result.status = builder_.CreateOr(result.status, difference.status);
     result.sticky = builder_.CreateOr(result.sticky, difference.sticky);
+    // The common writeback below commits the sum after the difference.
     write_register(values, compute.outputs[1], difference.raw, selected);
   } else if (compute.kind == ComputeKind::shifter || compute.kind == ComputeKind::shift_immediate) {
-    result = rotation(before, compute);
+    result = shifter(before, compute);
   } else if (fixed_multiplier(compute)) {
     result = multiplier(values, compute, selected);
   } else if (fixed_multifunction(compute) || floating_multifunction(compute)) {
@@ -2172,56 +3625,103 @@ void Lowering::compute_instruction(Values &values,
   values[sticky_value] = builder_.CreateSelect(selected, result.sticky, before[sticky_value]);
 }
 
-void Lowering::instruction(Values &values, const Instruction &op, bool partial) {
+llvm::Value *Lowering::compute_condition(const Values &values, const Instruction &op) {
+  if (op.type == parallel_memory_type) { return condition(values, true_condition); }
+  auto *selected = condition(values, op);
+  if (op.type != computed_branch_type) { return selected; }
+  if ((op.word & else_compute) != 0) {
+    return builder_.CreateAnd(builder_.CreateNot(selected), condition(values, true_condition));
+  }
+  return (context_ & simd_mode) == 0 ? condition(values, true_condition) : selected;
+}
+
+void Lowering::immediate_instruction(Values &values, const Instruction &op, bool partial) {
+  const auto reg = loaded_register(op);
+  if (reg == interrupt_latch_ureg || reg == interrupt_mask_ureg) {
+    write_interrupt_control(values, op, builder_.getInt64(0));
+    return;
+  }
+  const auto word = std::uint64_t{immediate_register_value(op)};
+  if (reg == px_register) {
+    constexpr unsigned word_bits = 32;
+    store(builder_.getInt64((word << word_bits) | word), px_slot);
+    return;
+  }
+  auto *raw = vector(64, word << raw_extension_bits);
+  auto *selected = condition(values, true_condition);
+  if (partial && loop_address_edits_.contains(op.address)) {
+    prepare_loop_address_write(values, op, {.raw = raw, .selected = selected});
+  } else {
+    sample_before_loop_write(values, op, partial);
+  }
+  write_register(values, reg, raw, selected);
+}
+
+void Lowering::instruction(Values &values,
+                           const Instruction &op,
+                           bool partial,
+                           llvm::Value *stall) {
+  values[astat_written_value] = builder_.getFalse();
+  loop_count_written_ = nullptr;
+  if (loaded_register(op) == pcstk_register) { guard_pc_stack_write(values, op, partial); }
+  if (loaded_register(op) == pcstkp_register) {
+    guard_pc_stack_pointer_write(values, op, scalar_move_condition(values, op), partial);
+  }
+  const bool address_edit = partial && loop_address_edits_.contains(op.address);
+  if (loaded_register(op) == laddr_register && !address_edit) {
+    guard_loop_address_write(values, op, scalar_move_condition(values, op), partial);
+  }
+  if (loaded_register(op) == curlcntr_register) { guard_loop_counter_write(values, op, partial); }
+  if (clock_reads_.contains(op.address)) {
+    // Clock readers run after the preceding instructions have been charged.
+    // Their own decode and address stalls precede the sampled execute cycle.
+    auto *clock = builder_.CreateAdd(load(64, clock_slot), elapsed_cycles(values));
+    clock_sample_ = builder_.CreateAdd(clock, pipeline_stall(values, op));
+  }
   if (loop_setup(op)) {
+    apply_pc_stack_pointer(values, builder_.getTrue());
     loop_push(values, op, partial);
-    values[hazard_value] = builder_.getFalse();
+    values[hazard_value] = builder_.getIntN(hazard_bits, 0);
     return;
   }
-  if (op.type == memory_move_type) {
-    memory_instruction(values, op, partial);
-    values[hazard_value] = builder_.getFalse();
+  if (single_memory_transfer(op.type) || conditional_memory(op) ||
+      op.type == parallel_memory_type) {
+    data_transfer(values, op, partial, stall);
     return;
   }
-  if (op.type == parallel_memory_type) {
-    parallel_memory_instruction(values, op, partial);
+  if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
+  if (writes_mode(op)) {
+    write_mode(values, op, stall, partial);
     return;
-  }
-  if (!branch(op)) {
-    values[hazard_value] = builder_.getInt1(op.compute.kind != ComputeKind::none);
   }
   if (op.type == immediate_move_type) {
-    const auto reg = loaded_register(op);
-    const auto immediate = static_cast<std::uint32_t>(op.word);
-    if (reg == interrupt_mask_ureg) {
-      write_interrupt_mask(values, immediate);
-      return;
-    }
-    auto *raw = vector(64, std::uint64_t{immediate} << raw_extension_bits);
-    write_register(values, reg, raw, condition(values, true_condition));
+    immediate_instruction(values, op, partial);
     return;
   }
-  if (op.type == index_modify_type) {
+  if (op.type == system_bit_type) {
+    if (writes_flags(op)) {
+      write_flag_bits(values, op, partial, stall);
+    } else if (writes_interrupt_bits(op)) {
+      write_interrupt_control(values, op, stall);
+    } else if (writes_lirptl_mask(op)) {
+      write_lirptl_mask(values, op, stall, partial);
+    } else {
+      system_bit_instruction(values, op);
+    }
+    return;
+  }
+  if (modifies_index(op)) {
     modify_instruction(values, op);
     return;
   }
   const auto before = values;
   const auto &compute = op.compute;
   if (compute.kind == ComputeKind::none) {
-    if (op.type == register_move_type) { register_instruction(values, op, before); }
+    if (op.type == register_move_type) { register_instruction(values, op, before, partial); }
     return;
   }
-  auto *selected = condition(values, op);
-  if (op.type == computed_branch_type) {
-    if ((op.word & else_compute) != 0) {
-      selected =
-          builder_.CreateAnd(builder_.CreateNot(selected), condition(values, true_condition));
-    } else if ((context_ & simd_mode) == 0) {
-      selected = condition(values, true_condition);
-    }
-  }
-  compute_instruction(values, before, compute, selected);
-  if (op.type == register_move_type) { register_instruction(values, op, before); }
+  compute_instruction(values, before, compute, compute_condition(before, op));
+  if (op.type == register_move_type) { register_instruction(values, op, before, partial); }
 }
 
 void Lowering::memory_failure(const Values &values,
@@ -2242,11 +3742,29 @@ void Lowering::memory_failure(const Values &values,
 }
 
 void Lowering::modify_instruction(Values &values, const Instruction &op) {
-  dag_modify(
-      values, index_modify(op), builder_.getInt32(static_cast<std::uint32_t>(op.word)), true);
+  const auto modify = index_modify(op);
+  if (op.type == index_modify_type) {
+    dag_modify(values,
+               modify,
+               builder_.getInt32(static_cast<std::uint32_t>(op.word)),
+               true,
+               builder_.getTrue());
+    return;
+  }
+  const auto before = values;
+  auto *selected = compute_condition(before, op);
+  if (op.compute.kind != ComputeKind::none) {
+    compute_instruction(values, before, op.compute, selected);
+  }
+  dag_modify(values,
+             modify,
+             before[modifier_value + modify.modifier],
+             true,
+             builder_.CreateOrReduce(selected));
 }
 
-void Lowering::dag_modify(Values &values, IndexModify modify, llvm::Value *delta, bool circular) {
+void Lowering::dag_modify(
+    Values &values, IndexModify modify, llvm::Value *delta, bool circular, llvm::Value *selected) {
   auto *index = values[index_value + modify.source];
   auto *sum = builder_.CreateAdd(index, delta);
   llvm::Value *result = sum;
@@ -2273,30 +3791,36 @@ void Lowering::dag_modify(Values &values, IndexModify modify, llvm::Value *delta
         auto *past_base = builder_.CreateXor(negative, builder_.CreateICmpUGE(sum, base));
         overflow = builder_.CreateSelect(nonempty, wrapped, past_base);
       }
-      dag_overflow(values, modify.source, overflow);
+      dag_overflow(values, modify.source, builder_.CreateAnd(selected, overflow));
     }
   }
   if (modify.reverse) {
     result = builder_.CreateUnaryIntrinsic(llvm::Intrinsic::bitreverse, result);
   }
-  values[index_value + modify.destination] = result;
+  auto &destination = values[index_value + modify.destination];
+  destination = builder_.CreateSelect(selected, result, destination);
 }
 
 void Lowering::dag_overflow(Values &values, unsigned index, llvm::Value *overflow) {
   constexpr unsigned first_sticky_bit = 17;
   constexpr unsigned first_interrupt_bit = 20;
   const auto dag = index / 8;
+  latch_memory_event(
+      values, overflow, 1U << (first_sticky_bit + dag), 1U << (first_interrupt_bit + dag));
+}
+
+void Lowering::latch_memory_event(Values &values,
+                                  llvm::Value *raised,
+                                  std::uint32_t sticky_mask,
+                                  std::uint32_t interrupt_mask) {
   auto *sticky = builder_.CreateExtractElement(values[sticky_value], builder_.getInt32(0));
   sticky = builder_.CreateOr(
-      sticky,
-      builder_.CreateSelect(
-          overflow, builder_.getInt32(1U << (first_sticky_bit + dag)), builder_.getInt32(0)));
+      sticky, builder_.CreateSelect(raised, builder_.getInt32(sticky_mask), builder_.getInt32(0)));
   values[sticky_value] =
       builder_.CreateInsertElement(values[sticky_value], sticky, builder_.getInt32(0));
   values[interrupt_latch_value] = builder_.CreateOr(
       values[interrupt_latch_value],
-      builder_.CreateSelect(
-          overflow, builder_.getInt32(1U << (first_interrupt_bit + dag)), builder_.getInt32(0)));
+      builder_.CreateSelect(raised, builder_.getInt32(interrupt_mask), builder_.getInt32(0)));
 }
 
 llvm::Value *
@@ -2310,6 +3834,7 @@ Lowering::planned_pointer(const MemoryPlan &plan, llvm::Value *address, unsigned
 bool Lowering::plan_changing_memory(const Instruction &op, const MemoryMove &move) {
   auto &plan = memory_plan_[{op.address, move.space}];
   plan.pointers.fill(llvm::PoisonValue::get(builder_.getPtrTy()));
+  if (!supported_memory_view(move, MemoryView::normal_word)) { return false; }
   for (std::size_t i = 0; i < variant_.layout.regions.size(); ++i) {
     const auto &layout = variant_.layout.regions[i];
     if (layout.space != move.space || layout.count != (std::uint64_t{1} << 32) ||
@@ -2325,6 +3850,23 @@ bool Lowering::plan_changing_memory(const Instruction &op, const MemoryMove &mov
   return false;
 }
 
+std::optional<NativeExit> Lowering::memory_region_failure(const MemoryMove &move,
+                                                          llvm::Value *callback,
+                                                          std::size_t region) const {
+  const auto &layout = variant_.layout.regions[region];
+  const bool protected_view = host_protected(layout);
+  if (!protected_view && !(move.write ? layout.writable : layout.readable)) {
+    return NativeExit::access_fault;
+  }
+  if (!supported_memory_view(move, layout.view)) { return NativeExit::unsupported_memory_width; }
+  if (!layout.initialized && callback == nullptr) { return NativeExit::unsupported_memory; }
+  if (!protected_view && move.write && (!layout.initialized || !code_storage_known_) &&
+      aliases_code(variant_, region)) {
+    return NativeExit::code_alias;
+  }
+  return std::nullopt;
+}
+
 void Lowering::resolve_memory(const Values &values,
                               const Instruction &op,
                               const MemoryMove &move,
@@ -2335,10 +3877,17 @@ void Lowering::resolve_memory(const Values &values,
   llvm::IRBuilder<> join(done);
   auto *hosts = join.CreatePHI(builder_.getPtrTy(), 2);
   auto *views = join.CreatePHI(builder_.getInt8Ty(), 2);
+  auto *packed = packed_view_at(move, address);
+  if (word.view != nullptr) {
+    packed = builder_.CreateAnd(packed,
+                                builder_.CreateICmpEQ(word.view, view_tag(MemoryView::packed_48)));
+  }
   const auto &regions = variant_.layout.regions;
   for (std::size_t i = 0; i < regions.size(); ++i) {
     const auto &layout = regions[i];
-    if (layout.space != move.space || layout.view == MemoryView::instruction || layout.count == 0) {
+    const bool packed_layout = layout.view == MemoryView::packed_48;
+    if (layout.space != move.space || is_instruction_view(layout.view) || layout.count == 0 ||
+        (packed_layout && !selects_packed_view(move))) {
       continue;
     }
     auto *hit = llvm::BasicBlock::Create(module_.getContext(), "memory.region", function_);
@@ -2348,16 +3897,14 @@ void Lowering::resolve_memory(const Values &values,
                        ? static_cast<llvm::Value *>(builder_.getTrue())
                        : builder_.CreateICmpULT(
                              index, builder_.getInt32(static_cast<std::uint32_t>(layout.count)));
+    if (packed_layout || packed != builder_.getFalse()) {
+      inside = builder_.CreateAnd(inside, packed_layout ? packed : builder_.CreateNot(packed));
+    }
     builder_.CreateCondBr(inside, hit, next);
     builder_.SetInsertPoint(hit);
     auto *tag = view_tag(layout.view);
-    if (!host_protected(layout) && !(move.write ? layout.writable : layout.readable)) {
-      memory_failure(values, op, move, address, NativeExit::access_fault);
-    } else if (!layout.initialized && callback == nullptr) {
-      memory_failure(values, op, move, address, NativeExit::unsupported_memory);
-    } else if (!host_protected(layout) && move.write &&
-               (!layout.initialized || !code_storage_known_) && aliases_code(variant_, i)) {
-      memory_failure(values, op, move, address, NativeExit::code_alias);
+    if (const auto failure = memory_region_failure(move, callback, i)) {
+      memory_failure(values, op, move, address, *failure);
     } else {
       if (word.view != nullptr) {
         auto *matched = llvm::BasicBlock::Create(module_.getContext(), "memory.view", function_);
@@ -2396,10 +3943,66 @@ void Lowering::resolve_memory(const Values &values,
   if (word.view == nullptr) { word.view = view; }
 }
 
-void Lowering::memory_instruction(Values &values, const Instruction &op, bool partial) {
+void Lowering::data_transfer(Values &values,
+                             const Instruction &op,
+                             bool partial,
+                             llvm::Value *stall) {
+  const bool program = program_data_access(op);
+  if (program) {
+    instruction_guard(values,
+                      op,
+                      builder_.CreateIsNull(load(8, cache_follower_slot)),
+                      partial,
+                      NativeExit::invalid_cache_follower);
+  }
+  if (op.type == parallel_memory_type) {
+    parallel_memory_instruction(values, op, partial);
+  } else {
+    memory_instruction(values, op, partial, stall);
+    values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
+  }
+  if (program) { observe_program_cache_access(); }
+}
+
+void Lowering::memory_instruction(Values &values,
+                                  const Instruction &op,
+                                  bool partial,
+                                  llvm::Value *stall) {
   const auto move = memory_move(op);
-  const auto operands = memory_operands(values, op, move, partial);
-  memory_writeback(values, move, operands, memory_transfer(values, op, move, operands));
+  auto *selected = conditional_memory(op) ? compute_condition(values, op) : nullptr;
+  const auto operands = memory_operands(values, op, move, partial, selected);
+  if (!move.write && move.reg == pcstk_register && move.addressing != MemoryAddressing::absolute) {
+    auto *wide = wide_memory_view(move, operands.words[0].view);
+    if (wide != builder_.getFalse()) {
+      auto *writes_pointer = builder_.CreateAnd(wide, operands.selected[0]);
+      guard_pc_stack_pointer_write(values, op, writes_pointer, partial);
+    }
+  }
+  if (!move.write && move.reg == curlcntr_register &&
+      move.addressing != MemoryAddressing::absolute) {
+    auto *wide = wide_memory_view(move, operands.words[0].view);
+    if (wide != builder_.getFalse()) {
+      auto *writes_address = builder_.CreateAnd(wide, operands.selected[0]);
+      guard_loop_address_write(values, op, writes_address, partial);
+    }
+  }
+  const auto read = memory_transfer(values, op, move, operands);
+  if (loads_mode_from_memory(op)) {
+    auto *raw = primary_memory_raw(move, operands, read);
+    auto *word = builder_.CreateTrunc(
+        builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)), builder_.getInt32Ty());
+    write_mode(values, op, stall, partial, word);
+    return;
+  }
+  if (op.compute.kind != ComputeKind::none) {
+    const auto before = values;
+    compute_instruction(values, before, op.compute, selected);
+  }
+  memory_writeback(values, move, operands, read);
+  if (move.force_long) { observe_memory_alignment(values, operands); }
+  if (move.addressing == MemoryAddressing::postmodified) {
+    postmodify_memory(values, move, builder_.CreateOr(operands.selected[0], operands.selected[1]));
+  }
 }
 
 void Lowering::parallel_memory_instruction(Values &values, const Instruction &op, bool partial) {
@@ -2411,69 +4014,132 @@ void Lowering::parallel_memory_instruction(Values &values, const Instruction &op
   const auto program_read = memory_transfer(values, op, program, program_operands);
   if (op.compute.kind != ComputeKind::none) {
     const auto before = values;
-    compute_instruction(values, before, op.compute, condition(before, true_condition));
+    compute_instruction(values, before, op.compute, compute_condition(before, op));
   }
   // Register priority is DAG1, DAG2, then the compute units.
   memory_writeback(values, program, program_operands, program_read);
   memory_writeback(values, data, data_operands, data_read);
-  for (const auto &move : {data, program}) {
-    dag_modify(values,
-               {.source = move.index, .destination = move.index},
-               values[modifier_value + move.modifier],
-               (context_ & circular_mode) != 0);
+  postmodify_memory(values, data, builder_.getTrue());
+  postmodify_memory(values, program, builder_.getTrue());
+  values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
+}
+
+void Lowering::postmodify_memory(Values &values, const MemoryMove &move, llvm::Value *selected) {
+  auto *delta = move.modifier ? values[modifier_value + *move.modifier]
+                              : builder_.getInt32(move.address_operand);
+  dag_modify(values,
+             {.source = move.index, .destination = move.index},
+             delta,
+             (context_ & circular_mode) != 0,
+             selected);
+}
+
+llvm::Value *
+Lowering::effective_address(const MemoryMove &move, llvm::Value *index, llvm::Value *delta) {
+  if (move.addressing == MemoryAddressing::absolute) {
+    return builder_.getInt32(move.address_operand);
   }
-  values[hazard_value] = builder_.getInt1(op.compute.kind != ComputeKind::none);
+  if (move.addressing == MemoryAddressing::indexed_offset) {
+    return builder_.CreateAdd(index, delta);
+  }
+  if ((context_ & reverse_mode(move.index)) != 0) {
+    return builder_.CreateUnaryIntrinsic(llvm::Intrinsic::bitreverse, index);
+  }
+  return index;
+}
+
+void Lowering::select_memory_callback(const MemoryMove &move, MemoryOperands &operands) {
+  if (!runtime_io_ || std::ranges::none_of(variant_.layout.regions, [&](const auto &layout) {
+        return callback_region(layout) && layout.space == move.space &&
+               (move.write ? layout.writable : layout.readable);
+      })) {
+    return;
+  }
+  if (auto *linked = linked_io_[move.write ? 1U : 0U]) {
+    operands.callback = linked;
+    operands.callback_owner = io_owner_slot;
+  } else {
+    operands.callback = pointer(move.write ? io_write_slot : io_read_slot);
+  }
 }
 
 MemoryOperands Lowering::memory_operands(const Values &values,
                                          const Instruction &op,
                                          const MemoryMove &move,
-                                         bool partial) {
-  auto *address = values[index_value + move.index];
-  if (op.type == memory_move_type) {
-    address = builder_.CreateAdd(address, builder_.getInt32(static_cast<std::uint32_t>(op.word)));
-  } else if ((context_ & reverse_mode(move.index)) != 0) {
-    address = builder_.CreateUnaryIntrinsic(llvm::Intrinsic::bitreverse, address);
-  }
+                                         bool partial,
+                                         llvm::Value *selected) {
+  auto *delta = move.modifier ? values[modifier_value + *move.modifier]
+                              : builder_.getInt32(move.address_operand);
+  auto *address = effective_address(move, values[index_value + move.index], delta);
   MemoryOperands operands;
   operands.words[0].address = address;
   operands.broadcast = (context_ & broadcast_mode(move)) != 0;
   operands.paired = builder_.getFalse();
-  const bool simd_pair = !operands.broadcast && (context_ & simd_mode) != 0;
+  operands.forced_pair = builder_.getFalse();
+  operands.short_px = builder_.getFalse();
+  operands.selected.fill(builder_.getTrue());
+  if (selected != nullptr) {
+    operands.selected[0] = builder_.CreateExtractElement(selected, builder_.getInt32(0));
+    operands.selected[1] = operands.broadcast && (context_ & simd_mode) == 0
+                               ? operands.selected[0]
+                               : builder_.CreateExtractElement(selected, builder_.getInt32(1));
+  }
+  if (dag_memory_read(move) || (move.reg == px_register && move.write)) {
+    operands.selected[0] = builder_.CreateOr(operands.selected[0], operands.selected[1]);
+  }
+  operands.first_enabled = operands.broadcast
+                               ? builder_.CreateOr(operands.selected[0], operands.selected[1])
+                               : operands.selected[0];
+  const bool simd_pair = simd_memory_pair(move, context_);
   if (!partial) {
-    const auto &plan = memory_plan_.at({op.address, move.space});
-    auto *view = view_tag(MemoryView::normal_word);
-    operands.words[0] = {
-        .address = address, .host = planned_pointer(plan, address, 0), .view = view};
-    if (simd_pair) {
-      auto *implicit = builder_.CreateAdd(address, builder_.getInt32(1));
-      operands.words[1] = {
-          .address = implicit, .host = planned_pointer(plan, implicit, 1), .view = view};
-      operands.paired = builder_.getTrue();
-    }
+    planned_memory_operands(op, move, simd_pair, operands);
     return operands;
   }
-  if (runtime_io_ && std::ranges::any_of(variant_.layout.regions, [&](const auto &layout) {
-        return callback_region(layout) && layout.space == move.space &&
-               (move.write ? layout.writable : layout.readable);
-      })) {
-    if (auto *linked = linked_io_[move.write ? 1U : 0U]) {
-      operands.callback = linked;
-      operands.callback_owner = io_owner_slot;
-    } else {
-      operands.callback = pointer(move.write ? io_write_slot : io_read_slot);
+  select_memory_callback(move, operands);
+  if (operands.first_enabled == builder_.getTrue()) {
+    resolve_memory(values, op, move, operands.words[0], operands.callback);
+  } else {
+    resolve_masked_explicit(values, op, move, simd_pair, operands);
+  }
+  memory_pair(move, simd_pair, operands);
+  const std::array enabled{operands.first_enabled, operands.paired, operands.short_px};
+  for (unsigned cell = 1; cell < enabled.size(); ++cell) {
+    auto &word = operands.words[cell];
+    word.host = optional_memory(
+        enabled[cell],
+        [&] {
+          resolve_memory(values, op, move, word, operands.callback);
+          return word.host;
+        },
+        llvm::PoisonValue::get(builder_.getPtrTy()));
+  }
+  if (move.write && code_alias_buses_[static_cast<std::size_t>(move.space)]) {
+    for (unsigned cell = 0; cell < enabled.size(); ++cell) {
+      operands.words[cell].code_event = optional_memory(
+          enabled[cell],
+          [&] { return check_code_store(values, op, move, operands, cell); },
+          builder_.getInt8(0));
     }
   }
-  resolve_memory(values, op, move, operands.words[0], operands.callback);
-  if (simd_pair) { resolve_implicit(values, op, move, operands); }
-  if (move.write && code_alias_buses_[static_cast<std::size_t>(move.space)]) {
-    operands.words[0].code_event = check_code_store(values, op, move, operands, 0);
-    operands.words[1].code_event = optional_memory(
-        operands.paired,
-        [&] { return check_code_store(values, op, move, operands, 1); },
-        builder_.getInt8(0));
-  }
   return operands;
+}
+
+void Lowering::planned_memory_operands(const Instruction &op,
+                                       const MemoryMove &move,
+                                       bool simd_pair,
+                                       MemoryOperands &operands) {
+  const auto &plan = memory_plan_.at({op.address, move.space});
+  auto &first = operands.words[0];
+  first.host = planned_pointer(plan, first.address, 0);
+  first.view = view_tag(MemoryView::normal_word);
+  if (move.write && move.force_long) {
+    operands.first_enabled = builder_.CreateOr(operands.first_enabled, operands.selected[1]);
+  }
+  memory_pair(move, simd_pair, operands);
+  if (operands.paired != builder_.getFalse()) {
+    auto &second = operands.words[1];
+    second.host = planned_pointer(plan, second.address, 1);
+  }
 }
 
 llvm::Value *Lowering::check_code_store(const Values &values,
@@ -2482,18 +4148,23 @@ llvm::Value *Lowering::check_code_store(const Values &values,
                                         const MemoryOperands &operands,
                                         unsigned lane) {
   const auto &word = operands.words[lane];
-  auto *type = llvm::FunctionType::get(
-      builder_.getInt32Ty(),
-      {builder_.getPtrTy(), builder_.getInt64Ty(), builder_.getInt8Ty(), builder_.getInt32Ty()},
-      false);
+  auto *type = llvm::FunctionType::get(builder_.getInt32Ty(),
+                                       {builder_.getPtrTy(),
+                                        builder_.getInt64Ty(),
+                                        builder_.getInt8Ty(),
+                                        builder_.getInt8Ty(),
+                                        builder_.getInt32Ty()},
+                                       false);
   auto *result = builder_.CreateCall(type,
                                      pointer(code_check_slot),
                                      {pointer(code_owner_slot),
-                                      store_word(values, move, word, lane),
+                                      store_word(values, op, move, operands, lane),
                                       builder_.getInt8(static_cast<std::uint8_t>(move.space)),
+                                      word.view,
                                       word.address});
   result->setDoesNotThrow();
   result->addParamAttr(2, llvm::Attribute::ZExt);
+  result->addParamAttr(3, llvm::Attribute::ZExt);
   if (code_transitions_) { return builder_.CreateTrunc(result, builder_.getInt8Ty()); }
   auto *accepted = llvm::BasicBlock::Create(module_.getContext(), "code.unchanged", function_);
   auto *refused = llvm::BasicBlock::Create(module_.getContext(), "cold.code.changed", function_);
@@ -2504,26 +4175,141 @@ llvm::Value *Lowering::check_code_store(const Values &values,
   return builder_.getInt8(0);
 }
 
-void Lowering::resolve_implicit(const Values &values,
-                                const Instruction &op,
-                                const MemoryMove &move,
-                                MemoryOperands &operands) {
+llvm::Value *Lowering::packed_view_at(const MemoryMove &move, llvm::Value *address) {
+  llvm::Value *packed = builder_.getFalse();
+  if (!selects_packed_view(move)) { return packed; }
+  for (const auto &layout : variant_.layout.regions) {
+    if (layout.space != move.space || layout.view != MemoryView::packed_48 || layout.count == 0) {
+      continue;
+    }
+    if (layout.count == (std::uint64_t{1} << 32)) { return builder_.getTrue(); }
+    auto *index = builder_.CreateSub(address, builder_.getInt32(layout.first));
+    auto *inside =
+        builder_.CreateICmpULT(index, builder_.getInt32(static_cast<std::uint32_t>(layout.count)));
+    packed = builder_.CreateOr(packed, inside);
+  }
+  return packed;
+}
+
+llvm::Value *Lowering::memory_view(const MemoryMove &move, llvm::Value *address) {
+  llvm::Value *view = view_tag(MemoryView::instruction);
+  for (const auto &layout : variant_.layout.regions) {
+    if (layout.space != move.space || is_instruction_view(layout.view) ||
+        layout.view == MemoryView::packed_48 || layout.count == 0) {
+      continue;
+    }
+    if (layout.count == (std::uint64_t{1} << 32)) {
+      view = view_tag(layout.view);
+      break;
+    }
+    auto *index = builder_.CreateSub(address, builder_.getInt32(layout.first));
+    auto *inside =
+        builder_.CreateICmpULT(index, builder_.getInt32(static_cast<std::uint32_t>(layout.count)));
+    view = builder_.CreateSelect(inside, view_tag(layout.view), view);
+  }
+  return builder_.CreateSelect(
+      packed_view_at(move, address), view_tag(MemoryView::packed_48), view);
+}
+
+llvm::Value *Lowering::wide_memory_view(const MemoryMove &move, llvm::Value *view) {
+  auto *wide = builder_.CreateICmpEQ(view, view_tag(MemoryView::long_word));
+  if (move.force_long) {
+    wide = builder_.CreateOr(wide, builder_.CreateICmpEQ(view, view_tag(MemoryView::normal_word)));
+  }
+  return wide;
+}
+
+void Lowering::resolve_masked_explicit(const Values &values,
+                                       const Instruction &op,
+                                       const MemoryMove &move,
+                                       bool simd_pair,
+                                       MemoryOperands &operands) {
+  auto &first = operands.words[0];
+  first.view = memory_view(move, first.address);
+  if (simd_pair) {
+    auto *missing = builder_.CreateICmpEQ(first.view, view_tag(MemoryView::instruction));
+    auto *normal = memory_view(move, builder_.CreateAdd(first.address, builder_.getInt32(1)));
+    auto *short_word = memory_view(move, builder_.CreateAdd(first.address, builder_.getInt32(2)));
+    auto *normal_match = builder_.CreateICmpEQ(normal, view_tag(MemoryView::normal_word));
+    auto *short_match = builder_.CreateICmpEQ(short_word, view_tag(MemoryView::short_word));
+    auto *only_implicit =
+        builder_.CreateAnd(builder_.CreateNot(operands.first_enabled), operands.selected[1]);
+    auto *ambiguous = builder_.CreateAnd(builder_.CreateAnd(missing, only_implicit),
+                                         builder_.CreateAnd(normal_match, short_match));
+    auto *known = llvm::BasicBlock::Create(module_.getContext(), "memory.view.known", function_);
+    auto *unknown =
+        llvm::BasicBlock::Create(module_.getContext(), "cold.memory.view.ambiguous", function_);
+    builder_.CreateCondBr(ambiguous, unknown, known);
+    builder_.SetInsertPoint(unknown);
+    memory_failure(values, op, move, first.address, NativeExit::unsupported_memory);
+    builder_.SetInsertPoint(known);
+    auto *inferred = builder_.CreateSelect(
+        short_match, view_tag(MemoryView::short_word), view_tag(MemoryView::normal_word));
+    first.view = builder_.CreateSelect(missing, inferred, first.view);
+  }
+  if (move.write) {
+    operands.first_enabled = builder_.CreateOr(
+        operands.first_enabled,
+        builder_.CreateAnd(wide_memory_view(move, first.view), operands.selected[1]));
+  }
+  first.host = optional_memory(
+      operands.first_enabled,
+      [&] {
+        resolve_memory(values, op, move, first, operands.callback);
+        return first.host;
+      },
+      llvm::PoisonValue::get(builder_.getPtrTy()));
+}
+
+void Lowering::memory_pair(const MemoryMove &move, bool simd_pair, MemoryOperands &operands) {
+  if (!simd_pair && !move.force_long && move.reg != px_register) { return; }
   const auto &first = operands.words[0];
   auto *short_word = builder_.CreateICmpEQ(first.view, view_tag(MemoryView::short_word));
   auto *normal_word = builder_.CreateICmpEQ(first.view, view_tag(MemoryView::normal_word));
-  operands.paired = builder_.CreateOr(short_word, normal_word);
+  if (move.force_long && normal_word != builder_.getFalse()) {
+    operands.forced_pair = normal_word;
+    operands.paired = builder_.CreateAnd(operands.forced_pair, operands.first_enabled);
+  }
+  if (move.reg == px_register && short_word != builder_.getFalse()) {
+    operands.short_px = builder_.CreateAnd(short_word, operands.first_enabled);
+    operands.paired = builder_.CreateOr(operands.paired, operands.short_px);
+    if (operands.short_px != builder_.getFalse()) {
+      operands.words[2].address = builder_.CreateAdd(first.address, builder_.getInt32(2));
+      operands.words[2].view = first.view;
+    }
+  }
+  if (simd_pair) {
+    auto *lanes = builder_.CreateAnd(builder_.CreateOr(short_word, normal_word),
+                                     builder_.CreateNot(operands.forced_pair));
+    operands.paired =
+        builder_.CreateOr(operands.paired, builder_.CreateAnd(lanes, operands.selected[1]));
+  }
   if (operands.paired == builder_.getFalse()) { return; }
-  auto *offset = builder_.CreateSelect(short_word, builder_.getInt32(2), builder_.getInt32(1));
+  auto *offset =
+      move.reg == px_register
+          ? builder_.getInt32(1)
+          : builder_.CreateSelect(short_word, builder_.getInt32(2), builder_.getInt32(1));
   auto &second = operands.words[1];
   second.address = builder_.CreateAdd(first.address, offset);
   second.view = first.view;
-  second.host = optional_memory(
-      operands.paired,
-      [&] {
-        resolve_memory(values, op, move, second, operands.callback);
-        return second.host;
-      },
-      llvm::PoisonValue::get(builder_.getPtrTy()));
+}
+
+void Lowering::observe_memory_alignment(Values &values, const MemoryOperands &operands) {
+  if (operands.forced_pair == builder_.getFalse()) { return; }
+  constexpr std::uint32_t monitor_bit = 1U << 21;
+  constexpr std::uint32_t sticky_bit = 1U << 20;
+  constexpr std::uint32_t interrupt_bit = 1U << 2;
+  auto *address = operands.words[0].address;
+  auto *odd = builder_.CreateTrunc(address, builder_.getInt1Ty());
+  if (odd == builder_.getFalse()) { return; }
+  auto *mask = builder_.CreateAnd(load(32, mode2_slot), builder_.getInt32(monitor_bit));
+  auto *monitor = builder_.CreateICmpNE(mask, builder_.getInt32(0));
+  latch_memory_event(values,
+                     builder_.CreateAnd(operands.paired,
+                                        builder_.CreateAnd(operands.forced_pair,
+                                                           builder_.CreateAnd(odd, monitor))),
+                     sticky_bit,
+                     interrupt_bit);
 }
 
 llvm::Value *
@@ -2552,9 +4338,13 @@ Lowering::direct_word(const MemoryMove &move, const MemoryWord &word, llvm::Valu
   llvm::IRBuilder<>(unknown).CreateUnreachable();
   auto *done = llvm::BasicBlock::Create(module_.getContext(), "memory.word", function_);
   auto *choose = builder_.CreateSwitch(word.view, unknown);
-  auto *result = move.write ? nullptr : llvm::IRBuilder<>(done).CreatePHI(builder_.getInt64Ty(), 4);
-  constexpr std::array views{
-      MemoryView::normal_word, MemoryView::short_word, MemoryView::long_word, MemoryView::extended};
+  constexpr std::array views{MemoryView::normal_word,
+                             MemoryView::short_word,
+                             MemoryView::long_word,
+                             MemoryView::extended,
+                             MemoryView::packed_48};
+  auto *result =
+      move.write ? nullptr : llvm::IRBuilder<>(done).CreatePHI(builder_.getInt64Ty(), views.size());
   for (const auto view : views) {
     if (std::ranges::none_of(variant_.layout.regions, [&](const auto &layout) {
           return layout.space == move.space && layout.view == view && layout.initialized;
@@ -2582,7 +4372,7 @@ llvm::Value *Lowering::memory_word(const Values &values,
                                    const MemoryOperands &operands,
                                    unsigned lane) {
   const auto &word = operands.words[lane];
-  auto *payload = move.write ? store_word(values, move, word, lane) : nullptr;
+  auto *payload = move.write ? store_word(values, op, move, operands, lane) : nullptr;
   const auto direct_access = [&] {
     auto *result = direct_word(move, word, payload);
     if (code_transitions_ && word.code_event != nullptr) {
@@ -2630,31 +4420,66 @@ llvm::Value *Lowering::memory_word(const Values &values,
   return joined;
 }
 
-std::array<llvm::Value *, 2> Lowering::memory_transfer(const Values &values,
-                                                       const Instruction &op,
-                                                       const MemoryMove &move,
-                                                       const MemoryOperands &operands) {
-  auto *first = memory_word(values, op, move, operands, 0);
-  auto *second = optional_memory(
-      operands.paired,
-      [&] { return memory_word(values, op, move, operands, 1); },
-      move.write ? nullptr : builder_.getInt64(0));
-  return {first, second};
+MemoryRead Lowering::memory_transfer(const Values &values,
+                                     const Instruction &op,
+                                     const MemoryMove &move,
+                                     const MemoryOperands &operands) {
+  const std::array enabled{operands.first_enabled, operands.paired, operands.short_px};
+  MemoryRead read{};
+  for (unsigned cell = 0; cell < read.size(); ++cell) {
+    read[cell] = optional_memory(
+        enabled[cell],
+        [&] { return memory_word(values, op, move, operands, cell); },
+        move.write ? nullptr : builder_.getInt64(0));
+  }
+  return read;
 }
 
 llvm::Value *Lowering::store_word(const Values &values,
+                                  const Instruction &op,
                                   const MemoryMove &move,
-                                  const MemoryWord &word,
+                                  const MemoryOperands &operands,
                                   unsigned lane) {
   constexpr unsigned normal_bits = 32;
-  auto *element = builder_.getInt32(move.lane ^ lane);
-  auto *raw = builder_.CreateExtractElement(values[move.reg], element);
+  const auto &word = operands.words[lane];
+  if (move.reg == px_register) {
+    constexpr std::uint64_t short_bits = 16;
+    auto *px = load(64, px_slot);
+    auto *part16 = builder_.CreateLShr(px, builder_.getInt64(short_bits * (lane + 1)));
+    auto *cell =
+        builder_.CreateAnd(part16, builder_.getInt64(std::numeric_limits<std::uint16_t>::max()));
+    if (lane == 2) { return cell; }
+    auto *packed = builder_.CreateLShr(px, builder_.getInt64(short_bits));
+    auto *part = builder_.CreateLShr(px, builder_.getInt64(lane == 0 ? 0U : normal_bits));
+    auto *raw =
+        builder_.CreateAnd(part, builder_.getInt64(std::numeric_limits<std::uint32_t>::max()));
+    auto *long_word = builder_.CreateICmpEQ(word.view, view_tag(MemoryView::long_word));
+    auto *short_word = builder_.CreateICmpEQ(word.view, view_tag(MemoryView::short_word));
+    auto *packed_word = builder_.CreateICmpEQ(word.view, view_tag(MemoryView::packed_48));
+    auto *normal = builder_.CreateSelect(long_word, px, raw);
+    return builder_.CreateSelect(
+        short_word, cell, builder_.CreateSelect(packed_word, packed, normal));
+  }
+  auto *element = builder_.getInt32(lane);
+  const bool unpaired = unpaired_control_register(move.reg);
+  const auto wide_peer = unpaired ? move.reg : move.reg ^ 1;
+  auto *raw = move.immediate.has_value()
+                  ? builder_.getInt64(std::uint64_t{*move.immediate} << raw_extension_bits)
+                  : builder_.CreateExtractElement(read_register(values, op, move.reg), element);
+  if (lane != 0 && operands.forced_pair != builder_.getFalse()) {
+    auto *neighbor =
+        builder_.CreateExtractElement(read_register(values, op, wide_peer), builder_.getInt32(0));
+    raw = builder_.CreateSelect(operands.forced_pair, neighbor, raw);
+  }
   auto *normal = builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits));
   if (word.view == view_tag(MemoryView::normal_word)) { return normal; }
   auto *short_word = builder_.CreateZExt(builder_.CreateTrunc(normal, builder_.getInt16Ty()),
                                          builder_.getInt64Ty());
-  auto *neighbor = builder_.CreateExtractElement(values[move.reg ^ 1], element);
-  auto *upper = builder_.CreateLShr(neighbor, builder_.getInt64(raw_extension_bits));
+  auto *upper = normal;
+  if (!move.immediate.has_value()) {
+    auto *neighbor = builder_.CreateExtractElement(read_register(values, op, wide_peer), element);
+    upper = builder_.CreateLShr(neighbor, builder_.getInt64(raw_extension_bits));
+  }
   auto *wide = builder_.CreateOr(normal, builder_.CreateShl(upper, builder_.getInt64(normal_bits)));
   auto *fixed = builder_.CreateSelect(
       builder_.CreateICmpEQ(word.view, view_tag(MemoryView::short_word)), short_word, normal);
@@ -2689,54 +4514,315 @@ llvm::Value *Lowering::load_word(llvm::Value *payload, llvm::Value *view) {
 }
 
 void Lowering::write_memory_register(Values &values,
-                                     const MemoryMove &move,
+                                     unsigned reg,
                                      llvm::Value *raw,
                                      llvm::Value *enabled) {
   if (enabled == builder_.getFalse()) { return; }
-  auto *lane = builder_.getInt32(move.lane);
-  auto *old = builder_.CreateExtractElement(values[move.reg], lane);
-  values[move.reg] = builder_.CreateInsertElement(
-      values[move.reg], builder_.CreateSelect(enabled, raw, old), lane);
-  written_.insert(move.reg);
-  if (move.lane != 0) { y_written_.insert(move.reg); }
+  write_register(values, reg, pair(raw, raw, 64), pair(enabled, builder_.getFalse(), 1));
+}
+
+llvm::Value *Lowering::high_memory_word(const MemoryOperands &operands, const MemoryRead &read) {
+  constexpr unsigned word_bits = 32;
+  auto *high = builder_.CreateLShr(read[0], builder_.getInt64(word_bits));
+  return builder_.CreateSelect(operands.forced_pair, read[1], high);
+}
+
+llvm::Value *Lowering::primary_memory_raw(const MemoryMove &move,
+                                          const MemoryOperands &operands,
+                                          const MemoryRead &read) {
+  auto *view = operands.words[0].view;
+  auto *raw = load_word(read[0], view);
+  const bool system = unpaired_control_load(move.reg) || paired_system_register(move.reg) ||
+                      lane_status_register(move.reg);
+  if (system && move.addressing == MemoryAddressing::absolute) {
+    auto *upper = load_word(high_memory_word(operands, read), view_tag(MemoryView::normal_word));
+    return builder_.CreateSelect(wide_memory_view(move, view), upper, raw);
+  }
+  return raw;
 }
 
 void Lowering::memory_writeback(Values &values,
                                 const MemoryMove &move,
                                 const MemoryOperands &operands,
-                                const std::array<llvm::Value *, 2> &read) {
+                                const MemoryRead &read) {
   if (move.write) { return; }
-  auto *view = operands.words[0].view;
-  auto *raw = load_word(read[0], view);
-  write_memory_register(values, move, raw, builder_.getTrue());
-  auto implicit = move;
-  implicit.lane ^= 1;
-  if (operands.broadcast) {
-    write_memory_register(values, implicit, raw, builder_.getTrue());
-  } else if (operands.paired != builder_.getFalse()) {
-    write_memory_register(values, implicit, load_word(read[1], view), operands.paired);
+  if (move.reg == px_register) {
+    constexpr unsigned word_bits = 32;
+    auto *low =
+        builder_.CreateAnd(read[0], builder_.getInt64(std::numeric_limits<std::uint32_t>::max()));
+    auto *high = high_memory_word(operands, read);
+    if (operands.broadcast) {
+      auto *swap = operands.selected[1];
+      auto *original_low = low;
+      low = builder_.CreateSelect(swap, high, low);
+      high = builder_.CreateSelect(swap, original_low, high);
+    }
+    auto *wide = builder_.CreateOr(builder_.CreateShl(high, builder_.getInt64(word_bits)), low);
+    constexpr std::uint64_t short_bits = 16;
+    auto *packed_word =
+        builder_.CreateICmpEQ(operands.words[0].view, view_tag(MemoryView::packed_48));
+    auto *packed = builder_.CreateShl(read[0], builder_.getInt64(short_bits));
+    if (operands.short_px != builder_.getFalse()) {
+      llvm::Value *short_px = builder_.getInt64(0);
+      for (unsigned cell = 0; cell < read.size(); ++cell) {
+        auto *word = builder_.CreateAnd(
+            read[cell], builder_.getInt64(std::numeric_limits<std::uint16_t>::max()));
+        auto *aligned = builder_.CreateShl(word, builder_.getInt64(short_bits * (cell + 1)));
+        short_px = builder_.CreateOr(short_px, aligned);
+      }
+      packed = builder_.CreateSelect(operands.short_px, short_px, packed);
+    }
+    auto *narrow = builder_.CreateOr(packed_word, operands.short_px);
+    write_px(builder_.CreateSelect(narrow, packed, wide), operands.first_enabled);
+    return;
   }
-  auto *wide = builder_.CreateICmpEQ(view, view_tag(MemoryView::long_word));
-  if (wide == builder_.getFalse()) { return; }
-  constexpr unsigned normal_bits = 32;
-  auto *high = builder_.CreateLShr(read[0], builder_.getInt64(normal_bits));
-  auto *neighbor_raw = load_word(high, view_tag(MemoryView::normal_word));
-  auto neighbor = move;
-  neighbor.reg ^= 1;
-  write_memory_register(values, neighbor, neighbor_raw, wide);
+  auto *view = operands.words[0].view;
+  auto *raw = primary_memory_raw(move, operands, read);
+  const bool unpaired = unpaired_control_load(move.reg);
+  const bool system_pair =
+      unpaired || paired_system_register(move.reg) || lane_status_register(move.reg);
+  const bool absolute_system = system_pair && move.addressing == MemoryAddressing::absolute;
+  auto *wide = wide_memory_view(move, view);
+  write_memory_register(values, move.reg, raw, operands.selected[0]);
+  if (unpaired) {
+    if (stack_register(move.reg) && !absolute_system) {
+      auto *neighbor_enabled = builder_.CreateAnd(wide, operands.selected[0]);
+      auto *neighbor_raw =
+          load_word(high_memory_word(operands, read), view_tag(MemoryView::normal_word));
+      write_memory_register(values, move.reg ^ 1, neighbor_raw, neighbor_enabled);
+    }
+    return;
+  }
+  const auto implicit = complementary_register(move.reg);
+  if (!operands.broadcast && !dag_register(move.reg) && operands.paired != builder_.getFalse()) {
+    auto *other_lane =
+        builder_.CreateAnd(operands.paired, builder_.CreateNot(operands.forced_pair));
+    write_memory_register(values, implicit, load_word(read[1], view), other_lane);
+  }
+  if (absolute_system) { return; }
+  auto *neighbor_raw =
+      load_word(high_memory_word(operands, read), view_tag(MemoryView::normal_word));
+  const auto neighbor = move.reg ^ 1;
+  write_memory_register(
+      values, neighbor, neighbor_raw, builder_.CreateAnd(wide, operands.selected[0]));
   if (operands.broadcast) {
-    neighbor.lane ^= 1;
-    write_memory_register(values, neighbor, neighbor_raw, wide);
+    write_memory_register(values, implicit, raw, operands.selected[1]);
+    write_memory_register(
+        values, implicit ^ 1, neighbor_raw, builder_.CreateAnd(wide, operands.selected[1]));
   }
 }
 
-void Lowering::stack_guard(const Values &values,
-                           const Instruction &op,
-                           llvm::Value *allowed,
-                           bool partial,
-                           NativeExit reason) {
-  auto *admitted = llvm::BasicBlock::Create(module_.getContext(), "stack.admitted", function_);
-  auto *refused = llvm::BasicBlock::Create(module_.getContext(), "cold.stack", function_);
+llvm::Value *Lowering::scalar_move_condition(const Values &values, const Instruction &op) {
+  if (op.type != register_move_type && !conditional_memory(op)) { return builder_.getTrue(); }
+  return builder_.CreateExtractElement(condition(values, op), builder_.getInt32(0));
+}
+
+void Lowering::guard_pc_stack_write(const Values &values, const Instruction &op, bool partial) {
+  auto *depth = forwarded_pc_stack_depth(values);
+  auto *occupied = pc_stack_top_present(depth);
+  auto *index = builder_.CreateSelect(
+      occupied, builder_.CreateSub(depth, builder_.getInt32(1)), builder_.getInt32(0));
+  auto *loop_depth = builder_.CreateZExt(load(8, loop_address_depth_slot), builder_.getInt32Ty());
+  auto *loop_index =
+      builder_.CreateBinaryIntrinsic(llvm::Intrinsic::usub_sat, loop_depth, builder_.getInt32(1));
+  auto *frame = builder_.CreateLoad(builder_.getInt32Ty(), loop_cell(loop_frames_slot, loop_index));
+  auto *loop_owner = builder_.CreateAnd(frame, builder_.getInt32(loop_pc_index_mask));
+  auto *live =
+      builder_.CreateIsNotNull(builder_.CreateAnd(frame, builder_.getInt32(loop_frame_live)));
+  auto *loop_top =
+      builder_.CreateAnd(builder_.CreateIsNotNull(loop_depth),
+                         builder_.CreateAnd(live, builder_.CreateICmpEQ(loop_owner, index)));
+  if (deferred_loops_ && op.type == immediate_move_type &&
+      (op.word & (pc_call_tag | pc_sequencer_tag)) == 0) {
+    auto *deferred =
+        builder_.CreateIsNotNull(builder_.CreateAnd(frame, builder_.getInt32(loop_frame_deferred)));
+    loop_top = builder_.CreateAnd(loop_top, builder_.CreateNot(deferred));
+  }
+  auto *call = builder_.CreateLoad(builder_.getInt64Ty(), loop_cell(loop_call_slot, index, 64));
+  auto *interrupt =
+      builder_.CreateAnd(load(32, interrupt_frame_slot), builder_.getInt32(loop_pc_index_mask));
+  auto *owned = builder_.CreateOr(loop_top, builder_.CreateIsNotNull(call));
+  owned = builder_.CreateOr(owned, builder_.CreateICmpEQ(interrupt, depth));
+  auto *selected = scalar_move_condition(values, op);
+  auto *refused = builder_.CreateAnd(selected, builder_.CreateAnd(occupied, owned));
+  instruction_guard(
+      values, op, builder_.CreateNot(refused), partial, NativeExit::unsupported_pc_stack_write);
+}
+
+void Lowering::guard_loop_counter_write(const Values &values, const Instruction &op, bool partial) {
+  if (single_memory_transfer(op.type) || conditional_memory(op)) {
+    const auto next_fetch = loop_fetches_.find(next_pc(op));
+    if (next_fetch != loop_fetches_.end() && next_fetch->second.counted() &&
+        memory_move(op).space == MemorySpace::program) {
+      const auto frame = active_loop(values, next_fetch->second);
+      auto *writes = builder_.CreateAnd(frame.matches, scalar_move_condition(values, op));
+      instruction_guard(values,
+                        op,
+                        builder_.CreateNot(writes),
+                        partial,
+                        NativeExit::unsupported_pm_loop_counter_write);
+    }
+  }
+  llvm::Value *short_counter = nullptr;
+  llvm::Value *address = nullptr;
+  for (const auto &[end, shape] : loop_shapes_) {
+    (void)end;
+    if (!shape.short_body() || !shape.counted()) { continue; }
+    if (address == nullptr) {
+      address = read_stack_register(values, laddr_register);
+      short_counter = builder_.getFalse();
+    }
+    auto *same = builder_.CreateICmpEQ(address, builder_.getInt32(shape.address_word()));
+    short_counter = builder_.CreateOr(short_counter, same);
+  }
+  if (short_counter == nullptr) { return; }
+  auto *buffered = builder_.CreateAnd(short_counter, loop_address_frame_live());
+  const auto short_body = short_bodies_.find(op.address);
+  if (short_body != short_bodies_.end() && short_body->second.counted()) {
+    buffered =
+        builder_.CreateOr(buffered, short_active(short_body->second, short_word(short_remaining)));
+  }
+  auto *refused = builder_.CreateAnd(buffered, scalar_move_condition(values, op));
+  instruction_guard(
+      values, op, builder_.CreateNot(refused), partial, NativeExit::unsupported_loop_counter_write);
+}
+
+llvm::Value *Lowering::loop_address_frame_live() {
+  auto *depth = builder_.CreateZExt(load(8, loop_address_depth_slot), builder_.getInt32Ty());
+  auto *metadata = stack_top(depth, loop_frames_slot, builder_.getInt32(0));
+  return builder_.CreateIsNotNull(builder_.CreateAnd(metadata, builder_.getInt32(loop_frame_live)));
+}
+
+void Lowering::guard_loop_address_write(const Values &values,
+                                        const Instruction &op,
+                                        llvm::Value *selected,
+                                        bool partial) {
+  auto *refused = builder_.CreateAnd(loop_address_frame_live(), selected);
+  instruction_guard(
+      values, op, builder_.CreateNot(refused), partial, NativeExit::unsupported_loop_address_write);
+}
+
+void Lowering::prepare_loop_address_write(Values &values,
+                                          const Instruction &op,
+                                          LoopAddressWrite operands) {
+  constexpr auto counted =
+      (long_counted_loop_kind << loop_type_shift) | (loop_counter_expired << immediate_count_shift);
+  auto *write = builder_.CreateExtractElement(operands.selected, builder_.getInt32(0));
+  auto *address = builder_.CreateExtractElement(fixed_word(operands.raw), builder_.getInt32(0));
+  const auto before = owned_loop(values);
+  const auto is_long_counted = [&](llvm::Value *word) {
+    auto *tag = builder_.CreateAnd(word, builder_.getInt32(~maximum_pc));
+    auto *span =
+        builder_.CreateAnd(builder_.CreateSub(word, before.start), builder_.getInt32(maximum_pc));
+    return builder_.CreateAnd(builder_.CreateICmpEQ(tag, builder_.getInt32(counted)),
+                              builder_.CreateICmpUGE(span, builder_.getInt32(loop_fetch_distance)));
+  };
+  auto *outer = builder_.CreateAnd(
+      builder_.CreateIsNull(before.index),
+      builder_.CreateICmpEQ(load(8, loop_counter_depth_slot), builder_.getInt8(1)));
+  auto *eligible = builder_.CreateAnd(before.matches,
+                                      builder_.CreateAnd(outer, is_long_counted(before.address)));
+  eligible = builder_.CreateAnd(eligible, is_long_counted(address));
+  auto *refused = builder_.CreateAnd(loop_address_frame_live(),
+                                     builder_.CreateAnd(write, builder_.CreateNot(eligible)));
+  instruction_guard(
+      values, op, builder_.CreateNot(refused), true, NativeExit::unsupported_loop_address_write);
+  sample_before_loop_write(values, op, true);
+  const auto frame = owned_loop(values);
+  auto *unmodified = builder_.CreateIsNull(load(32, loop_retarget_slot));
+  auto *change = builder_.CreateAnd(write, builder_.CreateICmpNE(frame.address, address));
+  auto *activate = builder_.CreateAnd(frame.matches, builder_.CreateAnd(unmodified, change));
+  // If Fetch1 has committed a repeat already, keep its endpoint for this pass.
+  optional_memory(
+      activate,
+      [&] {
+        auto *end = builder_.CreateAnd(frame.address, builder_.getInt32(maximum_pc));
+        auto *latch = builder_.CreateOr(end, builder_.getInt32(loop_retarget_live));
+        return builder_.CreateStore(latch, pointer(loop_retarget_slot));
+      },
+      nullptr);
+}
+
+void Lowering::guard_retargeted_loop(const Values &values,
+                                     const Instruction &op,
+                                     llvm::Value *lanes,
+                                     PipelineEffects pipeline) {
+  if (!loop_address_writes_) { return; }
+  const bool program_bus = std::ranges::any_of(
+      memory_moves(op), [](const MemoryMove &move) { return move.space == MemorySpace::program; });
+  const bool uncertain = loop_setup(op) || idle(op) || observes_not_lce(op) ||
+                         loaded_register(op) == curlcntr_register || program_bus;
+  auto *blocks = uncertain ? builder_.getTrue() : builder_.CreateIsNotNull(pipeline.stall);
+  if (branch(op)) { blocks = builder_.CreateOr(blocks, branch_taken(lanes)); }
+  if (blocks == builder_.getFalse()) { return; }
+  auto *refused =
+      builder_.CreateAnd(blocks, builder_.CreateIsNotNull(load(32, loop_retarget_slot)));
+  instruction_guard(
+      values, op, builder_.CreateNot(refused), true, NativeExit::unsupported_loop_address_write);
+}
+
+void Lowering::age_loop_counter_write(const Values &values,
+                                      const Instruction &op,
+                                      llvm::Value *stall,
+                                      bool partial) {
+  if (!loop_counter_writes_) { return; }
+  const auto fetch = loop_fetches_.find(op.address);
+  if (fetch == loop_fetches_.end() || !fetch->second.counted()) { return; }
+  const auto pm_transfer = std::ranges::any_of(
+      memory_moves(op), [](const MemoryMove &move) { return move.space == MemorySpace::program; });
+  auto *stalled = builder_.CreateIsNotNull(stall);
+  if (!pm_transfer && stalled == builder_.getFalse()) { return; }
+  const auto frame = active_loop(values, fetch->second);
+  auto *written = builder_.CreateAnd(frame.metadata, builder_.getInt32(loop_counter_written));
+  auto *pending = builder_.CreateAnd(frame.matches, builder_.CreateIsNotNull(written));
+  if (pm_transfer) {
+    auto *unknown = builder_.CreateAnd(pending, builder_.CreateNot(stalled));
+    instruction_guard(values,
+                      op,
+                      builder_.CreateNot(unknown),
+                      partial,
+                      NativeExit::unsupported_pm_loop_counter_write);
+  }
+  // A stall at the sampling instruction separates the fetch from the write.
+  optional_memory(
+      builder_.CreateAnd(pending, stalled),
+      [&] {
+        auto *metadata =
+            builder_.CreateAnd(frame.metadata, builder_.getInt32(~loop_counter_written));
+        return builder_.CreateStore(metadata, loop_cell(loop_frames_slot, frame.index));
+      },
+      nullptr);
+}
+
+void Lowering::guard_pc_stack_pointer_write(const Values &values,
+                                            const Instruction &op,
+                                            llvm::Value *enabled,
+                                            bool partial) {
+  auto *depth = forwarded_pc_stack_depth(values);
+  auto *accepts_write = builder_.CreateICmpNE(depth, builder_.getInt32(pc_stack_pointer_mask));
+  auto *owned = builder_.CreateOr(builder_.CreateIsNotNull(load(8, loop_address_depth_slot)),
+                                  builder_.CreateIsNotNull(load(32, interrupt_frame_slot)));
+  if (!reentry_calls_.empty()) {
+    auto *type = llvm::FixedVectorType::get(builder_.getInt64Ty(), Registers::pc_stack_capacity);
+    auto *calls = builder_.CreateAlignedLoad(type, pointer(loop_call_slot), llvm::Align(8));
+    owned = builder_.CreateOr(owned, builder_.CreateIsNotNull(builder_.CreateOrReduce(calls)));
+  }
+  auto *refused = builder_.CreateAnd(owned, builder_.CreateAnd(enabled, accepts_write));
+  instruction_guard(values,
+                    op,
+                    builder_.CreateNot(refused),
+                    partial,
+                    NativeExit::unsupported_pc_stack_pointer_write);
+}
+
+void Lowering::instruction_guard(const Values &values,
+                                 const Instruction &op,
+                                 llvm::Value *allowed,
+                                 bool partial,
+                                 NativeExit reason) {
+  auto *admitted =
+      llvm::BasicBlock::Create(module_.getContext(), "instruction.admitted", function_);
+  auto *refused = llvm::BasicBlock::Create(module_.getContext(), "cold.instruction", function_);
   builder_.CreateCondBr(
       allowed,
       admitted,
@@ -2745,17 +4831,19 @@ void Lowering::stack_guard(const Values &values,
   builder_.SetInsertPoint(refused);
   auto prefix = values;
   if (!partial) {
-    auto *completed = builder_.CreateSub(values[credit_value], builder_.getInt64(1));
+    const auto pending = costs_[addresses_.at(op.address)].instructions;
+    auto *completed = builder_.CreateSub(values[credit_value], builder_.getInt64(pending));
     credit(prefix, completed, builder_.CreateAdd(completed, values[extra_cycles_value]), false);
   }
-  if (reason == NativeExit::unsupported_loop_stack ||
-      reason == NativeExit::unsupported_loop_reentry || reason == NativeExit::invalid_loop_abort ||
-      reason == NativeExit::invalid_short_loop_call ||
-      reason == NativeExit::invalid_interrupt_return) {
+  if (reason != NativeExit::unsupported_stack) {
     auto *word = builder_.CreateGEP(builder_.getInt64Ty(),
                                     function_->getArg(unit_controls),
                                     builder_.getInt64(fault_instruction));
     builder_.CreateStore(builder_.getInt64(op.word), word);
+    auto *bits = builder_.CreateGEP(builder_.getInt64Ty(),
+                                    function_->getArg(unit_controls),
+                                    builder_.getInt64(fault_instruction_bits));
+    builder_.CreateStore(builder_.getInt64(op.bits), bits);
   }
   exit(prefix, builder_.getInt32(op.address), reason);
   builder_.SetInsertPoint(admitted);
@@ -2775,7 +4863,7 @@ void Lowering::stack_status(Values &values) {
   status = builder_.CreateOr(
       status,
       builder_.CreateSelect(
-          builder_.CreateICmpEQ(depth, builder_.getInt32(Registers::pc_stack_capacity)),
+          builder_.CreateICmpUGE(depth, builder_.getInt32(Registers::pc_stack_capacity)),
           builder_.getInt32(full),
           builder_.getInt32(0)));
   values[sticky_value] =
@@ -2799,11 +4887,11 @@ void Lowering::push_pc(Values &values, llvm::Value *address) {
 
 void Lowering::call(Values &values, const Instruction &op, bool partial) {
   if (op.compute.kind == ComputeKind::none) {
-    stack_guard(values,
-                op,
-                builder_.CreateICmpULT(values[pc_stack_depth_value],
-                                       builder_.getInt32(Registers::pc_stack_capacity)),
-                partial);
+    instruction_guard(values,
+                      op,
+                      builder_.CreateICmpULT(values[pc_stack_depth_value],
+                                             builder_.getInt32(Registers::pc_stack_capacity)),
+                      partial);
   }
   const auto site = reentry_calls_.find(op.address);
   auto *address = site == reentry_calls_.end() ? builder_.getInt32(call_resume(op) | pc_call_tag)
@@ -2930,6 +5018,13 @@ Lowering::suspend_short_call(Values &values, const Instruction &op, const LoopSh
   }
   auto *zero = builder_.getInt64(0);
   auto *left = short_words_after(remaining, shape);
+  if (shape.delayed_call) {
+    // The two sequential slots are executed before entering the callee.
+    left = builder_.CreateSub(left, builder_.getInt64(delay_slot_count));
+    auto *fill = builder_.CreateAnd(active, short_flag(descriptor, short_startup));
+    values[extra_cycles_value] = builder_.CreateAdd(
+        values[extra_cycles_value], builder_.CreateZExt(fill, builder_.getInt64Ty()));
+  }
   auto *packed = left;
   if (!shape.counted()) {
     // A present short payload with zero words encodes an unbounded pass.
@@ -2969,7 +5064,7 @@ Lowering::suspend_short_call(Values &values, const Instruction &op, const LoopSh
   write_short(short_remaining, builder_.CreateSelect(active, zero, remaining));
   write_short(short_addresses, builder_.CreateSelect(active, zero, short_word(short_addresses)));
   llvm::Value *tags = builder_.getInt32(pc_call_tag);
-  if (shape.arithmetic() || (shape.counted() && shape.length == 3) ||
+  if (shape.delayed_call || shape.arithmetic() || (shape.counted() && shape.length == 3) ||
       overlapping_short_call(shape)) {
     auto *exit = short_flag(descriptor, short_call_exit);
     tags =
@@ -3037,31 +5132,43 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
                              : builder_.CreateOr(builder_.CreateNot(pops_status),
                                                  builder_.CreateICmpNE(load(8, status_depth_slot),
                                                                        builder_.getInt8(0)));
-    stack_guard(values,
-                op,
-                builder_.CreateAnd(has_frame, status_ready),
-                partial,
-                NativeExit::invalid_interrupt_return);
+    instruction_guard(values,
+                      op,
+                      builder_.CreateAnd(has_frame, status_ready),
+                      partial,
+                      NativeExit::invalid_interrupt_return);
     auto *popped_depth = builder_.CreateSub(depth, builder_.getInt32(1));
     auto *top = builder_.CreateLoad(builder_.getInt32Ty(), stack_cell(popped_depth));
     auto *tag = builder_.CreateAnd(top, builder_.getInt32(pc_call_tag | pc_sequencer_tag));
-    stack_guard(values,
-                op,
-                builder_.CreateICmpEQ(tag, builder_.getInt32(pc_sequencer_tag)),
-                partial,
-                NativeExit::invalid_interrupt_return);
+    instruction_guard(values,
+                      op,
+                      builder_.CreateICmpEQ(tag, builder_.getInt32(pc_sequencer_tag)),
+                      partial,
+                      NativeExit::invalid_interrupt_return);
     values[pc_stack_depth_value] = popped_depth;
     stack_status(values);
     return builder_.CreateAnd(top, builder_.getInt32(maximum_pc));
   }
-  stack_guard(values,
-              op,
-              builder_.CreateAnd(
-                  builder_.CreateICmpNE(depth, builder_.getInt32(0)),
-                  builder_.CreateICmpULE(depth, builder_.getInt32(Registers::pc_stack_capacity))),
-              partial);
+  instruction_guard(values,
+                    op,
+                    builder_.CreateAnd(builder_.CreateICmpNE(depth, builder_.getInt32(0)),
+                                       builder_.CreateICmpULE(
+                                           depth, builder_.getInt32(Registers::pc_stack_capacity))),
+                    partial);
   auto *popped_depth = builder_.CreateSub(depth, builder_.getInt32(1));
-  auto *top = builder_.CreateLoad(builder_.getInt32Ty(), stack_cell(popped_depth));
+  auto *target_index = popped_depth;
+  if (stack_pointer_effects_) {
+    // RTS captures the target earlier than it updates the physical stack pointer.
+    auto *prior =
+        builder_.CreateLShr(builder_.CreateAnd(values[dag_history_value],
+                                               builder_.getInt32(prior_pc_stack_history_mask)),
+                            builder_.getInt32(prior_pc_stack_history_shift));
+    auto *target_depth = builder_.CreateSelect(
+        builder_.CreateIsNotNull(prior), builder_.CreateSub(prior, builder_.getInt32(1)), depth);
+    instruction_guard(values, op, pc_stack_top_present(target_depth), partial);
+    target_index = builder_.CreateSub(target_depth, builder_.getInt32(1));
+  }
+  auto *top = builder_.CreateLoad(builder_.getInt32Ty(), stack_cell(target_index));
   auto *tagged = builder_.CreateICmpNE(builder_.CreateAnd(top, builder_.getInt32(pc_sequencer_tag)),
                                        builder_.getInt32(0));
   auto *allowed = builder_.CreateNot(tagged);
@@ -3073,7 +5180,8 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
   }
   auto *payload =
       reentry_calls_.empty() ? nullptr : check_loop_return(values, op, popped_depth, partial);
-  stack_guard(values, op, allowed, partial);
+  if (payload != nullptr) { allowed = builder_.CreateOr(allowed, plain_short_return(payload)); }
+  instruction_guard(values, op, allowed, partial);
   if (payload != nullptr && (reentry || has_plain_loop_returns_)) {
     store(builder_.CreateAnd(payload, builder_.getInt64(~loop_call_live)), return_loop_tail_slot);
     builder_.CreateStore(builder_.getInt64(0), loop_cell(loop_call_slot, popped_depth, 64));
@@ -3081,6 +5189,17 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
   values[pc_stack_depth_value] = popped_depth;
   stack_status(values);
   return builder_.CreateAnd(top, builder_.getInt32(maximum_pc));
+}
+
+llvm::Value *Lowering::plain_short_return(llvm::Value *payload) {
+  if (delayed_short_returns_.empty()) { return builder_.getFalse(); }
+  auto *pc = builder_.CreateAnd(payload, builder_.getInt64(maximum_pc | return_short_loop));
+  llvm::Value *matches = builder_.getFalse();
+  for (const auto target : delayed_short_returns_) {
+    matches = builder_.CreateOr(
+        matches, builder_.CreateICmpEQ(pc, builder_.getInt64(target | return_short_loop)));
+  }
+  return matches;
 }
 
 llvm::Value *Lowering::check_loop_return(const Values &values,
@@ -3099,7 +5218,8 @@ llvm::Value *Lowering::check_loop_return(const Values &values,
       ordinary = builder_.CreateOr(
           ordinary, builder_.CreateICmpEQ(fetch, builder_.getInt64(return_loop_fetch)));
     }
-    stack_guard(values, op, ordinary, partial, NativeExit::unsupported_loop_reentry);
+    ordinary = builder_.CreateOr(ordinary, plain_short_return(pending));
+    instruction_guard(values, op, ordinary, partial, NativeExit::unsupported_loop_reentry);
   }
   return pending;
 }
@@ -3364,34 +5484,74 @@ void Lowering::credit(Values &values, llvm::Value *count, llvm::Value *cycles, b
   values[extra_cycles_value] = builder_.getInt64(0);
 }
 
-llvm::Value *Lowering::current_cycle(const Values &values) {
+llvm::Value *Lowering::elapsed_cycles(const Values &values) {
   auto *budget = builder_.CreateGEP(
       builder_.getInt64Ty(), function_->getArg(unit_controls), builder_.getInt64(cycle_budget));
   auto *spent = builder_.CreateSub(builder_.CreateLoad(builder_.getInt64Ty(), budget),
                                    values[cycle_remaining_value]);
-  return builder_.CreateAdd(load(64, progress_cycle_slot),
-                            builder_.CreateAdd(spent, values[cycle_overrun_value]));
+  return builder_.CreateAdd(spent, values[cycle_overrun_value]);
 }
 
-void Lowering::write_interrupt_mask(const Values &values, std::uint32_t immediate) {
+void Lowering::write_interrupt_control(Values &values, const Instruction &op, llvm::Value *stall) {
   constexpr std::uint32_t preserved = (1U << 7) | 3U;
-  constexpr std::uint64_t effect_cycles = 2; // Retirement plus one processor clock.
-  auto *old = load(32, interrupt_mask_slot);
-  store(old, previous_interrupt_mask_slot);
-  store(builder_.CreateOr(builder_.CreateAnd(old, builder_.getInt32(preserved)),
-                          builder_.getInt32(immediate & ~preserved)),
-        interrupt_mask_slot);
-  store(builder_.CreateAdd(current_cycle(values), builder_.getInt64(effect_cycles)),
-        interrupt_mask_effect_slot);
+  const bool bit_write = op.type == system_bit_type;
+  const auto reg = bit_write ? system_bit_register(op) : loaded_register(op);
+  const bool latch = reg == interrupt_latch_ureg;
+  auto *old = latch ? values[interrupt_latch_value] : load(32, interrupt_mask_slot);
+  auto *immediate = builder_.getInt32(bit_write ? static_cast<std::uint32_t>(op.word)
+                                                : immediate_register_value(op));
+  auto *requested =
+      bit_write ? change_system_bits(old, immediate, system_bit_operation(op)) : immediate;
+  auto *visible = builder_.CreateOr(builder_.CreateAnd(old, builder_.getInt32(preserved)),
+                                    builder_.CreateAnd(requested, builder_.getInt32(~preserved)));
+  store(old, latch ? previous_interrupt_latch_slot : previous_interrupt_mask_slot);
+  store(control_effect_deadline(values, stall),
+        latch ? interrupt_latch_effect_slot : interrupt_mask_effect_slot);
+  if (latch) {
+    auto *in_service =
+        builder_.CreateAnd(load(32, interrupt_mask_pointer_slot), builder_.getInt32(~preserved));
+    values[interrupt_latch_value] = builder_.CreateAnd(visible, builder_.CreateNot(in_service));
+  } else {
+    store(visible, interrupt_mask_slot);
+  }
+}
+
+void Lowering::write_lirptl_mask(const Values &values,
+                                 const Instruction &op,
+                                 llvm::Value *stall,
+                                 bool partial) {
+  constexpr std::uint32_t irpten = 1U << 12;
+  auto *previous = load(32, extended_interrupt_slot);
+  auto *deadline = control_effect_deadline(values, stall);
+  auto *cycle = builder_.CreateSub(deadline, builder_.getInt64(control_effect_cycles));
+  auto *irptl = stack_written_ || interrupt_latch_written_ ? values[interrupt_latch_value]
+                                                           : load(32, interrupt_latch_slot);
+  auto *primary_settled = builder_.CreateICmpUGE(cycle, load(64, interrupt_latch_effect_slot));
+  auto *old_requests = builder_.CreateSelect(
+      primary_settled, builder_.getInt32(0), load(32, previous_interrupt_latch_slot));
+  auto *secondary =
+      builder_.CreateAnd(previous, builder_.getInt32(lirptl_latch_mask | lirptl_pointer_mask));
+  auto *requests = builder_.CreateOr(builder_.CreateOr(irptl, old_requests), secondary);
+  requests = builder_.CreateOr(requests, load(32, interrupt_mask_pointer_slot));
+  auto *settled = builder_.CreateICmpUGE(cycle, load(64, lirptl_mask_effect_slot));
+  auto *quiet = builder_.CreateAnd(builder_.CreateIsNull(requests), settled);
+  auto *masked =
+      builder_.CreateIsNull(builder_.CreateAnd(load(32, mode_slot), builder_.getInt32(irpten)));
+  instruction_guard(
+      values, op, builder_.CreateOr(masked, quiet), partial, NativeExit::unsupported_lirptl_write);
+  auto *mask = builder_.getInt32(static_cast<std::uint32_t>(op.word));
+  store(change_system_bits(previous, mask, system_bit_operation(op)), extended_interrupt_slot);
+  store(deadline, lirptl_mask_effect_slot);
 }
 
 void Lowering::block_interrupt_after_loop_sample(const Values &values, llvm::Value *clocks) {
   if (variant_.interrupt_vectors.empty()) { return; }
+  auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
   if (clocks == nullptr) {
     clocks = builder_.CreateAdd(values[extra_cycles_value],
                                 builder_.getInt64(loop_interrupt_shadow_clocks));
   }
-  auto *deadline = builder_.CreateAdd(current_cycle(values), clocks);
+  auto *deadline = builder_.CreateAdd(now, clocks);
   store(builder_.CreateBinaryIntrinsic(
             llvm::Intrinsic::umax, load(64, interrupt_deadline_slot), deadline),
         interrupt_deadline_slot);
@@ -3439,9 +5599,9 @@ llvm::Value *Lowering::branch_lanes(const Values &values, const Instruction &op,
   if (!branch(op)) { return nullptr; }
   auto *lanes = condition(values, op);
   if (call_branch_instruction(op) && op.compute.kind != ComputeKind::none) {
-    auto *room = builder_.CreateICmpULT(values[pc_stack_depth_value],
+    auto *room = builder_.CreateICmpULT(forwarded_pc_stack_depth(values),
                                         builder_.getInt32(Registers::pc_stack_capacity));
-    stack_guard(
+    instruction_guard(
         values, op, builder_.CreateOr(builder_.CreateNot(branch_taken(lanes)), room), partial);
   }
   const auto site = reentry_calls_.find(op.address);
@@ -3449,7 +5609,7 @@ llvm::Value *Lowering::branch_lanes(const Values &values, const Instruction &op,
     auto *one_turn = short_flag(short_word(short_descriptor), short_compact_count);
     auto *active = short_active(site->second, short_word(short_remaining));
     auto *invalid = builder_.CreateAnd(branch_taken(lanes), builder_.CreateAnd(active, one_turn));
-    stack_guard(
+    instruction_guard(
         values, op, builder_.CreateNot(invalid), partial, NativeExit::invalid_short_loop_call);
   }
   if (loop_abort(op)) { guard_loop_abort(values, op, lanes, partial); }
@@ -3481,23 +5641,26 @@ void Lowering::complete(Values values,
     finish_instruction(values, op, next, partial);
     return;
   }
-  auto *cycles =
-      builder_.CreateAdd(builder_.CreateAdd(count, values[extra_cycles_value]), pipeline.stall);
   auto *taken = branch_taken(lanes);
   auto *branch = llvm::BasicBlock::Create(module_.getContext(), "jump", function_);
   auto *fallthrough = llvm::BasicBlock::Create(module_.getContext(), "fallthrough", function_);
   builder_.CreateCondBr(taken, branch, fallthrough);
   builder_.SetInsertPoint(branch);
   auto branch_values = values;
-  if (call_branch_instruction(op)) { call(branch_values, op, partial); }
+  if (call_branch_instruction(op)) {
+    apply_pc_stack_pointer(branch_values, builder_.getTrue());
+    call(branch_values, op, partial);
+  }
   if (loop_abort(op)) { retire_loop_abort(branch_values, aborts_.at(op.address)); }
   auto *target = op.type == return_branch_type ? pop(branch_values, op, partial) : nullptr;
   retire_short_observation(op.address);
   if (indirect_branch(op)) { target = jump_target(values, op); }
+  auto *cycles = builder_.CreateAdd(builder_.CreateAdd(count, branch_values[extra_cycles_value]),
+                                    pipeline.stall);
   retire_pipeline(branch_values, pipeline);
   if (delayed(op)) {
     if (target == nullptr) { target = builder_.getInt32(branch_target(op)); }
-    branch_values[hazard_value] = builder_.getInt1(op.compute.kind != ComputeKind::none);
+    branch_values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
     credit(branch_values, count, cycles, partial);
     auto *fetch =
         jump_refills_.contains(op.address)
@@ -3510,7 +5673,7 @@ void Lowering::complete(Values values,
       finish(branch_values, next, partial);
     }
   } else {
-    branch_values[hazard_value] = builder_.getFalse();
+    branch_values[hazard_value] = builder_.getIntN(hazard_bits, 0);
     branch_values[dag_history_value] = builder_.getInt32(0);
     credit(branch_values,
            count,
@@ -3521,9 +5684,9 @@ void Lowering::complete(Values values,
   builder_.SetInsertPoint(fallthrough);
   retire_short_observation(op.address);
   retire_pipeline(values, pipeline);
-  values[hazard_value] = builder_.getInt1(op.compute.kind != ComputeKind::none);
-  if (loop_abort(op) || loop_fetches_.contains(op.address) || hardware_ends_.contains(op.address) ||
-      reentry_calls_.contains(op.address)) {
+  values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
+  if ((partial && loop_address_writes_) || loop_abort(op) || loop_fetches_.contains(op.address) ||
+      hardware_ends_.contains(op.address) || reentry_calls_.contains(op.address)) {
     loop_retirement(values, op, old_status, partial);
   }
   credit(values, count, builder_.CreateAdd(count, values[extra_cycles_value]), partial);
@@ -3594,7 +5757,7 @@ void Lowering::delayed_slot(const Values &values,
   }
   if (branch(op)) {
     // An adjacent complementary delayed JUMP is suppressed on the taken path.
-    retired[hazard_value] = builder_.getFalse();
+    retired[hazard_value] = builder_.getIntN(hazard_bits, 0);
     retire_pipeline(retired, {.stall = builder_.getInt64(0), .tag = builder_.getInt32(0)});
   }
   auto *address = builder_.CreateTrunc(pending, builder_.getInt32Ty());
@@ -3627,7 +5790,7 @@ void Lowering::delayed_slot(const Values &values,
   if (last != nullptr) {
     builder_.SetInsertPoint(last);
     store(builder_.getInt64(0), delayed_target_slot);
-    retired[hazard_value] = builder_.getFalse();
+    retired[hazard_value] = builder_.getIntN(hazard_bits, 0);
     // One refill cycle follows the second slot. It also ages the DAG dependency.
     retire_pipeline(retired, {.stall = builder_.getInt64(0), .tag = builder_.getInt32(0)});
     credit(retired,
@@ -3660,12 +5823,18 @@ bool Lowering::sequencer_boundary(std::uint32_t pc) const {
          loop_tests_.contains(pc) || hardware_ends_.contains(pc) || hardware_grants_.contains(pc) ||
          short_bodies_.contains(pc) || short_successors_.contains(pc) || aborts_.contains(pc) ||
          overlapping_fetches_.contains(pc) || jump_refills_.contains(pc) || not_lce_.contains(pc) ||
-         interrupt_mask_writes_.contains(pc);
+         clock_reads_.contains(pc) || loop_address_edits_.contains(pc) ||
+         timed_control_writes_.contains(pc);
 }
 
 void Lowering::plan_hardware_loops(const LoopMap &shapes) {
   for (const auto &op : instructions_) {
     if (loop_setup(op)) { loop_setups_.insert(op.address); }
+    if (reads_emuclk(op)) { clock_reads_.insert(op.address); }
+    if (loop_address_writes_ && not_lce_.empty() && edits_loop_address(op) &&
+        !delay_boundary(op.address)) {
+      loop_address_edits_.insert(op.address);
+    }
   }
   const auto sample_site = [this](std::uint32_t pc) {
     // An explicitly prepared return entry may exclude the preceding CALL.
@@ -3752,6 +5921,7 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   auto *room = builder_.CreateAnd(
       builder_.CreateICmpULT(depth, builder_.getInt32(loop_stack_capacity)),
       builder_.CreateICmpULT(pc_depth, builder_.getInt32(Registers::pc_stack_capacity)));
+  if (shape.deferred()) { room = builder_.CreateAnd(room, builder_.CreateIsNull(depth)); }
   const auto parent = short_nested_.find(shape.end);
   llvm::Value *parent_active = nullptr;
   if (shape.short_body()) {
@@ -3764,11 +5934,11 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
     }
     room = builder_.CreateAnd(room, available);
   }
-  stack_guard(values,
-              op,
-              builder_.CreateAnd(room, builder_.CreateICmpEQ(depth, counter_depth)),
-              partial,
-              NativeExit::unsupported_loop_stack);
+  instruction_guard(values,
+                    op,
+                    builder_.CreateAnd(room, builder_.CreateICmpEQ(depth, counter_depth)),
+                    partial,
+                    NativeExit::unsupported_loop_stack);
   if (parent_active != nullptr) {
     suspend_short_parent(values, op, parent->second, shape.length + 1, parent_active);
     depth = builder_.CreateZExt(load(8, loop_address_depth_slot), builder_.getInt32Ty());
@@ -3777,7 +5947,7 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   auto *count = load(32, lcntr_slot);
   if (op.type == counted_loop_type) {
     if (register_count(op)) {
-      auto *raw = builder_.CreateExtractElement(read_register(values, count_register(op)),
+      auto *raw = builder_.CreateExtractElement(read_register(values, op, count_register(op)),
                                                 builder_.getInt32(0));
       count = builder_.CreateTrunc(builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)),
                                    builder_.getInt32Ty());
@@ -3790,7 +5960,8 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   builder_.CreateStore(builder_.getInt32(shape.address_word()),
                        loop_cell(loop_address_slot, depth));
   builder_.CreateStore(count, loop_cell(loop_counter_slot, depth));
-  auto *metadata = builder_.CreateOr(pc_depth, builder_.getInt32(loop_frame_live));
+  const auto flags = shape.deferred() ? loop_frame_live | loop_frame_deferred : loop_frame_live;
+  auto *metadata = builder_.CreateOr(pc_depth, builder_.getInt32(flags));
   builder_.CreateStore(metadata, loop_cell(loop_frames_slot, depth));
   auto *next_depth = builder_.CreateAdd(depth, builder_.getInt32(1));
   auto *raw_depth = builder_.CreateTrunc(next_depth, builder_.getInt8Ty());
@@ -3798,6 +5969,51 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   store(raw_depth, loop_counter_depth_slot);
   push_pc(values, builder_.getInt32(shape.start));
   loop_status(values, next_depth);
+}
+
+bool Lowering::delayed_idle_jump(const Instruction &op) const {
+  if (op.type != direct_branch_type || !delayed(op) || !jump_instruction(op) || loop_abort(op) ||
+      branch_condition(op) != true_condition) {
+    return false;
+  }
+  const auto slot = addresses_.find(next_pc(op));
+  return slot != addresses_.end() && idle(instructions_[slot->second]);
+}
+
+void Lowering::guard_deferred_loop(const Values &values, const Instruction &op, bool partial) {
+  if (!deferred_loops_) { return; }
+  auto *depth = builder_.CreateZExt(load(8, loop_address_depth_slot), builder_.getInt32Ty());
+  auto *metadata = stack_top(depth, loop_frames_slot, builder_.getInt32(0));
+  auto *deferred = builder_.CreateIsNotNull(
+      builder_.CreateAnd(metadata, builder_.getInt32(loop_frame_deferred)));
+  llvm::Value *unsafe = builder_.getTrue();
+  if (delayed_idle_jump(op)) {
+    const auto target = branch_target(op);
+    auto *pc_depth = values[pc_stack_depth_value];
+    auto *start = stack_top(pc_depth, stack_slot, builder_.getInt32(0));
+    auto *address = stack_top(depth, loop_address_slot, builder_.getInt32(0));
+    auto *owns_top = builder_.CreateICmpEQ(
+        builder_.CreateAdd(builder_.CreateAnd(metadata, builder_.getInt32(loop_pc_index_mask)),
+                           builder_.getInt32(1)),
+        pc_depth);
+    auto *at_start = builder_.CreateICmpEQ(start, builder_.getInt32(target));
+    constexpr std::uint32_t loop_type_mask = 7U << loop_type_shift;
+    auto *end_and_type =
+        builder_.CreateAnd(address, builder_.getInt32(maximum_pc | loop_type_mask));
+    auto *arithmetic_pair = builder_.CreateICmpEQ(end_and_type, builder_.getInt32(target + 1));
+    unsafe = builder_.CreateNot(
+        builder_.CreateAnd(owns_top, builder_.CreateAnd(at_start, arithmetic_pair)));
+  } else if (!branch(op) && !loop_setup(op)) {
+    auto *address = stack_top(depth, loop_address_slot, builder_.getInt32(0));
+    auto *distance = builder_.CreateAnd(builder_.CreateSub(address, builder_.getInt32(op.address)),
+                                        builder_.getInt32(maximum_pc));
+    unsafe = builder_.CreateICmpULE(distance, builder_.getInt32(loop_fetch_distance));
+  }
+  instruction_guard(values,
+                    op,
+                    builder_.CreateNot(builder_.CreateAnd(deferred, unsafe)),
+                    partial,
+                    NativeExit::unsupported_deferred_loop);
 }
 
 void Lowering::suspend_short_parent(Values &values,
@@ -4033,9 +6249,11 @@ llvm::Value *Lowering::short_loop_test(Values &values,
 
 llvm::Value *
 Lowering::short_stage(const LoopShape &shape, std::uint32_t pc, llvm::Value *left, unsigned lag) {
-  const auto position = (pc - shape.start + 1) & maximum_pc;
-  const auto body_pc = shape.start + ((position + lag) % shape.length);
-  auto *following = builder_.CreateSub(builder_.getInt64(shape.end + 1 + lag), left);
+  const auto stride = shape.address_units;
+  const auto position = (((pc - shape.start) & maximum_pc) / stride) + 1;
+  const auto body_pc = shape.start + (((position + lag) % shape.length) * stride);
+  auto *following = builder_.CreateSub(builder_.getInt64(shape.end + ((1 + lag) * stride)),
+                                       builder_.CreateMul(left, builder_.getInt64(stride)));
   return builder_.CreateSelect(
       builder_.CreateICmpUGT(left, builder_.getInt64(lag)), builder_.getInt64(body_pc), following);
 }
@@ -4062,7 +6280,7 @@ Lowering::ShortLookahead Lowering::short_lookahead(std::uint32_t pc,
   if (shape.length == 1) {
     auto *last = builder_.CreateICmpEQ(left, builder_.getInt64(1));
     auto *compact_fetch = builder_.CreateSelect(
-        last, builder_.getInt64(shape.end + 1), builder_.getInt64(shape.start));
+        last, builder_.getInt64(shape.end + shape.address_units), builder_.getInt64(shape.start));
     fetch = builder_.CreateSelect(compact, compact_fetch, fetch);
     // A suppressed decode still names the held short-loop instruction.
     decode = builder_.CreateSelect(compact, builder_.getInt64(shape.start), decode);
@@ -4262,6 +6480,11 @@ llvm::Value *Lowering::short_loop_refill(const LoopShape &shape, llvm::Value *do
   return builder_.CreateAdd(refill, builder_.CreateZExt(startup, builder_.getInt64Ty()));
 }
 
+bool short_counted_call_sample(const Instruction &op, const LoopShape &shape, bool delayed_call) {
+  return shape.counted() && ((shape.length == 3 && next_pc(op) == shape.end) ||
+                             (delayed_call && op.address == shape.end));
+}
+
 void Lowering::short_loop_retirement(Values values,
                                      const Instruction &op,
                                      const LoopShape &shape,
@@ -4282,17 +6505,22 @@ void Lowering::short_loop_retirement(Values values,
   if (shape.counted()) {
     short_loop_counter(values, op.address, shape, descriptor);
   } else if (arithmetic_sample) {
-    left = short_loop_test(values, shape, {.left = left, .old_status = old_status});
+    const bool late_sample = shape.program_store_before_fetch && op.type == parallel_memory_type &&
+                             memory_moves(op).transfers[1].write;
+    auto *status = late_sample ? values[status_value] : old_status;
+    left = short_loop_test(values, shape, {.left = left, .old_status = status});
   }
-  const bool counted_tag = shape.counted() && shape.length == 3 && next_pc(op) == shape.end;
   const auto following = op.address == shape.end ? shape.start : next_pc(op);
-  if ((counted_tag || arithmetic_sample) && reentry_calls_.contains(following)) {
+  const auto call_site = reentry_calls_.find(following);
+  if (call_site != reentry_calls_.end() &&
+      (arithmetic_sample || short_counted_call_sample(op, shape, call_site->second.delayed_call))) {
     next_descriptor = short_exit_descriptor(next_descriptor, values, depth);
   }
   auto *done = builder_.CreateICmpEQ(left, builder_.getInt64(0));
   auto *refill = short_loop_refill(shape, done);
   auto *stalled = builder_.CreateICmpNE(refill, builder_.getInt64(0));
-  values[hazard_value] = builder_.CreateAnd(values[hazard_value], builder_.CreateNot(stalled));
+  values[hazard_value] =
+      builder_.CreateSelect(stalled, builder_.getIntN(hazard_bits, 0), values[hazard_value]);
   auto *older =
       builder_.CreateAnd(builder_.CreateShl(values[dag_history_value], builder_.getInt32(8)),
                          builder_.getInt32(history_older_mask));
@@ -4346,7 +6574,7 @@ void Lowering::loop_status(Values &values, llvm::Value *depth) {
       builder_.CreateInsertElement(values[sticky_value], sticky, builder_.getInt32(0));
 }
 
-LoopFrame Lowering::active_loop(const Values &values, const LoopShape &shape) {
+LoopFrame Lowering::owned_loop(const Values &values) {
   auto *depth = builder_.CreateZExt(load(8, loop_address_depth_slot), builder_.getInt32Ty());
   auto *occupied =
       builder_.CreateAnd(builder_.CreateICmpNE(depth, builder_.getInt32(0)),
@@ -4360,14 +6588,26 @@ LoopFrame Lowering::active_loop(const Values &values, const LoopShape &shape) {
   auto *live = builder_.CreateICmpNE(
       builder_.CreateAnd(metadata, builder_.getInt32(loop_frame_live)), builder_.getInt32(0));
   auto *pc_depth = builder_.CreateAdd(pc_index, builder_.getInt32(1));
-  auto *matches =
-      builder_.CreateAnd(builder_.CreateICmpEQ(address, builder_.getInt32(shape.address_word())),
-                         builder_.CreateICmpEQ(pc, builder_.getInt32(shape.start)));
-  matches =
-      builder_.CreateAnd(matches, builder_.CreateICmpEQ(pc_depth, values[pc_stack_depth_value]));
   return {.index = index,
           .metadata = metadata,
-          .matches = builder_.CreateAnd(matches, builder_.CreateAnd(occupied, live))};
+          .matches =
+              builder_.CreateAnd(builder_.CreateAnd(occupied, live),
+                                 builder_.CreateICmpEQ(pc_depth, values[pc_stack_depth_value])),
+          .address = address,
+          .start = pc};
+}
+
+LoopFrame Lowering::active_loop(const Values &values, const LoopShape &shape) {
+  auto frame = owned_loop(values);
+  auto *same = builder_.CreateAnd(
+      builder_.CreateICmpEQ(frame.address, builder_.getInt32(shape.address_word())),
+      builder_.CreateICmpEQ(frame.start, builder_.getInt32(shape.start)));
+  frame.matches = builder_.CreateAnd(frame.matches, same);
+  if (loop_address_writes_) {
+    frame.matches =
+        builder_.CreateAnd(frame.matches, builder_.CreateIsNull(load(32, loop_retarget_slot)));
+  }
+  return frame;
 }
 
 void Lowering::loop_pop(Values &values, const LoopFrame &frame) {
@@ -4478,7 +6718,7 @@ void Lowering::guard_loop_abort(const Values &values,
   auto *owned = builder_.CreateAnd(stack_matches, builder_.CreateOr(frame.matches, already_exited));
   auto *allowed = builder_.CreateOr(builder_.CreateNot(branch_taken(lanes)),
                                     builder_.CreateAnd(owned, one_level));
-  stack_guard(values, op, allowed, partial, NativeExit::invalid_loop_abort);
+  instruction_guard(values, op, allowed, partial, NativeExit::invalid_loop_abort);
 }
 
 void Lowering::retire_loop_abort(Values &values, const LoopShape &shape) {
@@ -4499,28 +6739,39 @@ void Lowering::retire_loop_abort(Values &values, const LoopShape &shape) {
   }
 }
 
+llvm::Value *Lowering::decrement_loop_counter(const LoopFrame &frame) {
+  auto *cell = loop_cell(loop_counter_slot, frame.index);
+  auto *count = builder_.CreateLoad(builder_.getInt32Ty(), cell);
+  auto *remaining = builder_.CreateSub(count, builder_.getInt32(1));
+  auto *update = remaining;
+  if (loop_counter_writes_) {
+    auto *written = builder_.CreateAnd(frame.metadata, builder_.getInt32(loop_counter_written));
+    update = builder_.CreateSelect(builder_.CreateIsNotNull(written), count, remaining);
+  }
+  builder_.CreateStore(update, cell);
+  return remaining;
+}
+
 void Lowering::loop_fetch(Values &values,
                           const LoopShape &shape,
                           llvm::Value *enabled,
                           bool returning,
                           llvm::Value *age) {
-  const auto frame = active_loop(values, shape);
-  auto *pending = builder_.CreateAnd(frame.metadata, builder_.getInt32(loop_repeat_scheduled));
+  commit_loop_fetch(values,
+                    active_loop(values, shape),
+                    {.shape = &shape, .enabled = enabled, .age = age, .returning = returning});
+}
+
+void Lowering::commit_loop_fetch(Values &values, const LoopFrame &frame, LoopFetchSample sample) {
+  const auto *shape = sample.shape;
   auto *consider = llvm::BasicBlock::Create(module_.getContext(), "loop.fetch.end", function_);
   auto continuation = node("loop.fetch.continue");
   continuation.incoming(values, builder_.GetInsertBlock());
-  builder_.CreateCondBr(
-      builder_.CreateAnd(
-          enabled,
-          builder_.CreateAnd(frame.matches, builder_.CreateICmpEQ(pending, builder_.getInt32(0)))),
-      consider,
-      continuation.block);
+  auto *ready = builder_.CreateAnd(frame.matches, builder_.CreateNot(repeat_scheduled(frame)));
+  builder_.CreateCondBr(builder_.CreateAnd(sample.enabled, ready), consider, continuation.block);
   builder_.SetInsertPoint(consider);
-  if (shape.counted()) {
-    auto *cell = loop_cell(loop_counter_slot, frame.index);
-    auto *count = builder_.CreateLoad(builder_.getInt32Ty(), cell);
-    auto *remaining = builder_.CreateSub(count, builder_.getInt32(1));
-    builder_.CreateStore(remaining, cell);
+  if (shape == nullptr || shape->counted()) {
+    auto *remaining = decrement_loop_counter(frame);
     auto *repeat = llvm::BasicBlock::Create(module_.getContext(), "loop.fetch.repeat", function_);
     auto *terminate = llvm::BasicBlock::Create(module_.getContext(), "loop.fetch.exit", function_);
     builder_.CreateCondBr(
@@ -4528,17 +6779,37 @@ void Lowering::loop_fetch(Values &values,
     builder_.SetInsertPoint(terminate);
     auto popped = values;
     loop_pop(popped, frame);
-    if (shape.has_reentry || shape.has_tail_abort || lce_endpoints_.contains(shape.end)) {
-      save_counted_tail(shape, age != nullptr ? age : builder_.getInt64(1), returning);
+    if (sample.edited_end != nullptr) { store(builder_.getInt32(0), loop_retarget_slot); }
+    if (shape != nullptr &&
+        (shape->has_reentry || shape->has_tail_abort || lce_endpoints_.contains(shape->end))) {
+      auto *age = sample.age != nullptr ? sample.age : builder_.getInt64(1);
+      save_counted_tail(*shape, age, sample.returning);
     }
     jump(continuation, popped);
     builder_.SetInsertPoint(repeat);
   }
-  auto *scheduled = builder_.CreateOr(frame.metadata, builder_.getInt32(loop_repeat_scheduled));
+  if (sample.edited_end != nullptr) {
+    auto *latch = builder_.CreateOr(sample.edited_end, builder_.getInt32(loop_retarget_live));
+    store(latch, loop_retarget_slot);
+  }
+  auto *metadata =
+      loop_counter_writes_
+          ? builder_.CreateAnd(frame.metadata, builder_.getInt32(~loop_counter_written))
+          : frame.metadata;
+  auto *scheduled = builder_.CreateOr(metadata, builder_.getInt32(loop_repeat_scheduled));
   builder_.CreateStore(scheduled, loop_cell(loop_frames_slot, frame.index));
   jump(continuation, values);
   builder_.SetInsertPoint(continuation.block);
   values = continuation.values();
+}
+
+void Lowering::sample_retargeted_loop(Values &values, std::uint32_t pc) {
+  const auto frame = owned_loop(values);
+  auto *end = builder_.CreateAnd(frame.address, builder_.getInt32(maximum_pc));
+  auto *fetch = builder_.getInt32((pc + loop_fetch_distance) & maximum_pc);
+  auto *enabled = builder_.CreateAnd(builder_.CreateICmpEQ(end, fetch),
+                                     builder_.CreateIsNotNull(load(32, loop_retarget_slot)));
+  commit_loop_fetch(values, frame, {.enabled = enabled, .edited_end = end});
 }
 
 void Lowering::loop_test(Values &values, const LoopShape &shape, LoopConditionSample sample) {
@@ -4624,7 +6895,8 @@ void Lowering::loop_refill(Values &values, const Instruction &op) {
   values[extra_cycles_value] = builder_.CreateAdd(
       values[extra_cycles_value],
       builder_.CreateSelect(here, builder_.getInt64(loop_decode_distance), builder_.getInt64(0)));
-  values[hazard_value] = builder_.CreateAnd(values[hazard_value], builder_.CreateNot(here));
+  values[hazard_value] =
+      builder_.CreateSelect(here, builder_.getIntN(hazard_bits, 0), values[hazard_value]);
   values[dag_history_value] =
       builder_.CreateSelect(here, builder_.getInt32(0), values[dag_history_value]);
 }
@@ -4634,7 +6906,7 @@ void Lowering::check_loop_end(const Values &values, const Instruction &op, bool 
   if (shape == hardware_ends_.end()) { return; }
   const auto frame = active_loop(values, shape->second);
   auto *known = builder_.CreateOr(builder_.CreateNot(frame.matches), repeat_scheduled(frame));
-  stack_guard(values, op, known, partial, NativeExit::unsupported_loop_stack);
+  instruction_guard(values, op, known, partial, NativeExit::unsupported_loop_stack);
 }
 
 llvm::Value *Lowering::repeat_scheduled(const LoopFrame &frame) {
@@ -4664,6 +6936,45 @@ void Lowering::loop_backedge(const Values &values,
          partial);
   finish_instruction(turn, op, shape.start, partial);
   builder_.SetInsertPoint(next);
+}
+
+void Lowering::retargeted_backedge(const Values &values, std::uint32_t pc) {
+  const auto frame = owned_loop(values);
+  auto *matches = builder_.CreateICmpEQ(load(32, loop_retarget_slot),
+                                        builder_.getInt32(loop_retarget_live | pc));
+  auto *taken =
+      builder_.CreateAnd(matches, builder_.CreateAnd(frame.matches, repeat_scheduled(frame)));
+  auto *repeat = llvm::BasicBlock::Create(module_.getContext(), "edited.loop.backedge", function_);
+  auto *next = llvm::BasicBlock::Create(module_.getContext(), "edited.loop.next", function_);
+  builder_.CreateCondBr(taken, repeat, next);
+  builder_.SetInsertPoint(repeat);
+  clear_loop_repeat(frame);
+  auto turn = values;
+  credit(turn,
+         builder_.getInt64(1),
+         builder_.CreateAdd(builder_.getInt64(1), values[extra_cycles_value]),
+         true);
+  retarget_start_->addIncoming(frame.start, builder_.GetInsertBlock());
+  jump(retarget_dispatch_, turn);
+  builder_.SetInsertPoint(next);
+}
+
+void Lowering::emit_retargeted_dispatch() {
+  builder_.SetInsertPoint(retarget_dispatch_.block);
+  const auto values = retarget_dispatch_.values();
+  auto *unknown =
+      llvm::BasicBlock::Create(module_.getContext(), "edited.loop.undeclared", function_);
+  auto *dispatch = builder_.CreateSwitch(retarget_start_, unknown);
+  for (const auto &[end, shape] : loop_shapes_) {
+    (void)end;
+    if (!shape.counted() || shape.short_body() || !addresses_.contains(shape.start)) { continue; }
+    auto *target = llvm::BasicBlock::Create(module_.getContext(), "edited.loop.start", function_);
+    dispatch->addCase(builder_.getInt32(shape.start), target);
+    builder_.SetInsertPoint(target);
+    finish(values, shape.start, true);
+  }
+  builder_.SetInsertPoint(unknown);
+  exit(values, retarget_start_, NativeExit::undeclared);
 }
 
 void Lowering::retire_short_observation(std::uint32_t pc) {
@@ -4741,23 +7052,79 @@ void Lowering::loop_retirement(Values &values,
       clear_counted_tail(end->second);
     }
   }
-  loop_samples(values, old_status, op.address, refill);
+  loop_samples(values,
+               old_status,
+               op.address,
+               refill,
+               RefillSample::instruction,
+               loop_fetch_before_write(op, partial));
+  mark_loop_counter_write(values, op);
+  if (partial && loop_address_writes_) {
+    if (!loop_address_edits_.contains(op.address)) { sample_retargeted_loop(values, op.address); }
+    retargeted_backedge(values, op.address);
+  }
   if (end != hardware_ends_.end()) { loop_backedge(values, op, end->second, partial); }
+}
+
+bool Lowering::loop_fetch_before_write(const Instruction &op, bool partial) const {
+  if (loaded_register(op) != curlcntr_register &&
+      !(partial && loop_address_edits_.contains(op.address))) {
+    return false;
+  }
+  const auto fetch = loop_fetches_.find(op.address);
+  return fetch != loop_fetches_.end() && fetch->second.counted();
+}
+
+void Lowering::sample_before_loop_write(Values &values, const Instruction &op, bool partial) {
+  if (partial && loop_address_edits_.contains(op.address)) {
+    sample_retargeted_loop(values, op.address);
+  }
+  if (!loop_fetch_before_write(op, partial)) { return; }
+  const auto &shape = loop_fetches_.at(op.address);
+  auto *refill =
+      shifted_fetches_.contains(shape.end) ? load(64, loop_refill_slot) : builder_.getInt64(0);
+  // A write concurrent with Fetch1 sees the top left by the sample, including a pop.
+  sample_loop_fetch(values, shape, op.address, refill, RefillSample::instruction);
+}
+
+void Lowering::mark_loop_counter_write(const Values &values, const Instruction &op) {
+  if (loop_count_written_ == nullptr) { return; }
+  const auto fetch = loop_fetches_.find(next_pc(op));
+  if (fetch == loop_fetches_.end() || !fetch->second.counted()) { return; }
+  const auto frame = active_loop(values, fetch->second);
+  auto *unsampled = builder_.CreateAnd(frame.matches, builder_.CreateNot(repeat_scheduled(frame)));
+  auto *mark = builder_.CreateAnd(unsampled, loop_count_written_);
+  optional_memory(
+      mark,
+      [&] {
+        auto *metadata = builder_.CreateOr(frame.metadata, builder_.getInt32(loop_counter_written));
+        return builder_.CreateStore(metadata, loop_cell(loop_frames_slot, frame.index));
+      },
+      nullptr);
+}
+
+void Lowering::sample_loop_fetch(Values &values,
+                                 const LoopShape &shape,
+                                 std::uint32_t pc,
+                                 llvm::Value *refill,
+                                 RefillSample sample) {
+  llvm::Value *enabled = builder_.getTrue();
+  if (shifted_fetches_.contains(shape.end)) {
+    enabled = builder_.CreateNot(
+        builder_.CreateOr(refill_at(refill, pc), refill_at(refill, (pc + 1) & maximum_pc)));
+  }
+  loop_fetch(values, shape, enabled, sample == RefillSample::call_return);
 }
 
 void Lowering::loop_samples(Values &values,
                             llvm::Value *old_status,
                             std::uint32_t pc,
                             llvm::Value *refill,
-                            RefillSample sample) {
+                            RefillSample sample,
+                            bool fetch_already_sampled) {
   const auto fetch = loop_fetches_.find(pc);
-  if (fetch != loop_fetches_.end()) {
-    llvm::Value *enabled = builder_.getTrue();
-    if (shifted_fetches_.contains(fetch->second.end)) {
-      enabled = builder_.CreateNot(
-          builder_.CreateOr(refill_at(refill, pc), refill_at(refill, (pc + 1) & maximum_pc)));
-    }
-    loop_fetch(values, fetch->second, enabled, sample == RefillSample::call_return);
+  if (fetch != loop_fetches_.end() && !fetch_already_sampled) {
+    sample_loop_fetch(values, fetch->second, pc, refill, sample);
   }
   const auto test = loop_tests_.find(pc);
   if (test != loop_tests_.end()) {
@@ -4774,6 +7141,7 @@ void Lowering::loop_samples(Values &values,
 
 void Lowering::plan_hardware_grants(const LoopMap &shapes) {
   for (const auto &[end, shape] : shapes) {
+    if (shape.program_store_before_fetch || shape.address_units != 1) { continue; }
     const auto start = addresses_.find(shape.start);
     const auto last = addresses_.find(end);
     if (start == addresses_.end() || last == addresses_.end() || last->second < start->second ||
@@ -4781,11 +7149,12 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
       continue;
     }
     const auto body = std::span(instructions_).subspan(start->second, shape.length);
+    // Whole turns bypass per-instruction guards.
     if (!std::ranges::all_of(body, [this, &shape](const Instruction &op) {
           const auto fetch = loop_fetches_.find(op.address);
           const auto test = loop_tests_.find(op.address);
           return !branch(op) && !idle(op) && !loop_setup(op) && !delay_boundary(op.address) &&
-                 !interrupt_mask_writes_.contains(op.address) &&
+                 !timed_control_writes_.contains(op.address) &&
                  (test == loop_tests_.end() || test->second.end == shape.end ||
                   overlapping_refill(shape, test->second) ||
                   overlapping_short_tail(shape, test->second)) &&
@@ -4795,7 +7164,9 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
                   overlapping_short_tail(shape, fetch->second) ||
                   (shape.counted() && fetch->second.counted() &&
                    overlapping_tail(shape, fetch->second))) &&
-                 op.type != index_modify_type && !dag_register(loaded_register(op));
+                 !modifies_index(op) && !dag_register(loaded_register(op)) && !writes_astat(op) &&
+                 !stack_register(loaded_register(op)) && !reads_emuclk(op) &&
+                 !stack_register(data_source_register(op)) && !shift::fifo_transfer(op.compute);
         })) {
       continue;
     }
@@ -4841,6 +7212,7 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
   auto *admitted = builder_.CreateAnd(
       builder_.CreateAnd(frame.matches, clean),
       builder_.CreateAnd(memory_admitted_, builder_.CreateICmpNE(turns, builder_.getInt64(0))));
+  admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_mode_write(values)));
   auto body = node("hardware.loop.body");
   auto *fallback = llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.exact", function_);
   auto initial = values;
@@ -4869,7 +7241,7 @@ void Lowering::emit_hardware_turns(const Node &body,
     if (shape.arithmetic() && op.address == shape.condition_pc()) {
       done = branch_taken(condition(values, shape.term));
     }
-    instruction(values, op, false);
+    instruction(values, op, false, builder_.getInt64(0));
   }
   auto *left = builder_.CreateSub(values[loop_remaining_value], builder_.getInt64(1));
   values[loop_remaining_value] = left;
@@ -4923,7 +7295,7 @@ void Lowering::emit_hardware_turns(const Node &body,
     jump(partial_[start], values);
     return;
   }
-  values[hazard_value] = builder_.getFalse();
+  values[hazard_value] = builder_.getIntN(hazard_bits, 0);
   auto *refill = builder_.getInt64(
       loop_refill_live | (std::uint64_t{shape.end} << loop_refill_end_shift) | shape.start);
   overlapping_loop_fetches(values, (shape.end - 1) & maximum_pc, refill, RefillSample::whole_turn);
@@ -4937,11 +7309,48 @@ void Lowering::finish_instruction(Values values,
                                   const Instruction &op,
                                   std::uint32_t next,
                                   bool partial) {
-  if (idle(op)) {
+  if (flush_cache(op)) {
+    // The classic internal SRAM window uses one effect clock.
+    constexpr std::uint32_t internal_first = 0x80000;
+    constexpr std::uint32_t internal_end = 0x100000;
+    const bool internal = op.address >= internal_first && op.address < internal_end;
+    auto *latency = builder_.CreateGEP(builder_.getInt64Ty(),
+                                       function_->getArg(unit_controls),
+                                       builder_.getInt64(cache_flush_latency));
+    builder_.CreateStore(builder_.getInt64(internal ? 1 : 2), latency);
+    exit(values, builder_.getInt32(next), NativeExit::cache_flush);
+  } else if (idle(op)) {
     exit(values, builder_.getInt32(next), NativeExit::sleeping);
+  } else if (writes_mode(op) && (unit_.mask & supported_mode_data_bits) != 0 &&
+             addresses_.contains(next)) {
+    finish_mode_write(values, next, partial);
   } else {
     finish(values, next, partial);
   }
+}
+
+void Lowering::finish_mode_write(Values values, std::uint32_t next, bool partial) {
+  auto *context = builder_.CreateAnd(load(32, mode_slot), builder_.getInt32(unit_.mask));
+  auto *resume = llvm::BasicBlock::Create(module_.getContext(), "mode.transition", function_);
+  auto *unchanged = llvm::BasicBlock::Create(module_.getContext(), "mode.unchanged", function_);
+  builder_.CreateCondBr(
+      builder_.CreateICmpNE(context, builder_.getInt32(context_)), resume, unchanged);
+  builder_.SetInsertPoint(resume);
+  exit(values, builder_.getInt32(next), NativeExit::mode_transition);
+  builder_.SetInsertPoint(unchanged);
+  finish(values, next, partial);
+}
+
+void Lowering::observe_program_cache_access() {
+  constexpr std::uint32_t disable = 1U << 4;
+  constexpr std::uint32_t freeze = 1U << 19;
+  auto *mode2 = builder_.CreateAnd(load(32, mode2_slot), builder_.getInt32(disable | freeze));
+  auto *possible = builder_.CreateZExt(builder_.CreateIsNull(mode2), builder_.getInt64Ty());
+  auto *marker = builder_.CreateGEP(builder_.getInt64Ty(),
+                                    function_->getArg(unit_controls),
+                                    builder_.getInt64(cache_possible_fill));
+  auto *before = builder_.CreateLoad(builder_.getInt64Ty(), marker);
+  builder_.CreateStore(builder_.CreateOr(before, possible), marker);
 }
 
 void Lowering::finish(Values values, std::uint32_t next, bool partial) {
@@ -5001,11 +7410,12 @@ void Lowering::emit_exit() {
     if (!accumulator_written_[bank]) { continue; }
     spill_accumulator(bank, values[accumulator_value + bank]);
   }
+  if (uses_fifo_) { spill_fifo(values); }
   if (stack_written_) {
     store(builder_.CreateTrunc(values[pc_stack_depth_value], builder_.getInt8Ty()),
           stack_depth_slot);
   }
-  if (stack_written_ || dag_status_written_) {
+  if (stack_written_ || interrupt_latch_written_) {
     store(values[interrupt_latch_value], interrupt_latch_slot);
   }
   std::vector<llvm::Value *> args{
@@ -5017,8 +7427,9 @@ void Lowering::emit_exit() {
       exit_pc_,
       builder_.getInt32(entry_address_),
       function_->getArg(unit_mode),
-      builder_.CreateOr(builder_.CreateZExt(values[hazard_value], builder_.getInt32Ty()),
-                        builder_.CreateShl(values[dag_history_value], builder_.getInt32(1))),
+      builder_.CreateOr(
+          builder_.CreateZExt(values[hazard_value], builder_.getInt32Ty()),
+          builder_.CreateShl(values[dag_history_value], builder_.getInt32(hazard_bits))),
       exit_reason_};
   for (unsigned reg = 0; reg < pinned_registers; ++reg) { args.push_back(values[reg]); }
   args.push_back(values[status_value]);
@@ -5052,7 +7463,7 @@ std::vector<BlockCost> Lowering::block_costs() const {
       }
       continue;
     }
-    if (i < instructions_.size() && op.address + 1 == instructions_[i].address &&
+    if (i < instructions_.size() && next_pc(op) == instructions_[i].address &&
         !leaders.contains(instructions_[i].address)) {
       result[index].instructions += result[i].instructions;
       result[index].cycles += result[i].cycles;
@@ -5067,6 +7478,17 @@ void Lowering::load_dag(unsigned reg) {
   dag_[reg] = load(32, dag_slot(bank, reg & 15, reg / 16));
 }
 
+void Lowering::load_modified_index(const Instruction &op) {
+  const auto modify = index_modify(op);
+  dag_written_.insert(modify.destination);
+  interrupt_latch_written_ |= (modify.source & 7) == 7;
+  for (const auto reg :
+       {modify.source, modify.destination, 32 + modify.source, 48 + modify.source}) {
+    load_dag(reg);
+  }
+  if (op.type == register_modify_type) { load_dag(16 + modify.modifier); }
+}
+
 void Lowering::load_indices() {
   for (const auto &op : instructions_) {
     const auto destination = loaded_register(op);
@@ -5078,27 +7500,29 @@ void Lowering::load_indices() {
       load_dag(branch_index(op));
       load_dag(16 + branch_modifier(op));
     }
-    for (const auto &move : memory_moves(op)) {
-      load_dag(move.index);
-      if (op.type != parallel_memory_type) { continue; }
-      dag_written_.insert(move.index);
-      load_dag(16 + move.modifier);
-      if ((context_ & circular_mode) != 0) {
-        load_dag(static_cast<unsigned>(base_value - index_value) + move.index);
-        load_dag(static_cast<unsigned>(length_value - index_value) + move.index);
-        dag_status_written_ |= (move.index & 7) == 7;
-      }
-    }
-    if (op.type == index_modify_type) {
-      const auto modify = index_modify(op);
-      dag_written_.insert(modify.destination);
-      dag_status_written_ |= (modify.source & 7) == 7;
-      for (const auto reg :
-           {modify.source, modify.destination, 32 + modify.source, 48 + modify.source}) {
-        load_dag(reg);
-      }
+    for (const auto &move : memory_moves(op)) { load_memory_indices(move); }
+    if (modifies_index(op)) { load_modified_index(op); }
+  }
+}
+
+void Lowering::load_memory_indices(const MemoryMove &move) {
+  interrupt_latch_written_ |= move.force_long;
+  if (dag_register(move.reg)) {
+    for (const auto reg : {move.reg, move.reg ^ 1}) {
+      const auto slot = dag_number(reg);
+      load_dag(slot);
+      if (!move.write) { dag_written_.insert(slot); }
     }
   }
+  if (move.addressing == MemoryAddressing::absolute) { return; }
+  load_dag(move.index);
+  if (move.modifier) { load_dag(16 + *move.modifier); }
+  if (move.addressing != MemoryAddressing::postmodified) { return; }
+  dag_written_.insert(move.index);
+  if ((context_ & circular_mode) == 0) { return; }
+  load_dag(static_cast<unsigned>(base_value - index_value) + move.index);
+  load_dag(static_cast<unsigned>(length_value - index_value) + move.index);
+  interrupt_latch_written_ |= (move.index & 7) == 7;
 }
 
 void Lowering::plan_loops() {
@@ -5114,13 +7538,18 @@ void Lowering::plan_loops() {
     const auto count = end - start + 1;
     const bool conditional = ((op.word >> condition_shift) & true_condition) != true_condition;
     if ((count == 1 && conditional) || costs_[start].instructions != count) { continue; }
+    // A FIFO refusal needs the exact retired prefix, including completed turns.
     bool linear = true;
     for (std::size_t i = start; i < end; ++i) {
-      linear = linear && instructions_[i].address + 1 == instructions_[i + 1].address &&
-               !branch(instructions_[i]) && !dag_register(loaded_register(instructions_[i]));
+      linear = linear && next_pc(instructions_[i]) == instructions_[i + 1].address &&
+               !branch(instructions_[i]) && !dag_register(loaded_register(instructions_[i])) &&
+               !stack_register(loaded_register(instructions_[i])) &&
+               !writes_astat(instructions_[i]) && !reads_emuclk(instructions_[i]) &&
+               !shift::fifo_transfer(instructions_[i].compute);
     }
     if (!linear) { continue; }
-    const bool stall = conditional && instructions_[end - 1].compute.kind != ComputeKind::none;
+    const bool stall = conditional && (condition_hazard(instructions_[end - 1]) &
+                                       condition_hazard_mask(branch_condition(op))) != 0;
     loop_headers_.emplace(start, end);
     loop_ends_.emplace(
         end,
@@ -5138,7 +7567,7 @@ void Lowering::complete_loop(Values values, const Instruction &op) {
   if ((context_ & simd_mode) != 0) {
     taken = builder_.CreateAnd(taken, builder_.CreateExtractElement(lanes, builder_.getInt32(1)));
   }
-  values[hazard_value] = builder_.getFalse();
+  values[hazard_value] = builder_.getIntN(hazard_bits, 0);
   auto *remaining = builder_.CreateSub(values[loop_remaining_value], builder_.getInt64(1));
   values[loop_remaining_value] = remaining;
   auto *account = llvm::BasicBlock::Create(module_.getContext(), "grant.account", function_);
@@ -5169,6 +7598,7 @@ std::pair<llvm::Value *, llvm::Value *> Lowering::plan_pointer(const MemoryMove 
                                                                llvm::Value *address) {
   llvm::Value *valid = builder_.getFalse();
   llvm::Value *host = llvm::PoisonValue::get(builder_.getPtrTy());
+  if (!supported_memory_view(move, MemoryView::normal_word)) { return {host, valid}; }
   for (std::size_t i = 0; i < variant_.layout.regions.size(); ++i) {
     const auto &layout = variant_.layout.regions[i];
     if (layout.space != move.space || layout.count == 0 || layout.view != MemoryView::normal_word ||
@@ -5200,16 +7630,20 @@ void Lowering::plan_memory() {
 }
 
 void Lowering::plan_memory(const Instruction &op, const MemoryMove &move) {
-  if (dag_written_.contains(move.index)) {
+  const bool index_changes =
+      move.addressing != MemoryAddressing::absolute && dag_written_.contains(move.index);
+  const bool modifier_changes = move.modifier && dag_written_.contains(16 + *move.modifier);
+  if (index_changes || modifier_changes) {
     if (!plan_changing_memory(op, move)) { memory_admitted_ = builder_.getFalse(); }
     return;
   }
-  const bool broadcast = (context_ & broadcast_mode(move)) != 0;
-  const unsigned transfers = !broadcast && (context_ & simd_mode) != 0 ? 2U : 1U;
+  const bool paired = move.force_long || simd_memory_pair(move, context_);
+  const unsigned transfers = paired ? 2U : 1U;
   auto &plan = memory_plan_[{op.address, move.space}];
+  auto *delta = move.modifier ? dag_[16 + *move.modifier] : builder_.getInt32(move.address_operand);
+  auto *base = effective_address(move, dag_[move.index], delta);
   for (unsigned transfer = 0; transfer < transfers; ++transfer) {
-    auto *address = builder_.CreateAdd(
-        dag_[move.index], builder_.getInt32(static_cast<std::uint32_t>(op.word) + transfer));
+    auto *address = builder_.CreateAdd(base, builder_.getInt32(transfer));
     const auto [host, valid] = plan_pointer(move, address);
     plan.pointers[transfer] = host;
     memory_admitted_ = builder_.CreateAnd(memory_admitted_, valid);
@@ -5225,12 +7659,20 @@ std::set<std::uint32_t> grant_successors(const Instruction &op) {
   }
   // A taken return ends this grant. Its checked continuation admits a new one.
   if ((!is_branch && !idle(op)) || (is_branch && branch_condition(op) != true_condition)) {
-    next.insert((op.address + 1) & maximum_pc);
+    next.insert(next_pc(op));
   }
   return next;
 }
 
+unsigned grant_cycles(const Instruction &op, bool has_astat_writes) {
+  auto cycles = 1U;
+  if (memory_moves(op).count != 0 || modifies_index(op) || indirect_branch(op)) { cycles += 2; }
+  if (branch(op)) { cycles += branch_penalty + unsigned{branch_condition(op) != true_condition}; }
+  return cycles + unsigned{has_astat_writes && observes_astat_condition(op)};
+}
+
 std::vector<std::optional<BlockCost>> Lowering::unit_costs() const {
+  const bool has_astat_writes = std::ranges::any_of(instructions_, writes_astat);
   std::vector<std::optional<BlockCost>> result(instructions_.size());
   std::vector<unsigned> visited(instructions_.size());
   const std::function<std::optional<BlockCost>(std::size_t)> visit =
@@ -5239,7 +7681,6 @@ std::vector<std::optional<BlockCost>> Lowering::unit_costs() const {
     visited[i] = 1;
     const auto &op = instructions_[i];
     if (sequencer_boundary(op.address)) { return std::nullopt; }
-    const bool is_branch = branch(op);
     const auto next = grant_successors(op);
     BlockCost suffix{.instructions = 0, .cycles = 0};
     for (const auto address : next) {
@@ -5254,14 +7695,7 @@ std::vector<std::optional<BlockCost>> Lowering::unit_costs() const {
       suffix.cycles = std::max(suffix.cycles, cost->cycles);
     }
     ++suffix.instructions;
-    ++suffix.cycles;
-    if (memory_moves(op).count != 0 || op.type == index_modify_type || indirect_branch(op)) {
-      suffix.cycles += 2;
-    }
-    if (is_branch) {
-      suffix.cycles += branch_penalty;
-      if (((op.word >> condition_shift) & true_condition) != true_condition) { ++suffix.cycles; }
-    }
+    suffix.cycles += grant_cycles(op, has_astat_writes);
     visited[i] = 2;
     result[i] = suffix;
     return suffix;
@@ -5276,9 +7710,12 @@ std::vector<bool> Lowering::dead_alu_status() const {
   for (auto end = instructions_.size(); end != 0; --end) {
     const auto i = end - 1;
     const auto &op = instructions_[i];
-    if (costs_[i].instructions == 1) { overwritten = false; }
+    if (costs_[i].instructions == 1 || writes_astat(op) ||
+        (single_memory_transfer(op.type) && astat_register(memory_move(op).reg))) {
+      overwritten = false;
+    }
     if (op.type == conditional_compute_type && op.compute.kind == ComputeKind::alu &&
-        ((op.word >> condition_shift) & true_condition) == true_condition) {
+        branch_condition(op) == true_condition) {
       const auto opcode = op.compute.opcode;
       // Compare history outlives the ordinary ALU flags.
       dead[i] = overwritten && opcode != alu::compare && opcode != alu::compare_unsigned &&
@@ -5286,7 +7723,7 @@ std::vector<bool> Lowering::dead_alu_status() const {
       overwritten = opcode != alu::add_carry && opcode != alu::subtract_carry &&
                     opcode != alu::add_carry_only && opcode != alu::subtract_borrow;
     } else if (op.type != nop_type && op.type != immediate_move_type &&
-               op.type != index_modify_type && op.type != memory_move_type) {
+               op.type != index_modify_type && !single_memory_transfer(op.type)) {
       overwritten = false;
     }
   }
@@ -5331,13 +7768,12 @@ void Lowering::emit_instruction(std::size_t i,
         memory_admitted_,
         builder_.CreateAnd(builder_.CreateICmpEQ(values[dag_history_value], builder_.getInt32(0)),
                            builder_.CreateICmpNE(turns, builder_.getInt64(0))));
+    admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_mode_write(values)));
   } else if (grant.has_value()) {
-    admitted = builder_.CreateAnd(
-        memory_admitted_,
-        builder_.CreateAnd(builder_.CreateICmpUGE(values[instruction_remaining_value],
-                                                  builder_.getInt64(grant->instructions)),
-                           builder_.CreateICmpUGE(values[cycle_remaining_value],
-                                                  builder_.getInt64(grant->cycles))));
+    admitted = unit_admitted(values, *grant);
+  }
+  if (loop_address_writes_ && admitted != builder_.getFalse()) {
+    admitted = builder_.CreateAnd(admitted, builder_.CreateIsNull(load(32, loop_retarget_slot)));
   }
   auto hot = values;
   // A fixed-cost loop grant proves that no incoming DAG load is pending.
@@ -5358,13 +7794,14 @@ void Lowering::emit_instruction(std::size_t i,
   jump(fast_[i], values);
   builder_.SetInsertPoint(fast_[i].block);
   values = fast_[i].values();
+  guard_deferred_loop(values, op, false);
+  guard_fifo(values, op, false);
   auto *lanes = branch_lanes(values, op, false);
-  auto pipeline =
-      PipelineEffects{.stall = pipeline_stall(values, op), .tag = loaded_tag(values, op)};
+  auto pipeline = begin_pipeline(values, op, lanes, false);
   auto *old_status = values[status_value];
   if (branch(op)) { delayed_slot(values, op, false, old_status); }
   check_loop_end(values, op, false);
-  instruction(values, op, false);
+  instruction(values, op, false, pipeline.stall);
   // Admitted memory accesses have no resumable exit inside this block.
   if (dead_status) { values[status_value] = old_status; }
   if (!branch(op)) {
@@ -5393,12 +7830,14 @@ void Lowering::emit_instruction(std::size_t i,
   builder_.SetInsertPoint(bound);
   exit(values, builder_.getInt32(op.address), NativeExit::bound);
   builder_.SetInsertPoint(execute);
+  guard_deferred_loop(values, op, true);
+  guard_fifo(values, op, true);
   if (branch(op)) { delayed_slot(values, op, true, values[status_value]); }
   check_loop_end(values, op, true);
   lanes = branch_lanes(values, op, true);
-  pipeline = {.stall = pipeline_stall(values, op), .tag = loaded_tag(values, op)};
+  pipeline = begin_pipeline(values, op, lanes, true);
   old_status = values[status_value];
-  instruction(values, op, true);
+  instruction(values, op, true, pipeline.stall);
   if (!branch(op)) {
     retire_pipeline(values, pipeline);
     delayed_slot(values, op, true, old_status);
@@ -5420,7 +7859,7 @@ void Lowering::plan_code_writes() {
   if (!code_storage_known_) { return; }
   for (std::size_t i = 0; i < variant_.layout.regions.size(); ++i) {
     const auto &region = variant_.layout.regions[i];
-    if (region.view == MemoryView::instruction || !region.initialized || !region.writable ||
+    if (is_instruction_view(region.view) || !region.initialized || !region.writable ||
         region.count == 0 || host_protected(region)) {
       continue;
     }
@@ -5428,12 +7867,43 @@ void Lowering::plan_code_writes() {
   }
 }
 
+void Lowering::build_instruction_nodes() {
+  for (std::size_t i = 0; i < instructions_.size(); ++i) {
+    const auto &op = instructions_[i];
+    addresses_.emplace(op.address, i);
+    if (writes_flags(op) || writes_mode(op) || writes_lirptl_mask(op)) {
+      timed_control_writes_.insert(op.address);
+    }
+    if (flush_cache(op)) { timed_control_writes_.insert(op.address); }
+    unsigned control{};
+    if (writes_interrupt_bits(op)) {
+      control = system_bit_register(op);
+    } else if (op.type == immediate_move_type) {
+      control = loaded_register(op);
+    }
+    if (control == interrupt_mask_ureg || control == interrupt_latch_ureg) {
+      timed_control_writes_.insert(op.address);
+      interrupt_latch_written_ |= control == interrupt_latch_ureg;
+    }
+    admission_.push_back(node("admit." + std::to_string(i)));
+    fast_entry_.push_back(node("grant.body." + std::to_string(i)));
+    fast_.push_back(node("body." + std::to_string(i)));
+    partial_.push_back(node("cold.prefix." + std::to_string(i)));
+  }
+}
+
 void Lowering::emit() {
   runtime_io_ = std::ranges::any_of(variant_.layout.regions, callback_region);
   plan_code_writes();
-  has_plain_loop_returns_ = std::ranges::any_of(reentry_calls_, [](const auto &site) {
-    return (loop_return_payload(site.first, site.second) & return_loop_fetch) != 0;
-  });
+  for (const auto &[pc, shape] : reentry_calls_) {
+    if (shape.delayed_call) {
+      delayed_short_returns_.insert((pc + delay_slot_count + 1) & maximum_pc);
+    }
+  }
+  has_plain_loop_returns_ =
+      !delayed_short_returns_.empty() || std::ranges::any_of(reentry_calls_, [](const auto &site) {
+        return (loop_return_payload(site.first, site.second) & return_loop_fetch) != 0;
+      });
   has_loop_sample_returns_ =
       has_plain_loop_returns_ || std::ranges::any_of(reentry_calls_, [](const auto &site) {
         return (loop_return_payload(site.first, site.second) & return_loop_condition) != 0;
@@ -5453,6 +7923,8 @@ void Lowering::emit() {
     return fixed_multiplier(op.compute) || fixed_multifunction(op.compute) ||
            op.compute.kind == ComputeKind::mr_transfer;
   });
+  uses_fifo_ =
+      std::ranges::any_of(instructions_, [](const auto &op) { return shift::fifo(op.compute); });
   auto *entry = llvm::BasicBlock::Create(module_.getContext(), "entry", function_);
   builder_.SetInsertPoint(entry);
   load_indices();
@@ -5460,21 +7932,17 @@ void Lowering::emit() {
   llvm::IRBuilder<> exit_builder(exit_.block);
   exit_pc_ = exit_builder.CreatePHI(builder_.getInt32Ty(), 2);
   exit_reason_ = exit_builder.CreatePHI(builder_.getInt64Ty(), 2);
-  for (std::size_t i = 0; i < instructions_.size(); ++i) {
-    const auto &op = instructions_[i];
-    addresses_.emplace(op.address, i);
-    if (op.type == immediate_move_type && loaded_register(op) == interrupt_mask_ureg) {
-      interrupt_mask_writes_.insert(op.address);
-    }
-    admission_.push_back(node("admit." + std::to_string(i)));
-    fast_entry_.push_back(node("grant.body." + std::to_string(i)));
-    fast_.push_back(node("body." + std::to_string(i)));
-    partial_.push_back(node("cold.prefix." + std::to_string(i)));
-  }
+  build_instruction_nodes();
   plan_hardware_loops(loop_shapes_);
   plan_hardware_grants(loop_shapes_);
-  stack_written_ = !short_bodies_.empty() || !loop_setups_.empty() || !hardware_ends_.empty() ||
-                   !loop_fetches_.empty() || !loop_tests_.empty() || !jump_refills_.empty() ||
+  if (loop_address_writes_) {
+    retarget_dispatch_ = node("edited.loop.dispatch");
+    llvm::IRBuilder<> dispatch_builder(retarget_dispatch_.block);
+    retarget_start_ = dispatch_builder.CreatePHI(builder_.getInt32Ty(), 2);
+  }
+  stack_written_ = loop_address_writes_ || stack_pointer_effects_ || !short_bodies_.empty() ||
+                   !loop_setups_.empty() || !hardware_ends_.empty() || !loop_fetches_.empty() ||
+                   !loop_tests_.empty() || !jump_refills_.empty() ||
                    std::ranges::any_of(instructions_, [this](const auto &op) {
                      return op.type == return_branch_type || call_branch_instruction(op) ||
                             loop_return_at(op.address, reentry_calls_) != nullptr;
@@ -5493,6 +7961,7 @@ void Lowering::emit() {
   initial[status_value] = function_->getArg(unit_status);
   initial[sticky_value] = function_->getArg(unit_sticky);
   load_accumulators(initial);
+  load_fifo(initial);
   initial[instruction_remaining_value] = function_->getArg(unit_instructions);
   initial[cycle_remaining_value] = function_->getArg(unit_cycles);
   initial[cycle_overrun_value] = function_->getArg(unit_cycle_overrun);
@@ -5500,10 +7969,10 @@ void Lowering::emit() {
   initial[loop_grant_value] = builder_.getInt64(0);
   initial[loop_remaining_value] = builder_.getInt64(0);
   initial[tail_value] = builder_.getFalse();
+  initial[astat_written_value] = builder_.getFalse();
   auto *pipeline = function_->getArg(unit_pipeline);
-  initial[hazard_value] = builder_.CreateICmpNE(builder_.CreateAnd(pipeline, builder_.getInt32(1)),
-                                                builder_.getInt32(0));
-  initial[dag_history_value] = builder_.CreateLShr(pipeline, builder_.getInt32(1));
+  initial[hazard_value] = builder_.CreateTrunc(pipeline, builder_.getIntNTy(hazard_bits));
+  initial[dag_history_value] = builder_.CreateLShr(pipeline, builder_.getInt32(hazard_bits));
   initial[extra_cycles_value] = builder_.getInt64(0);
   initial[pc_stack_depth_value] = builder_.getInt32(0);
   initial[interrupt_latch_value] = builder_.getInt32(0);
@@ -5514,7 +7983,7 @@ void Lowering::emit() {
     initial[pc_stack_depth_value] =
         builder_.CreateZExt(load(8, stack_depth_slot), builder_.getInt32Ty());
   }
-  if (stack_written_ || dag_status_written_) {
+  if (stack_written_ || interrupt_latch_written_) {
     initial[interrupt_latch_value] = load(32, interrupt_latch_slot);
   }
   auto *pc = function_->getArg(unit_pc);
@@ -5541,6 +8010,7 @@ void Lowering::emit() {
     emit_instruction(i, grants[i], dead_status[i]);
   }
   builder_.SetCurrentDebugLocation({});
+  if (loop_address_writes_) { emit_retargeted_dispatch(); }
   emit_exit();
 }
 
@@ -5603,23 +8073,34 @@ std::uint32_t compute_context(const Compute &compute, ExecutionMode mode) {
 
 std::uint32_t instruction_context(const Instruction &instruction, ExecutionMode mode) {
   std::uint32_t mask = low_bank_mode | compute_context(instruction.compute, mode);
-  if (instruction.type == index_modify_type) {
+  if (modifies_index(instruction)) {
     const auto modify = index_modify(instruction);
     mask |= dag_bank_mode(modify.source) | dag_bank_mode(modify.destination);
     if ((modify.source & 7) == 7) { mask |= circular_mode; }
+    if (instruction.type == register_modify_type) {
+      mask |= dag_bank_mode(modify.modifier) | simd_mode | saturation_mode;
+    }
   }
   for (const auto &move : memory_moves(instruction)) {
-    mask |= dag_bank_mode(move.index) | simd_mode | broadcast_mode(move);
-    mask |= move.reg < 8 ? low_bank_mode : high_bank_mode;
-    if (instruction.type == parallel_memory_type) {
-      mask |= dag_bank_mode(move.modifier) | circular_mode | reverse_mode(move.index);
+    mask |= simd_mode | broadcast_mode(move);
+    if (move.addressing != MemoryAddressing::absolute) { mask |= dag_bank_mode(move.index); }
+    if (dag_register(move.reg)) {
+      mask |= dag_bank_mode(move.reg & 15);
+    } else if (data_register(move.reg) && !move.immediate.has_value()) {
+      mask |= (move.reg & 15) < 8 ? low_bank_mode : high_bank_mode;
+    }
+    if (move.modifier) { mask |= dag_bank_mode(*move.modifier); }
+    if (move.addressing == MemoryAddressing::postmodified) {
+      mask |= circular_mode | reverse_mode(move.index);
     }
   }
   if (instruction.type == register_move_type || instruction.type == immediate_move_type ||
-      register_count(instruction)) {
+      instruction.type == system_bit_type || register_count(instruction)) {
     mask |= register_context(instruction);
   }
-  if (branch(instruction)) { mask |= simd_mode | saturation_mode; }
+  if (branch(instruction) || conditional_memory(instruction)) {
+    mask |= simd_mode | saturation_mode;
+  }
   if (indirect_branch(instruction)) {
     mask |= dag_bank_mode(branch_index(instruction)) | dag_bank_mode(branch_modifier(instruction));
   }
@@ -5657,6 +8138,18 @@ std::uint32_t context_mask(const std::vector<Instruction> &instructions,
   return mask;
 }
 
+std::vector<std::uint32_t> native_contexts(std::uint32_t mask,
+                                           std::optional<std::uint32_t> selected) {
+  if (selected) { return {*selected & mask}; }
+  std::vector<std::uint32_t> contexts{0};
+  for (std::uint32_t bit = 1; bit != 0; bit <<= 1) {
+    if ((mask & bit) == 0) { continue; }
+    const auto count = contexts.size();
+    for (std::size_t i = 0; i < count; ++i) { contexts.push_back(contexts[i] | bit); }
+  }
+  return contexts;
+}
+
 bool complementary_jumps(const Instruction &first, const Instruction &second) {
   constexpr auto complement_bit = 16;
   return delayed(second) && !call_branch_instruction(first) && !call_branch_instruction(second) &&
@@ -5682,6 +8175,12 @@ void validate_delay_slots(const InstructionMap &code, std::string_view identity)
       if (loop_setup(instruction)) {
         reject(instruction, identity, FaultReason::unsupported_instruction, "DO in a delay slot");
       }
+      if (flush_cache(instruction)) {
+        reject(instruction,
+               identity,
+               FaultReason::unsupported_instruction,
+               "FLUSH CACHE in a delay slot is not lowered");
+      }
       if (branch(instruction) && (i != 1 || !complementary_jumps(op, instruction))) {
         reject(instruction, identity, FaultReason::invalid_encoding, "branch in a delay slot");
       }
@@ -5694,12 +8193,17 @@ void validate_loop_call(LoopPlan &plan,
                         const Instruction &op,
                         std::string_view identity) {
   const bool short_site = shape.length >= 2;
-  if ((shape.short_body() && !short_site) || !call_branch_instruction(op) || delayed(op)) {
+  const bool delayed_header = delayed(op) && shape.counted() &&
+                              shape.length == loop_fetch_distance && op.address == shape.start;
+  if ((shape.short_body() && !short_site) || !call_branch_instruction(op) ||
+      (delayed(op) && !delayed_header)) {
     reject(op, identity, FaultReason::unsupported_instruction, "branch near the DO endpoint");
   }
   shape.has_reentry = true;
-  const auto [site, inserted] = plan.reentry_calls.try_emplace(op.address, shape);
-  if (!inserted && shape.length < site->second.length) { site->second = shape; }
+  auto site_shape = shape;
+  site_shape.delayed_call = delayed_header;
+  const auto [site, inserted] = plan.reentry_calls.try_emplace(op.address, site_shape);
+  if (!inserted && shape.length < site->second.length) { site->second = site_shape; }
 }
 
 void plan_enclosing_call_returns(LoopPlan &plan) {
@@ -5752,18 +8256,50 @@ void validate_nested_loop(const InstructionMap &code,
   }
 }
 
+void validate_loop_counter_sample(const Instruction &op,
+                                  const LoopShape &shape,
+                                  unsigned remaining,
+                                  std::string_view identity) {
+  if (shape.counted() && remaining == loop_fetch_distance &&
+      loaded_register(op) == curlcntr_register && memory_moves(op).count != 0) {
+    reject(op,
+           identity,
+           FaultReason::unsupported_instruction,
+           "memory write to CURLCNTR at a counted DO fetch sample");
+  }
+}
+
+void validate_visa_loop_word(const Instruction &setup,
+                             const Instruction &body,
+                             std::string_view identity) {
+  if (setup.instruction_set == InstructionSet::visa &&
+      (body.instruction_set != InstructionSet::visa || body.bits != full_instruction_bits ||
+       branch(body) || loop_setup(body))) {
+    reject(body,
+           identity,
+           FaultReason::unsupported_instruction,
+           "VISA single-word DO requires a sequential uncompressed body");
+  }
+}
+
 void validate_loop_body(const InstructionMap &code,
                         const Instruction &setup,
                         LoopPlan &plan,
                         std::string_view identity) {
   auto shape = loop_shape(setup);
+  if (shape.deferred()) {
+    plan.deferred = true;
+    return;
+  }
   for (unsigned offset = 1; offset <= shape.length; ++offset) {
     const auto assigned = code.find(next_pc(setup, offset));
     if (assigned == code.end()) {
       reject(setup, identity, FaultReason::undeclared_entry, "DO body has an undeclared word");
     }
     const auto &op = *assigned->second;
+    validate_visa_loop_word(setup, op, identity);
     const auto remaining = shape.length - offset;
+    validate_loop_counter_sample(op, shape, remaining, identity);
     if (!shape.short_body() && jump_instruction(op) &&
         (indirect_branch(op) ||
          ((shape.end - branch_target(op)) & maximum_pc) < loop_fetch_distance)) {
@@ -5815,6 +8351,13 @@ void validate_loop_aborts(const InstructionMap &code, LoopPlan &plan, std::strin
 void validate_not_lce(const InstructionMap &code, LoopPlan &plan, std::string_view identity) {
   for (const auto &[pc, op] : code) {
     if (!observes_not_lce(*op)) { continue; }
+    const auto previous = code.find((pc - 1) & maximum_pc);
+    if (previous != code.end() && loaded_register(*previous->second) == curlcntr_register) {
+      reject(*op,
+             identity,
+             FaultReason::unsupported_instruction,
+             "IF NOT LCE immediately after a CURLCNTR write");
+    }
     const LoopShape *owner = nullptr;
     for (const auto &[end, shape] : plan.shapes) {
       if (shape.contains(pc) && (owner == nullptr || shape.length < owner->length)) {
@@ -5901,6 +8444,35 @@ LoopPlan validate_loop_bodies(const InstructionMap &code, std::string_view ident
   validate_not_lce(code, plan, identity);
   plan_counted_tails(plan);
   return plan;
+}
+
+void add_deferred_loop(const CodeVariant &variant,
+                       const InstructionMap &code,
+                       LoopPlan &plan,
+                       std::string_view identity) {
+  const auto &loop = variant.deferred_loop;
+  if (!loop) { return; }
+  const auto start = loop->start;
+  const auto end = start + 1;
+  const auto condition = loop->condition & 15U;
+  if (start >= maximum_pc || loop->condition > true_condition || condition == 15 ||
+      (condition >= 9 && condition <= 12) ||
+      std::ranges::find(variant.entries, start) == variant.entries.end() || !code.contains(start) ||
+      !code.contains(end) || !plan.shapes.empty() || plan.deferred) {
+    refuse(FaultReason::invalid_image, identity, variant.id, start, "invalid deferred DO body");
+  }
+  for (const auto address : {start, end}) {
+    const auto &op = *code.at(address);
+    if (branch(op) || idle(op) || flush_cache(op) || loop_setup(op) || writes_stack_pointer(op)) {
+      reject(op, identity, FaultReason::unsupported_instruction, "control in deferred DO body");
+    }
+  }
+  plan.shapes.emplace(end,
+                      LoopShape{.start = start,
+                                .end = end,
+                                .length = 2,
+                                .term = loop->condition,
+                                .program_store_before_fetch = loop->program_store_before_fetch});
 }
 
 bool has_sequential_successor(const Instruction &op) {
@@ -6065,7 +8637,9 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
     validate_memory_layout(variant, result->identity);
     const auto &code = variant_code[variant.id];
     validate_delay_slots(code, result->identity);
-    variant_loops.emplace(variant.id, validate_loop_bodies(code, result->identity));
+    auto plan = validate_loop_bodies(code, result->identity);
+    add_deferred_loop(variant, code, plan, result->identity);
+    variant_loops.emplace(variant.id, std::move(plan));
   }
   result->loop_handoffs = loop_handoffs(image, variant_code, variant_loops);
   for (const auto &variant : image.variants) {
@@ -6078,13 +8652,7 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
           connected_code(code, plan.shapes, entry, entry_context(*result, variant, entry));
       collect_continuations(continuations, connected, variant, plan.reentry_calls, entry);
       const auto mask = context_mask(connected, plan, options.mode);
-      std::vector<std::uint32_t> contexts{0};
-      for (std::uint32_t bit = 1; bit != 0; bit <<= 1) {
-        if ((mask & bit) == 0) { continue; }
-        const auto count = contexts.size();
-        for (std::size_t i = 0; i < count; ++i) { contexts.push_back(contexts[i] | bit); }
-      }
-      for (const auto value : contexts) {
+      for (const auto value : native_contexts(mask, options.mode1_context)) {
         const auto symbol = "sharc_" + result->identity + "_v" + std::to_string(variant.id) + "_e" +
                             std::to_string(entry) + "_m" + std::to_string(value);
         NativeUnit unit{.variant = variant.id,
@@ -6099,6 +8667,13 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
   }
   const NativeAbi abi(module, result->units, continuations);
   const auto linked_io = declare_io_callbacks(module, *result);
+  const PipelineWrites pipeline_writes{
+      .pointer = std::ranges::any_of(instructions, writes_stack_pointer),
+      .loop_counter = std::ranges::any_of(
+          instructions,
+          [](const Instruction &op) { return loaded_register(op) == curlcntr_register; }),
+      .loop_address = std::ranges::any_of(instructions, edits_loop_address),
+      .mode = std::ranges::any_of(instructions, writes_mode)};
   for (const auto &unit : result->units) {
     const auto variant = std::ranges::find(image.variants, unit.variant, &CodeVariant::id);
     const auto &plan = variant_loops.at(unit.variant);
@@ -6116,7 +8691,8 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
                        unit.entry,
                        entry_context(*result, *variant, unit.entry)),
         unit,
-        plan)
+        plan,
+        pipeline_writes)
         .emit();
   }
   finalize_debug(module, debug);

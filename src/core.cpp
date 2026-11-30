@@ -85,6 +85,20 @@ std::vector<FaultAccess> fault_accesses(std::span<const detail::Instruction> dec
   }
   return accesses;
 }
+
+std::vector<AbsoluteDataAccess> absolute_dm_operands(std::span<const detail::Instruction> decoded) {
+  std::vector<AbsoluteDataAccess> accesses;
+  for (const auto &op : decoded) {
+    if (op.type != detail::absolute_memory_type) { continue; }
+    const auto move = detail::memory_move(op);
+    if (move.space != MemorySpace::data || move.force_long) { continue; }
+    accesses.push_back({.variant = op.variant,
+                        .pc = op.address,
+                        .address = move.address_operand,
+                        .write = move.write});
+  }
+  return accesses;
+}
 } // namespace
 
 struct NativeImage::Impl {
@@ -95,6 +109,7 @@ struct NativeImage::Impl {
   std::vector<NativeSymbols::TextRange> text_ranges;
   std::vector<NativeSymbols::Site> sites;
   std::vector<FaultAccess> accesses;
+  std::vector<AbsoluteDataAccess> absolute_data;
 };
 
 std::span<const std::byte> SemanticImage::bitcode() const noexcept {
@@ -118,6 +133,11 @@ std::vector<std::byte> SemanticImage::artifact() const {
 PreparationReport NativeImage::report() const {
   if (!impl_) { unavailable("empty native image"); }
   return impl_->report;
+}
+
+std::span<const AbsoluteDataAccess> NativeImage::absolute_data_accesses() const noexcept {
+  if (!impl_) { return {}; }
+  return impl_->absolute_data;
 }
 
 namespace {
@@ -190,6 +210,7 @@ std::optional<std::uint64_t> declared_isa_word(const CodeVariant &variant, std::
 
 struct LoopPipeline {
   std::array<std::uint32_t, detail::loop_stack_capacity> frames{};
+  std::uint32_t retarget{};
   std::uint64_t refill{};
   std::array<std::uint64_t, detail::loop_stack_capacity> counted_tails{};
   std::uint64_t short_counted_tail{};
@@ -210,10 +231,32 @@ struct LoopPipeline {
            std::ranges::any_of(calls, [](auto call) { return call != 0; });
   }
 
-  [[nodiscard]] bool blocks_interrupt_at_setup(const Registers &registers) const noexcept {
+  [[nodiscard]] bool at_deferred_arithmetic_start(const Registers &registers) const noexcept {
+    const auto depth = registers.loop_address_depth;
+    if (depth == 0) { return false; }
+    const auto frame = frames[depth - 1];
+    if ((frame & detail::loop_frame_deferred) == 0) { return false; }
+    const auto pc_slot = frame & detail::loop_pc_index_mask;
+    constexpr auto end_and_type = detail::maximum_pc | (7U << 29);
+    return pc_slot + 1 == registers.pc_stack_pointer &&
+           registers.pc_stack[pc_slot] == registers.pc &&
+           (registers.loop_address_stack[depth - 1] & end_and_type) == registers.pc + 1;
+  }
+
+  void enter_deferred_arithmetic(const Registers &registers) noexcept {
+    frames[registers.loop_address_depth - 1] &= ~detail::loop_frame_deferred;
+    short_loop = {};
+    short_loop[detail::short_remaining] = detail::short_unbounded;
+    short_loop[detail::short_descriptor] = registers.pc + 1;
+  }
+
+  [[nodiscard]] bool blocks_interrupt_at_setup(const Registers &registers,
+                                               bool p1i_at_deferred_start) const noexcept {
     const auto descriptor = short_loop[detail::short_descriptor];
     const auto depth = registers.loop_address_depth;
-    if ((descriptor & detail::short_startup) == 0 || depth == 0) { return false; }
+    if (depth == 0) { return false; }
+    if ((frames[depth - 1] & detail::loop_frame_deferred) != 0) { return !p1i_at_deferred_start; }
+    if ((descriptor & detail::short_startup) == 0) { return false; }
     const auto address = registers.loop_address_stack[depth - 1];
     constexpr unsigned termination_shift = 24;
     constexpr unsigned termination_mask = 31;
@@ -235,7 +278,8 @@ struct LoopPipeline {
       if ((frame & detail::loop_repeat_scheduled) == 0) { continue; }
       const auto pc_slot = frame & detail::loop_pc_index_mask;
       if (pc_slot + 1 != registers.pc_stack_pointer) { continue; }
-      const auto end = registers.loop_address_stack[depth - 1] & detail::maximum_pc;
+      const auto end =
+          (retarget != 0 ? retarget : registers.loop_address_stack[depth - 1]) & detail::maximum_pc;
       const auto distance = (end - pc) & detail::maximum_pc;
       if (distance >= detail::loop_fetch_distance) { continue; }
       const auto start = registers.pc_stack[pc_slot];
@@ -293,8 +337,16 @@ constexpr std::uint32_t pc_stack_empty = 1U << 22;
 constexpr std::uint32_t status_stack_empty = 1U << 24;
 constexpr std::uint32_t timer_enable = 1U << 5;
 constexpr unsigned vector_refill_cycles = 4;
-constexpr unsigned lirptl_enable_shift = 10;
-constexpr unsigned lirptl_pointer_shift = 20;
+
+std::uint8_t pc_depth_after_pending_write(const Registers &registers,
+                                          std::uint32_t pipeline) noexcept {
+  if ((pipeline & detail::pending_pc_stack_mask) == 0) { return registers.pc_stack_pointer; }
+  return static_cast<std::uint8_t>((pipeline >> detail::pending_pc_stack_shift) &
+                                   detail::pc_stack_pointer_mask);
+}
+
+constexpr unsigned reserved_interrupt_source = 7;
+constexpr std::uint8_t p1i_source = 12;
 
 struct InterruptLine {
   std::uint32_t latch, enable, active;
@@ -302,6 +354,10 @@ struct InterruptLine {
 
   [[nodiscard]] bool enabled(const Registers &registers, std::uint32_t imask) const noexcept {
     return ((extended ? registers.lirptl : imask) & enable) != 0;
+  }
+
+  [[nodiscard]] bool latched(const Registers &registers, std::uint32_t irptl) const noexcept {
+    return ((extended ? registers.lirptl : irptl) & latch) != 0;
   }
 
   [[nodiscard]] bool in_service(const Registers &registers) const noexcept {
@@ -330,8 +386,8 @@ InterruptLine interrupt_line(unsigned source) noexcept {
     const auto index = source < p14 ? source - p6 : (p14 - p6) + (source - p17);
     const auto bit = 1U << index;
     return {.latch = bit,
-            .enable = bit << lirptl_enable_shift,
-            .active = bit << lirptl_pointer_shift,
+            .enable = bit << detail::lirptl_enable_shift,
+            .active = bit << detail::lirptl_pointer_shift,
             .extended = true};
   }
   const auto skipped = (source >= p14 ? p14 - p6 : 0U) + (source >= cb7 ? cb7 - p17 : 0U);
@@ -340,9 +396,9 @@ InterruptLine interrupt_line(unsigned source) noexcept {
 }
 
 void clear_in_service_latches(Registers &registers) noexcept {
-  constexpr std::uint32_t extended_latch_mask = (1U << lirptl_enable_shift) - 1;
   registers.irptl &= ~registers.imaskp;
-  registers.lirptl &= ~((registers.lirptl >> lirptl_pointer_shift) & extended_latch_mask);
+  registers.lirptl &=
+      ~((registers.lirptl >> detail::lirptl_pointer_shift) & detail::lirptl_latch_mask);
 }
 
 bool saves_interrupt_status(unsigned source) noexcept {
@@ -360,10 +416,32 @@ struct InterruptFrame {
   std::uint8_t source{}, pc_depth{};
 };
 
-struct InterruptMaskEffect {
+struct RegisterEffect {
   std::uint64_t deadline{};
   std::uint32_t previous{};
+
+  [[nodiscard]] std::uint32_t value(std::uint64_t cycle, std::uint32_t current) const noexcept {
+    return cycle < deadline ? previous : current;
+  }
+
+  void clear_if(bool replaced) noexcept {
+    if (replaced) { *this = {}; }
+  }
 };
+
+struct CacheControl {
+  std::uint64_t invalidate_at{};
+  std::uint8_t forbid_program_access{};
+  bool may_contain_entries{};
+
+  [[nodiscard]] bool needs_step(std::uint64_t now) const {
+    return forbid_program_access != 0 || invalidate_at > now;
+  }
+};
+
+std::uint32_t flag_drivers(const Registers &registers) noexcept {
+  return (registers.flags & detail::flag_direction_mask) | registers.flag_latches;
+}
 } // namespace
 
 struct Core::Impl {
@@ -383,6 +461,8 @@ struct Core::Impl {
       }
       pointers[detail::astat_slot + lane] = &state.registers.pe[lane].astat;
       pointers[detail::stky_slot + lane] = &state.registers.pe[lane].stky;
+      pointers[detail::fifo_slot + lane] = &state.registers.pe[lane].bit_fifo;
+      pointers[detail::fifo_pointer_slot + lane] = &state.registers.pe[lane].bit_fifo_write_pointer;
     }
     pointers[detail::pc_slot] = &state.registers.pc;
     pointers[detail::faddr_slot] = &state.registers.faddr;
@@ -399,6 +479,7 @@ struct Core::Impl {
     pointers[detail::loop_counter_depth_slot] = &state.registers.loop_counter_depth;
     pointers[detail::lcntr_slot] = &state.registers.lcntr;
     pointers[detail::loop_frames_slot] = loops.frames.data();
+    pointers[detail::loop_retarget_slot] = &loops.retarget;
     pointers[detail::loop_refill_slot] = &loops.refill;
     pointers[detail::short_loop_slot] = loops.short_loop.data();
     pointers[detail::loop_call_slot] = loops.calls.data();
@@ -410,13 +491,32 @@ struct Core::Impl {
     pointers[detail::short_parent_tail_slot] = &loops.short_parent_tail;
     pointers[detail::suspended_call_state_slot] = loops.suspended_calls.data();
     pointers[detail::interrupt_latch_slot] = &state.registers.irptl;
+    pointers[detail::mode2_slot] = &state.registers.mode2;
+    pointers[detail::mode_mask_slot] = &state.registers.mmask;
+    pointers[detail::flags_slot] = &state.registers.flags;
+    pointers[detail::interrupt_mask_slot] = &state.registers.imask;
+    pointers[detail::interrupt_mask_pointer_slot] = &state.registers.imaskp;
+    pointers[detail::extended_interrupt_slot] = &state.registers.lirptl;
+    pointers[detail::astat_effect_slot] = &astat_effect;
+    pointers[detail::px_slot] = &state.registers.px;
+    for (std::size_t reg = 0; reg < state.registers.ustat.size(); ++reg) {
+      pointers[detail::ustat_slot + reg] = &state.registers.ustat[reg];
+    }
     pointers[detail::interrupt_frame_slot] = &interrupt_frame_guard;
     pointers[detail::status_depth_slot] = &state.registers.status_depth;
     pointers[detail::progress_cycle_slot] = &state.progress.base_cycles;
     pointers[detail::interrupt_deadline_slot] = &loops.interrupt_deadline;
-    pointers[detail::interrupt_mask_slot] = &state.registers.imask;
     pointers[detail::previous_interrupt_mask_slot] = &interrupt_mask_effect.previous;
     pointers[detail::interrupt_mask_effect_slot] = &interrupt_mask_effect.deadline;
+    pointers[detail::previous_interrupt_latch_slot] = &interrupt_latch_effect.previous;
+    pointers[detail::interrupt_latch_effect_slot] = &interrupt_latch_effect.deadline;
+    pointers[detail::flag_latch_slot] = &state.registers.flag_latches;
+    pointers[detail::previous_flag_output_slot] = &flag_effect.previous;
+    pointers[detail::flag_effect_slot] = &flag_effect.deadline;
+    pointers[detail::previous_interrupt_mode_slot] = &interrupt_mode_effect.previous;
+    pointers[detail::interrupt_mode_effect_slot] = &interrupt_mode_effect.deadline;
+    pointers[detail::lirptl_mask_effect_slot] = &lirptl_mask_effect;
+    pointers[detail::cache_follower_slot] = &cache.forbid_program_access;
     pointers[detail::io_slot] = &memory.io;
     pointers[detail::owner_events_slot] = &owner_events;
     pointers[detail::code_owner_slot] = this;
@@ -446,6 +546,7 @@ struct Core::Impl {
   void clear_continuation() noexcept {
     resume.reset();
     pipeline_history = 0;
+    astat_effect = 0;
     delayed_target = 0;
     loops = {};
   }
@@ -464,34 +565,77 @@ struct Core::Impl {
     return {.progress = {}, .execution = state.execution, .has_fault = true, .fault = state.fault};
   }
 
+  RunResult encoded_failure(const detail::ControlWords &control, const char *message) {
+    auto result = fail(FaultReason::unsupported_feature, message);
+    result.fault.instruction = control[detail::fault_instruction];
+    result.fault.instruction_bits =
+        static_cast<std::uint8_t>(control[detail::fault_instruction_bits]);
+    state.fault = result.fault;
+    return result;
+  }
+
   std::optional<RunResult> native_failure(const detail::ControlWords &control, Progress progress) {
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
     RunResult result;
     switch (reason) {
       case detail::NativeExit::unsupported_memory:
+      case detail::NativeExit::unsupported_memory_width:
       case detail::NativeExit::access_fault:
-      case detail::NativeExit::code_alias:
+      case detail::NativeExit::code_alias: {
+        const char *message = ": access denied or no prepared data binding";
+        if (reason == detail::NativeExit::code_alias) {
+          message = ": store may alias prepared instruction storage";
+        } else if (reason == detail::NativeExit::unsupported_memory_width) {
+          message = ": combined PX requires a short, packed 48-bit or long-word access";
+        }
         result = fail(reason == detail::NativeExit::access_fault ? FaultReason::access_fault
                                                                  : FaultReason::unsupported_feature,
                       "memory space " + std::to_string(control[detail::memory_space]) +
-                          ", address " + std::to_string(control[detail::memory_address]) +
-                          (reason == detail::NativeExit::code_alias
-                               ? ": store may alias prepared instruction storage"
-                               : ": access denied or no prepared data binding"));
+                          ", address " + std::to_string(control[detail::memory_address]) + message);
         result.fault.instruction = control[detail::fault_instruction];
         result.fault.instruction_bits = detail::full_instruction_bits;
         state.fault = result.fault;
         break;
+      }
       case detail::NativeExit::unsupported_stack:
         result = fail(FaultReason::unsupported_feature,
                       "PC stack underflow, overflow or tagged continuation is not implemented");
         break;
-      case detail::NativeExit::unsupported_loop_stack:
-        result = fail(FaultReason::unsupported_feature, "invalid or exhausted hardware loop stack");
+      case detail::NativeExit::unsupported_pc_stack_write:
+      case detail::NativeExit::unsupported_pc_stack_pointer_write:
+        result = fail(FaultReason::unsupported_feature,
+                      reason == detail::NativeExit::unsupported_pc_stack_write
+                          ? "PCSTK write to a sequencer-owned frame"
+                          : "PCSTKP write while the sequencer owns stack frames");
         result.fault.instruction = control[detail::fault_instruction];
         result.fault.instruction_bits = detail::full_instruction_bits;
         state.fault = result.fault;
         break;
+      case detail::NativeExit::unsupported_loop_stack:
+      case detail::NativeExit::unsupported_deferred_loop:
+        result = fail(FaultReason::unsupported_feature,
+                      reason == detail::NativeExit::unsupported_deferred_loop
+                          ? "branch or endpoint fetch with a deferred arithmetic DO"
+                          : "invalid or exhausted hardware loop stack");
+        result.fault.instruction = control[detail::fault_instruction];
+        result.fault.instruction_bits = detail::full_instruction_bits;
+        state.fault = result.fault;
+        break;
+      case detail::NativeExit::unsupported_loop_counter_write:
+      case detail::NativeExit::unsupported_pm_loop_counter_write:
+      case detail::NativeExit::unsupported_loop_address_write: {
+        const char *message = "unsupported LADDR edit or event in an edited DO frame";
+        if (reason == detail::NativeExit::unsupported_loop_counter_write) {
+          message = "CURLCNTR write to a buffered counted DO";
+        } else if (reason == detail::NativeExit::unsupported_pm_loop_counter_write) {
+          message = "PM transfer at a CURLCNTR write or its loop sample needs cache timing";
+        }
+        result = fail(FaultReason::unsupported_feature, message);
+        result.fault.instruction = control[detail::fault_instruction];
+        result.fault.instruction_bits = detail::full_instruction_bits;
+        state.fault = result.fault;
+        break;
+      }
       case detail::NativeExit::unsupported_loop_reentry:
         result = fail(FaultReason::unsupported_feature, "loop continuation requires RTS (LR)");
         result.fault.instruction = control[detail::fault_instruction];
@@ -512,8 +656,30 @@ struct Core::Impl {
         state.fault = result.fault;
         break;
       case detail::NativeExit::invalid_interrupt_return:
+        result = encoded_failure(
+            control, "RTI has no matching stack frame or uses DB with automatic status restore");
+        break;
+      case detail::NativeExit::invalid_fifo:
         result = fail(FaultReason::unsupported_feature,
-                      "RTI has no matching stack frame or uses DB with automatic status restore");
+                      "bit FIFO transfer has a prohibited length or pointer, or insufficient data "
+                      "or capacity");
+        result.fault.instruction = control[detail::fault_instruction];
+        result.fault.instruction_bits = detail::full_instruction_bits;
+        state.fault = result.fault;
+        break;
+      case detail::NativeExit::unsupported_flag_write:
+        result = encoded_failure(control, "FLAGS level write requires an output pin");
+        break;
+      case detail::NativeExit::unsupported_mode_write:
+        result = encoded_failure(
+            control, "MODE1 write needs qualified data controls and a mode-independent successor");
+        break;
+      case detail::NativeExit::unsupported_lirptl_write:
+        result = encoded_failure(control, "LIRPTL mask write overlaps interrupt activity");
+        break;
+      case detail::NativeExit::invalid_cache_follower:
+        result = fail(FaultReason::unsupported_feature,
+                      "program data access immediately after FLUSH CACHE");
         result.fault.instruction = control[detail::fault_instruction];
         result.fault.instruction_bits = detail::full_instruction_bits;
         state.fault = result.fault;
@@ -538,6 +704,16 @@ struct Core::Impl {
     return code != variants.end() ? &*code : nullptr;
   }
 
+  [[nodiscard]] std::optional<InstructionSet> instruction_set_at(std::uint32_t pc) const {
+    if (!has_visa) { return InstructionSet::isa; }
+    const auto &spans = installed_variant()->spans;
+    const auto span = std::ranges::find_if(spans, [pc](const CodeSpan &code) {
+      return pc >= code.address && pc - code.address < detail::code_extent(code);
+    });
+    if (span == spans.end()) { return std::nullopt; }
+    return span->instruction_set;
+  }
+
   [[nodiscard]] bool declared_interrupt(const InterruptRequest &request) const noexcept {
     const auto *code = installed_variant();
     return code != nullptr && std::ranges::any_of(code->interrupt_vectors, [&](const auto &entry) {
@@ -545,15 +721,44 @@ struct Core::Impl {
            });
   }
 
-  [[nodiscard]] bool entry_allowed() const {
-    if (continuing()) { return true; }
-    if (delayed_target != 0 || loops.active()) { return false; }
+  [[nodiscard]] bool has_stack_pointer_history() const noexcept {
+    constexpr auto stack_history = detail::pending_pc_stack_mask | detail::prior_pc_stack_mask;
+    return (pipeline_history & stack_history) != 0;
+  }
+
+  [[nodiscard]] bool declared_root() const {
     const auto *code = installed_variant();
     return code != nullptr &&
            (std::ranges::find(code->entries, state.registers.pc) != code->entries.end() ||
             std::ranges::any_of(code->interrupt_vectors, [&](const auto &request) {
               return request.vector == state.registers.pc;
             }));
+  }
+
+  [[nodiscard]] bool entry_allowed() const {
+    if (continuing()) { return true; }
+    return delayed_target == 0 && !loops.active() && !has_stack_pointer_history() &&
+           declared_root();
+  }
+
+  [[nodiscard]] bool can_bind_deferred(const CodeVariant &destination) const {
+    const auto &loop = destination.deferred_loop;
+    if (!loop || !installed || !continuing() || delayed_target != 0 || transfer ||
+        !interrupt_frames.empty() || state.has_fault ||
+        state.execution == ExecutionState::sleeping ||
+        state.instruction_set != InstructionSet::isa || state.registers.pc != loop->start) {
+      return false;
+    }
+    const auto &registers = state.registers;
+    if (loops.at_deferred_arithmetic_start(registers)) {
+      constexpr unsigned condition_shift = 24;
+      const auto address = registers.loop_address_stack[registers.loop_address_depth - 1];
+      return registers.loop_address_depth == 1 && loops.refill == 0 && loops.retarget == 0 &&
+             loops.short_loop[detail::short_remaining] == 0 &&
+             (address >> condition_shift) == loop->condition;
+    }
+    return installed_variant()->deferred_loop == loop &&
+           loops.short_loop[detail::short_remaining] != 0;
   }
 
   [[nodiscard]] std::optional<std::size_t> prepared_unit() const {
@@ -579,8 +784,9 @@ struct Core::Impl {
   static std::uint32_t check_code_write(const Impl &core,
                                         std::uint64_t payload,
                                         MemorySpace space,
+                                        MemoryView view,
                                         std::uint32_t address) noexcept {
-    return detail::changes_code(*core.installed_variant(), payload, space, address)
+    return detail::changes_code(*core.installed_variant(), payload, space, view, address)
                ? detail::code_write_event
                : 0U;
   }
@@ -597,11 +803,13 @@ struct Core::Impl {
     return {.progress = progress, .execution = state.execution, .has_fault = false, .fault = {}};
   }
 
-  [[nodiscard]] bool continue_after(detail::NativeExit reason);
+  [[nodiscard]] bool
+  continue_after(detail::NativeExit reason, bool cache_step = false, Progress retired = {});
   void enter_idle();
   void refresh_interrupt_frame() noexcept;
   void return_from_interrupt();
   void observe_pipeline(Progress retired);
+  void observe_cache(const detail::ControlWords &control, Progress retired);
   RunResult host_failure(Progress progress);
   bool enter(std::size_t index, detail::ControlWords &control);
 
@@ -614,10 +822,14 @@ struct Core::Impl {
   detail::NativeCall native_call;
   std::vector<detail::HostView> views;
   std::uint32_t pipeline_history{};
+  std::uint64_t astat_effect{};
   std::uint64_t delayed_target{}; // Latched PC, next slot and optional loop fetch address.
   LoopPipeline loops;
-  InterruptMaskEffect interrupt_mask_effect;
+  RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
+  std::uint64_t lirptl_mask_effect{};
+  CacheControl cache;
   std::shared_ptr<const NativeImage::Impl> installed;
+  bool has_visa{};
   std::uint32_t variant{};
   std::optional<Resume> resume;
   std::optional<PendingTransfer> transfer;
@@ -633,9 +845,12 @@ struct Snapshot::Impl {
   std::optional<Resume> resume;
   std::optional<PendingTransfer> transfer;
   std::uint32_t pipeline_history{};
+  std::uint64_t astat_effect{};
   std::uint64_t delayed_target{};
   LoopPipeline loops;
-  InterruptMaskEffect interrupt_mask_effect;
+  RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
+  std::uint64_t lirptl_mask_effect{};
+  CacheControl cache;
   std::vector<InterruptFrame> interrupt_frames;
 };
 
@@ -677,9 +892,9 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   bound->text_ranges.assign(symbols.fault_map.text_ranges.begin(),
                             symbols.fault_map.text_ranges.end());
   bound->sites.assign(symbols.fault_map.sites.begin(), symbols.fault_map.sites.end());
-  const auto decoded = bound->sites.empty() ? std::vector<detail::Instruction>{}
-                                            : detail::decode(bound->image->code, image.identity());
+  const auto decoded = detail::decode(bound->image->code, image.identity());
   validate_fault_map(*bound->image, bound->text_ranges, bound->sites, decoded);
+  bound->absolute_data = absolute_dm_operands(decoded);
   if (bound->image->options.memory_mode == CompileOptions::MemoryMode::direct) {
     if (bound->text_ranges.empty() || bound->sites.empty()) {
       detail::refuse(FaultReason::invalid_image,
@@ -755,6 +970,28 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
                    impl_->state.registers.pc,
                    "installation is outside the pending code transition");
   }
+  const auto &variants = image.impl_->image->code.variants;
+  const auto target = std::ranges::find(variants, variant, &CodeVariant::id);
+  const auto &resume = impl_->resume;
+  const bool matching_resume = resume && resume->identity == image.impl_->image->identity &&
+                               resume->variant == variant &&
+                               resume->address == impl_->state.registers.pc;
+  const auto loop = target == variants.end() ? std::nullopt : target->deferred_loop;
+  std::optional<Resume> deferred_resume;
+  if (loop && !matching_resume) {
+    const auto start = loop->start;
+    if (!impl_->can_bind_deferred(*target)) {
+      detail::refuse(FaultReason::invalid_image,
+                     image.impl_->image->identity,
+                     variant,
+                     impl_->state.registers.pc,
+                     "deferred loop image does not match the live continuation");
+    }
+    deferred_resume.emplace(Resume{.identity = image.impl_->image->identity,
+                                   .variant = variant,
+                                   .address = start,
+                                   .entry = start});
+  }
   impl_->revoke_binding();
   {
     impl_->executing = true;
@@ -769,14 +1006,21 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
     impl_->pointers.insert(impl_->pointers.end(), storage.begin(), storage.end());
     detail::validate_code_storage(*image.impl_->image, variant, impl_->memory);
     if (image.impl_->image->options.memory_mode == CompileOptions::MemoryMode::direct) {
-      const auto &variants = image.impl_->image->code.variants;
-      const auto &layout = std::ranges::find(variants, variant, &CodeVariant::id)->layout.regions;
-      impl_->views = detail::host_views(layout, storage, impl_->memory.views());
+      impl_->views = detail::host_views(target->layout.regions, storage, impl_->memory.views());
     }
   }
   impl_->installed = image.impl_;
   impl_->variant = variant;
+  impl_->has_visa = std::ranges::any_of(target->spans, [](const CodeSpan &span) {
+    return span.instruction_set == InstructionSet::visa;
+  });
   impl_->native_call.bind(image.impl_->text_ranges, impl_->views);
+  if (deferred_resume) {
+    if (impl_->loops.at_deferred_arithmetic_start(impl_->state.registers)) {
+      impl_->loops.enter_deferred_arithmetic(impl_->state.registers);
+    }
+    impl_->resume = std::move(deferred_resume);
+  }
   return image.impl_->report;
 }
 
@@ -798,35 +1042,112 @@ void Core::request_yield() noexcept {
   impl_->owner_events |= detail::owner_yield_event;
 }
 
-bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
-  constexpr unsigned first_maskable = 2;
-  constexpr unsigned reserved = 7;
+std::uint32_t Core::flag_outputs() const noexcept {
+  const auto &state = impl_->state;
+  const auto value =
+      impl_->flag_effect.value(state.progress.base_cycles, flag_drivers(state.registers));
+  return value & (detail::flag_direction_mask | (value >> 1));
+}
+
+bool Core::interrupt_latched(std::uint8_t source) const noexcept {
+  if (source == reserved_interrupt_source || source >= detail::interrupt_source_count) {
+    return false;
+  }
   const auto &state = impl_->state;
   const auto &registers = state.registers;
-  const auto &mask_effect = impl_->interrupt_mask_effect;
-  const auto imask =
-      state.progress.base_cycles < mask_effect.deadline ? mask_effect.previous : registers.imask;
-  if (impl_->executing || !impl_->installed || state.has_fault ||
-      state.instruction_set != InstructionSet::isa || (registers.mode2 & timer_enable) != 0 ||
-      impl_->delayed_target != 0 || impl_->loops.blocks_interrupt_at_setup(registers) ||
+  const auto line = interrupt_line(source);
+  const auto irptl =
+      impl_->interrupt_latch_effect.value(state.progress.base_cycles, registers.irptl);
+  return !line.in_service(registers) && line.latched(registers, irptl);
+}
+
+void Core::latch_interrupt(std::uint8_t source) {
+  impl_->stopped_owner();
+  constexpr unsigned first_maskable = 2;
+  if (source < first_maskable || source == reserved_interrupt_source ||
+      source >= detail::interrupt_source_count) {
+    throw std::invalid_argument("SHARC interrupt is not a maskable source");
+  }
+  auto &registers = impl_->state.registers;
+  const auto line = interrupt_line(source);
+  if (line.in_service(registers)) { return; }
+  if (line.extended) {
+    registers.lirptl |= line.latch;
+  } else {
+    registers.irptl |= line.latch;
+    // The owner event follows the retiring software write in both views.
+    impl_->interrupt_latch_effect.previous |= line.latch;
+  }
+}
+
+bool Core::wake_delayed_idle(std::uint8_t source) {
+  impl_->stopped_owner();
+  auto &state = impl_->state;
+  auto &registers = state.registers;
+  constexpr auto phase_mask = detail::before_first_delay_slot | detail::before_second_delay_slot |
+                              detail::delayed_fetch_live;
+  const auto pending = impl_->delayed_target;
+  auto &resume = impl_->resume;
+  if (source != p1i_source || state.execution != ExecutionState::sleeping ||
+      (pending & phase_mask) != detail::before_first_delay_slot || !impl_->installed || !resume ||
+      !impl_->continuing() || !impl_->interrupt_frames.empty() || !interrupt_latched(source)) {
+    return false;
+  }
+  const auto now = state.progress.base_cycles;
+  const auto mask = impl_->interrupt_mask_effect.value(now, registers.imask);
+  const auto mode = impl_->interrupt_mode_effect.value(now, registers.mode1);
+  if ((mode & interrupt_enable) == 0 || !interrupt_line(source).enabled(registers, mask)) {
+    return false;
+  }
+  // IDLE has retired. Wake advances to the retained second slot; service
+  // waits for that instruction and the branch redirect.
+  const auto target = static_cast<std::uint32_t>(pending) & detail::maximum_pc;
+  impl_->delayed_target = target | detail::before_second_delay_slot;
+  registers.pc = (registers.pc + 1) & detail::maximum_pc;
+  resume->address = registers.pc;
+  registers.daddr = target;
+  registers.faddr = (target + detail::loop_decode_distance) & detail::maximum_pc;
+  state.execution = ExecutionState::stopped;
+  return true;
+}
+
+bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
+  constexpr unsigned first_maskable = 2;
+  const auto &state = impl_->state;
+  const auto &registers = state.registers;
+  const bool p1i_at_deferred_start =
+      request.source == p1i_source && impl_->interrupt_frames.empty() &&
+      impl_->loops.at_deferred_arithmetic_start(registers) && interrupt_latched(p1i_source);
+  // The deferred branch reaches its start after a refill clock. Sample P1I
+  // at the end of the retained slot, before that clock settles its IMASK write.
+  const auto now = state.progress.base_cycles;
+  const auto sample = p1i_at_deferred_start && now != 0 ? now - 1 : now;
+  const auto imask = impl_->interrupt_mask_effect.value(sample, registers.imask);
+  const auto mode1 = impl_->interrupt_mode_effect.value(sample, registers.mode1);
+  const bool live_visa_loop = state.instruction_set == InstructionSet::visa &&
+                              (registers.loop_address_depth != 0 || impl_->loops.active());
+  if (impl_->executing || !impl_->installed || state.has_fault || live_visa_loop ||
+      sample < impl_->lirptl_mask_effect || (registers.mode2 & timer_enable) != 0 ||
+      impl_->delayed_target != 0 ||
+      impl_->loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
       state.progress.base_cycles < impl_->loops.interrupt_deadline || impl_->transfer ||
-      request.source < first_maskable || request.source == reserved ||
-      request.source >= detail::interrupt_source_count ||
-      (registers.mode1 & interrupt_enable) == 0 ||
-      registers.pc_stack_pointer >= Registers::pc_stack_capacity ||
+      request.source < first_maskable || request.source == reserved_interrupt_source ||
+      request.source >= detail::interrupt_source_count || (mode1 & interrupt_enable) == 0 ||
+      pc_depth_after_pending_write(registers, impl_->pipeline_history) >=
+          Registers::pc_stack_capacity ||
       (saves_interrupt_status(request.source) &&
        registers.status_depth >= registers.status_stack.size()) ||
       !interrupt_line(request.source).enabled(registers, imask) ||
-      !impl_->declared_interrupt(request) || !impl_->entry_allowed()) {
+      !impl_->declared_interrupt(request) ||
+      impl_->instruction_set_at(request.vector) != InstructionSet::isa || !impl_->entry_allowed()) {
     return false;
   }
   if (!impl_->interrupt_frames.empty() &&
       impl_->interrupt_frames.back().entry_instruction == state.progress.instructions) {
     return false; // The first instruction of the current vector must retire.
   }
-  const auto limit = (registers.mode1 & nesting_enable) != 0
-                         ? static_cast<unsigned>(request.source) + 1
-                         : detail::interrupt_source_count;
+  const auto limit = (mode1 & nesting_enable) != 0 ? static_cast<unsigned>(request.source) + 1
+                                                   : detail::interrupt_source_count;
   for (unsigned source = 0; source < limit; ++source) {
     if (interrupt_line(source).in_service(registers)) { return false; }
   }
@@ -848,6 +1169,12 @@ void Core::interrupt(const InterruptRequest &request) {
   }
   auto &state = impl_->state;
   auto &registers = state.registers;
+  if ((impl_->pipeline_history & detail::pending_pc_stack_mask) != 0) {
+    registers.pc_stack_pointer = pc_depth_after_pending_write(registers, impl_->pipeline_history);
+    if (registers.pc_stack_pointer == Registers::pc_stack_capacity - 1) {
+      registers.irptl |= stack_overflow_interrupt;
+    }
+  }
   const auto next_depth = static_cast<std::uint8_t>(registers.pc_stack_pointer + 1);
   impl_->interrupt_frames.push_back({.resume = impl_->resume,
                                      .loops = impl_->loops,
@@ -873,6 +1200,7 @@ void Core::interrupt(const InterruptRequest &request) {
   }
   interrupt_line(request.source).set_service(registers, true);
   clear_in_service_latches(registers);
+  state.instruction_set = InstructionSet::isa;
   registers.pc = request.vector;
   registers.daddr = (request.vector + detail::loop_decode_distance) & detail::maximum_pc;
   registers.faddr = (request.vector + detail::loop_fetch_distance) & detail::maximum_pc;
@@ -894,7 +1222,6 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   constexpr std::uint32_t sticky_reset = 0x05400000;
   constexpr std::uint32_t interrupt_mask_reset = 0x00000003;
   constexpr std::uint32_t interrupt_mode_mask_reset = 0x00200000;
-  constexpr std::uint32_t flag_level_mask = 0x55555555; // FLAGS pin levels are even bits.
   auto &state = impl_->state;
   auto &registers = state.registers;
   // The consumer supplies the restart address. Fetch and Decode start empty.
@@ -908,11 +1235,17 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   registers.mode1 = 0;
   registers.mode2 = mode2_reset;
   registers.mmask = interrupt_mode_mask_reset;
-  registers.flags &= flag_level_mask;
+  registers.flags &= detail::flag_level_mask;
+  registers.flag_latches = 0;
   registers.irptl = registers.imaskp = registers.lirptl = 0;
   registers.imask = interrupt_mask_reset;
   registers.ustat = {};
   impl_->interrupt_mask_effect = {};
+  impl_->interrupt_latch_effect = {};
+  impl_->flag_effect = {};
+  impl_->interrupt_mode_effect = {};
+  impl_->lirptl_mask_effect = 0;
+  impl_->cache = {};
 
   state.instruction_set = instruction_set;
   state.execution = ExecutionState::stopped;
@@ -965,24 +1298,37 @@ void Core::set_registers(const Registers &registers) {
       registers.daddr > detail::maximum_pc ||
       registers.pc_stack_pointer > overflowed_pc_stack_pointer ||
       registers.loop_address_depth > 6 || registers.loop_counter_depth > 6 ||
-      registers.status_depth > 15) {
-    throw std::invalid_argument("register address or stack pointer out of range");
+      registers.status_depth > 15 || (registers.flag_latches & detail::flag_direction_mask) != 0) {
+    throw std::invalid_argument("register address, stack pointer or FLAGS latch out of range");
   }
   for (const auto frame : registers.pc_stack) {
     if (frame >> pc_stack_bits != 0) {
       throw std::invalid_argument("PC stack entry exceeds 26 bits");
     }
   }
-  const bool new_entry = registers.pc != impl_->state.registers.pc;
+  const auto &old = impl_->state.registers;
+  const bool new_entry = registers.pc != old.pc;
   if (new_entry) { impl_->clear_continuation(); }
-  if (new_entry || registers.imask != impl_->state.registers.imask) {
-    impl_->interrupt_mask_effect = {};
+  impl_->interrupt_mask_effect.clear_if(new_entry || registers.imask != old.imask);
+  impl_->interrupt_latch_effect.clear_if(new_entry || registers.irptl != old.irptl);
+  impl_->flag_effect.clear_if(new_entry || flag_drivers(registers) != flag_drivers(old));
+  impl_->interrupt_mode_effect.clear_if(new_entry || registers.mode1 != old.mode1);
+  if (new_entry || ((registers.lirptl ^ old.lirptl) & detail::lirptl_enable_mask) != 0) {
+    impl_->lirptl_mask_effect = 0;
   }
   impl_->state.registers = registers;
 }
 
 const State &Core::state() const noexcept {
   return impl_->state;
+}
+
+InstructionCacheState Core::instruction_cache() const noexcept {
+  const auto &cache = impl_->cache;
+  const auto now = impl_->state.progress.base_cycles;
+  const bool settled = cache.invalidate_at != 0 && cache.invalidate_at <= now;
+  return {.known_empty = settled || !cache.may_contain_entries,
+          .invalidation_pending = cache.invalidate_at > now};
 }
 
 Snapshot Core::save() const {
@@ -995,9 +1341,15 @@ Snapshot Core::save() const {
                      .resume = impl_->resume,
                      .transfer = impl_->transfer,
                      .pipeline_history = impl_->pipeline_history,
+                     .astat_effect = impl_->astat_effect,
                      .delayed_target = impl_->delayed_target,
                      .loops = impl_->loops,
                      .interrupt_mask_effect = impl_->interrupt_mask_effect,
+                     .interrupt_latch_effect = impl_->interrupt_latch_effect,
+                     .flag_effect = impl_->flag_effect,
+                     .interrupt_mode_effect = impl_->interrupt_mode_effect,
+                     .lirptl_mask_effect = impl_->lirptl_mask_effect,
+                     .cache = impl_->cache,
                      .interrupt_frames = impl_->interrupt_frames});
   return snapshot;
 }
@@ -1013,9 +1365,15 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->resume = std::move(restored.resume);
   impl_->transfer = std::move(restored.transfer);
   impl_->pipeline_history = restored.pipeline_history;
+  impl_->astat_effect = restored.astat_effect;
   impl_->delayed_target = restored.delayed_target;
   impl_->loops = restored.loops;
   impl_->interrupt_mask_effect = restored.interrupt_mask_effect;
+  impl_->interrupt_latch_effect = restored.interrupt_latch_effect;
+  impl_->flag_effect = restored.flag_effect;
+  impl_->interrupt_mode_effect = restored.interrupt_mode_effect;
+  impl_->lirptl_mask_effect = restored.lirptl_mask_effect;
+  impl_->cache = restored.cache;
   impl_->interrupt_frames = std::move(restored.interrupt_frames);
   impl_->refresh_interrupt_frame();
 }
@@ -1062,6 +1420,14 @@ bool Core::Impl::enter(std::size_t index, detail::ControlWords &control) {
 void Core::Impl::observe_pipeline(Progress retired) {
   if (retired.instructions == 0) { return; }
   auto &registers = state.registers;
+  if (has_visa) {
+    state.instruction_set = instruction_set_at(registers.pc).value_or(state.instruction_set);
+  }
+  if (state.instruction_set == InstructionSet::visa) {
+    constexpr auto burst = detail::full_instruction_bits / detail::short_instruction_bits;
+    registers.daddr = (registers.pc + burst * detail::loop_decode_distance) & detail::maximum_pc;
+    registers.faddr = (registers.pc + burst * detail::loop_fetch_distance) & detail::maximum_pc;
+  }
   if (!interrupt_frames.empty()) { clear_in_service_latches(registers); }
   if (delayed_target == 0) {
     if (registers.loop_address_depth != 0 || loops.refill != 0 ||
@@ -1088,8 +1454,11 @@ void Core::Impl::enter_idle() {
   state.execution = ExecutionState::sleeping;
 }
 
-bool Core::Impl::continue_after(detail::NativeExit reason) {
+bool Core::Impl::continue_after(detail::NativeExit reason, bool cache_step, Progress retired) {
   switch (reason) {
+    case detail::NativeExit::bound: return cache_step && retired.instructions != 0;
+    case detail::NativeExit::cache_flush:
+    case detail::NativeExit::mode_transition: return true;
     case detail::NativeExit::interrupt_return:
       interrupt_line(interrupt_frames.back().source).set_service(state.registers, false);
       [[fallthrough]];
@@ -1098,7 +1467,13 @@ bool Core::Impl::continue_after(detail::NativeExit reason) {
       interrupt_line(interrupt_frames.back().source).set_service(state.registers, false);
       return true;
     case detail::NativeExit::indirect:
-    case detail::NativeExit::returned: resume.reset(); return true;
+    case detail::NativeExit::returned:
+      if (resume && has_stack_pointer_history() && declared_root()) {
+        resume->entry = resume->address;
+      } else {
+        resume.reset();
+      }
+      return true;
     case detail::NativeExit::sleeping: enter_idle(); return false;
     default: return false;
   }
@@ -1120,11 +1495,16 @@ std::optional<RunResult> Core::Impl::open_run(bool has_budget) {
                        .fault = {}};
     }
     const auto pc = state.registers.pc;
+    state.instruction_set = instruction_set_at(pc).value_or(state.instruction_set);
     resume = Resume{.identity = transfer->identity, .variant = variant, .address = pc, .entry = pc};
     transfer.reset();
   }
   if (!installed) {
     return fail(FaultReason::unprepared, "execution requires an installed native image");
+  }
+  if (const auto set = instruction_set_at(state.registers.pc);
+      set && *set != state.instruction_set) {
+    return fail(FaultReason::unsupported_feature, "PC instruction set differs from the image");
   }
   return std::nullopt;
 }
@@ -1137,10 +1517,8 @@ const CodeTransition *Core::Impl::transfer_target(bool code_changed) const {
   });
   if (edge == transitions.end()) { return nullptr; }
   if (code_changed) { return &*edge; }
-  constexpr auto parcels_per_word = detail::full_instruction_bits / detail::short_instruction_bits;
   const auto resident = std::ranges::any_of(installed_variant()->spans, [&](const CodeSpan &span) {
-    const auto words = span.parcels.size() / parcels_per_word;
-    return pc >= span.address && pc - span.address < words;
+    return pc >= span.address && pc - span.address < detail::code_extent(span);
   });
   return resident ? nullptr : &*edge;
 }
@@ -1156,9 +1534,10 @@ bool Core::Impl::accepts_delay(std::uint32_t target) const {
 }
 
 bool Core::Impl::accepts_loop(std::uint32_t target) const {
-  return std::ranges::any_of(installed->image->loop_handoffs, [&](const auto &edge) {
-    return edge.from == variant && edge.to == target && edge.address == state.registers.pc;
-  });
+  return loops.retarget == 0 &&
+         std::ranges::any_of(installed->image->loop_handoffs, [&](const auto &edge) {
+           return edge.from == variant && edge.to == target && edge.address == state.registers.pc;
+         });
 }
 
 RunResult Core::Impl::start_transfer(const CodeTransition &edge, Progress progress) {
@@ -1202,6 +1581,8 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
   const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
   switch (reason) {
     case detail::NativeExit::bound:
+    case detail::NativeExit::cache_flush:
+    case detail::NativeExit::mode_transition:
     case detail::NativeExit::undeclared:
     case detail::NativeExit::indirect:
     case detail::NativeExit::returned:
@@ -1212,6 +1593,21 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
     default: break;
   }
   return native_failure(control, progress);
+}
+
+void Core::Impl::observe_cache(const detail::ControlWords &control, Progress retired) {
+  if (retired.instructions != 0) { cache.forbid_program_access = 0; }
+  const auto now = state.progress.base_cycles;
+  if (cache.invalidate_at != 0 && cache.invalidate_at <= now) {
+    cache.may_contain_entries = false;
+    cache.invalidate_at = 0;
+  }
+  cache.may_contain_entries |= control[detail::cache_possible_fill] != 0;
+  const auto latency = control[detail::cache_flush_latency];
+  if (latency != 0) {
+    cache.invalidate_at = now + std::min(latency, std::numeric_limits<std::uint64_t>::max() - now);
+    cache.forbid_program_access = 1;
+  }
 }
 
 RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) {
@@ -1230,9 +1626,8 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
       return failure(FaultReason::undeclared_entry,
                      "execution PC is not a declared entry or saved continuation");
     }
-    if (state.instruction_set != InstructionSet::isa || (registers.mode2 & timer_enable) != 0) {
-      return failure(FaultReason::unsupported_feature,
-                     "VISA execution or an enabled core timer is not implemented");
+    if ((registers.mode2 & timer_enable) != 0) {
+      return failure(FaultReason::unsupported_feature, "enabled core timer is not implemented");
     }
     if (owner_events != 0) { return yield(progress); }
     const auto cycle_budget = cycles - std::min(cycles, progress.base_cycles);
@@ -1240,7 +1635,8 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
     const auto index = prepared_unit();
     if (!index) { return failure(FaultReason::unsupported_feature, "no prepared MODE1 context"); }
     detail::ControlWords control{};
-    control[detail::instruction_budget] = instructions - progress.instructions;
+    const bool cache_step = cache.needs_step(state.progress.base_cycles);
+    control[detail::instruction_budget] = cache_step ? 1 : instructions - progress.instructions;
     control[detail::cycle_budget] = cycle_budget;
     state.execution = ExecutionState::running;
     if (!enter(*index, control)) { return host_failure(progress); }
@@ -1251,14 +1647,15 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
     progress.base_cycles += retired.base_cycles;
     state.progress.instructions += retired.instructions;
     state.progress.base_cycles += retired.base_cycles;
+    observe_cache(control, retired);
     resume = Resume{.identity = image.identity,
                     .variant = variant,
                     .address = state.registers.pc,
                     .entry = static_cast<std::uint32_t>(control[detail::resume_entry])};
     if (const auto result = native_stop(control, progress)) { return *result; }
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
-    if (!continue_after(reason) || owner_events != 0 || progress.instructions == instructions ||
-        progress.base_cycles >= cycles) {
+    if (!continue_after(reason, cache_step, retired) || owner_events != 0 ||
+        progress.instructions == instructions || progress.base_cycles >= cycles) {
       break;
     }
   }

@@ -186,23 +186,74 @@ Instruction instruction(std::span<const std::uint16_t> parcels,
                           .detail = std::move(message)});
 }
 
-MemoryMove memory_move(const Instruction &instruction) {
-  constexpr unsigned dag_shift = 44;
+namespace {
+MemoryMove conditional_memory_move(const Instruction &instruction) {
   constexpr unsigned index_shift = 41;
+  constexpr unsigned modifier_shift = 38;
+  constexpr unsigned register_shift = 23;
+  constexpr unsigned address_operand_shift = 27;
+  constexpr unsigned immediate_write_shift = 39;
+  constexpr unsigned register_write_shift = 31;
+  constexpr unsigned force_long_shift = 30;
+  const auto field = [&](unsigned shift, unsigned mask) {
+    return static_cast<unsigned>((instruction.word >> shift) & mask);
+  };
+  const bool immediate = instruction.type == immediate_offset_memory_type;
+  const bool universal = instruction.type == register_offset_memory_type;
+  const bool program = field(immediate ? 40 : 32, 1) != 0;
+  const auto dag = program ? 8U : 0U;
+  const auto ureg = field(register_shift, universal ? 0x7f : 15);
+  const bool update =
+      instruction.type == immediate_shift_type || field(immediate ? 38 : 44, 1) != 0;
+  const auto offset = field(address_operand_shift, 63);
+  constexpr unsigned offset_sign = 32;
+  return {.index = field(index_shift, 7) + dag,
+          .reg = ureg,
+          .modifier = immediate ? std::nullopt : std::optional{field(modifier_shift, 7) + dag},
+          .space = program ? MemorySpace::program : MemorySpace::data,
+          .write = field(immediate ? immediate_write_shift : register_write_shift, 1) != 0,
+          .force_long = universal && field(force_long_shift, 1) != 0,
+          .addressing = update ? MemoryAddressing::postmodified : MemoryAddressing::indexed_offset,
+          .address_operand = immediate ? ((offset ^ offset_sign) - offset_sign) : 0U};
+}
+} // namespace
+
+MemoryMove memory_move(const Instruction &instruction) {
+  constexpr unsigned index_shift = 41;
+  constexpr unsigned indexed_dag_shift = 44;
+  constexpr unsigned absolute_space_shift = 41;
   constexpr unsigned register_shift = 32;
   constexpr std::uint64_t memory_write = std::uint64_t{1} << 40;
+  constexpr std::uint64_t forced_long = std::uint64_t{1} << 39;
+  if (conditional_memory(instruction)) { return conditional_memory_move(instruction); }
+  if (instruction.type == immediate_memory_store_type) {
+    constexpr unsigned dag_shift = 37;
+    constexpr unsigned modifier_shift = 38;
+    const bool program = ((instruction.word >> dag_shift) & 1) != 0;
+    const auto dag = program ? 8U : 0U;
+    return {.index = static_cast<unsigned>((instruction.word >> index_shift) & 7) + dag,
+            .modifier = static_cast<unsigned>((instruction.word >> modifier_shift) & 7) + dag,
+            .space = program ? MemorySpace::program : MemorySpace::data,
+            .write = true,
+            .addressing = MemoryAddressing::postmodified,
+            .immediate = static_cast<std::uint32_t>(instruction.word)};
+  }
+  const bool absolute = instruction.type == absolute_memory_type;
+  const auto dag_shift = absolute ? absolute_space_shift : indexed_dag_shift;
   const bool program = ((instruction.word >> dag_shift) & 1) != 0;
   const auto ureg = static_cast<unsigned>((instruction.word >> register_shift) & 0x7f);
-  return {.index =
-              static_cast<unsigned>((instruction.word >> index_shift) & 7) + (program ? 8U : 0U),
-          .reg = ureg & 15,
-          .lane = ureg < 16 ? 0U : 1U,
+  const auto index = static_cast<unsigned>((instruction.word >> index_shift) & 7);
+  return {.index = absolute ? 0U : index + (program ? 8U : 0U),
+          .reg = ureg,
           .space = program ? MemorySpace::program : MemorySpace::data,
-          .write = (instruction.word & memory_write) != 0};
+          .write = (instruction.word & memory_write) != 0,
+          .force_long = (instruction.word & forced_long) != 0,
+          .addressing = absolute ? MemoryAddressing::absolute : MemoryAddressing::indexed_offset,
+          .address_operand = static_cast<std::uint32_t>(instruction.word)};
 }
 
 MemoryMoves memory_moves(const Instruction &instruction) {
-  if (instruction.type == memory_move_type) {
+  if (single_memory_transfer(instruction.type) || conditional_memory(instruction)) {
     return {.transfers = {memory_move(instruction), {}}, .count = 1};
   }
   if (instruction.type != parallel_memory_type) { return {}; }
@@ -221,12 +272,14 @@ MemoryMoves memory_moves(const Instruction &instruction) {
                         .reg = field(dm_register, 15),
                         .modifier = field(dm_modifier, 7),
                         .space = MemorySpace::data,
-                        .write = field(dm_direction, 1) != 0};
+                        .write = field(dm_direction, 1) != 0,
+                        .addressing = MemoryAddressing::postmodified};
   const MemoryMove program{.index = 8 + field(pm_index, 7),
                            .reg = field(pm_register, 15),
                            .modifier = 8 + field(pm_modifier, 7),
                            .space = MemorySpace::program,
-                           .write = field(pm_direction, 1) != 0};
+                           .write = field(pm_direction, 1) != 0,
+                           .addressing = MemoryAddressing::postmodified};
   return {.transfers = {data, program}, .count = 2};
 }
 
@@ -254,6 +307,8 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
   digest.text(Core::compiler_identity());
   digest.number(static_cast<std::uint8_t>(options.mode));
   digest.number(static_cast<std::uint8_t>(options.memory_mode));
+  digest.number(static_cast<std::uint64_t>(options.mode1_context.has_value()));
+  digest.number(options.mode1_context.value_or(0));
   digest.number(options.callbacks.size());
   for (const auto &callback : options.callbacks) {
     digest.text(callback.role);
@@ -276,6 +331,12 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
       digest.number(request.source);
       digest.number(request.vector);
     }
+    digest.number(static_cast<std::uint64_t>(variant.deferred_loop.has_value()));
+    if (const auto &loop = variant.deferred_loop) {
+      digest.number(loop->start);
+      digest.number(loop->condition);
+      digest.number(static_cast<std::uint64_t>(loop->program_store_before_fetch));
+    }
     digest.number(static_cast<std::uint64_t>(variant.layout.ordinary_regions));
     digest.number(variant.layout.regions.size());
     for (const auto &region : variant.layout.regions) {
@@ -286,9 +347,9 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
       digest.number(region.storage_id);
       digest.number(region.byte_offset);
       digest.number(region.byte_stride);
-      digest.number(region.readable ? 1 : 0);
-      digest.number(region.writable ? 1 : 0);
-      digest.number(region.initialized ? 1 : 0);
+      digest.number(static_cast<std::uint64_t>(region.readable));
+      digest.number(static_cast<std::uint64_t>(region.writable));
+      digest.number(static_cast<std::uint64_t>(region.initialized));
     }
   }
   digest.number(image.transitions.size());

@@ -78,7 +78,7 @@ reference checks numeric bounds; their expected underflow uses a magnitude test.
 Another 12,800 conversions compare against signed quotient/remainder arithmetic
 over both precisions, signs, mode-bit values, instructions and saturation choices,
 ten exponents, eight fraction patterns and five scales.
-Another 130,817 shifter cases route individual bits and count textual prefixes;
+Another 135,002 shifter cases route individual bits and count textual prefixes;
 15,449 FIFO cases use bit lists instead of register shifts, covering every legal
 pointer/length combination for three data patterns, including no-update queries.
 They also check all 128 pointer reads and all low-byte pointer-write patterns
@@ -143,14 +143,13 @@ instruction family and execution mode.
 `Unqualified` prevents the generator from silently supplying a guessed expectation.
 Currently explicit refusals include:
 
-- SZ for a negative BTST position and sign extension of a zero-length field.
 - FIFO operations with a prohibited length, overfull/invalid pointer, or insufficient
   capacity/data. The manual defines SV but leaves the resulting data/pointer
   undefined; no invented full-result expectation is emitted.
 - Operations outside the currently implemented numerical functions.
 
-Still required for complete numerical coverage: the shifter and FIFO details
-above, OR-shift status, parallel memory ordering, other conditional transfer admission and mode/register-bank
+Still required for complete numerical coverage are the undefined FIFO cases
+above, parallel memory ordering, other conditional transfer admission and mode/register-bank
 composition beyond admitted raw writes. Qualified arithmetic and writeback
 composition do not close those architectural gaps.
 The explicit FIX/TRUNC distinction on 11-37 must not be replaced by a shared host
@@ -301,6 +300,39 @@ semantics and that their new ALU flags are ORed. The model preserves old unrelat
 status bits and unions sticky results. A nonzero sum can therefore coexist with
 AZ from a zero difference, or AV and AUS can be set by different floating results.
 
+In 200 authored fixed dual ADD/SUB cases the CCES 2.12.1 ADSP-21489 simulator
+matched both output words, ASTAT and STKY in both lanes. The cases use equal
+and opposite operands, zero, carry and signed overflow in SISD and SIMD with
+and without ALUSAT. They vary all SIMD EQ predicate pairs and let both
+destinations overlap the inputs or select distinct registers. Inactive cases
+establish the readable ASTAT and STKY baselines, including flag-pin and stack
+bits supplied by the simulator.
+
+Another 40 cases cover eight classic packet shapes with fixed dual compute.
+The simulator matched both output words, ASTAT, STKY, the two address indices
+and the observed PM/DM words. Type 1a uses both memory buses and performs the
+compute on each available lane. Types 3a and 4a apply the lane predicates to
+compute and to the indexed load or immediate-offset store. Type 5a transfers
+the old difference register into the sum destination. The memory load or
+register move wins the shared sum destination while the ALU flags remain.
+Type 7a updates the index once when either lane is selected. Type 9a applies
+the SIMD predicates to its parallel compute, and `ELSE` inverts them. The
+installed tests also check the actual branch destination and retirement cost
+with the original conditions.
+
+Another 432 probes paired tied destinations with controls using distinct ALU
+destinations. They cover fixed and floating dual ADD/SUB and butterflies,
+including a separate multiplier destination or all three results sharing one
+register. The probes vary three destination registers, both processing modes,
+EQ predicates and ordinary or overflow operands. CCES 2.12.1 emitted the tied
+compute fields and warned about an ambiguous destination. In all 180 active
+lane results the tied destination matched the sum and differed from the
+difference. The separate destination and all checked ASTAT and STKY values
+matched their expected control effects. The lowering keeps the sum and
+retains both ALU flag contributions along with any multiplier effects.
+Native fixtures check the adopted behavior against independent numeric results.
+Silicon confirmation remains open.
+
 Chapters 3-35/36 and 11-92/93 define the multifunction input groups and forms.
 The numerical functions take all old operands explicitly, never feed a new
 product into the ALU, and combine only the ALU's new flags with the multiplier's
@@ -402,29 +434,75 @@ floor produces minus one. Unrelated ASTAT bits and old sticky bits survive.
 
 ## Shifter and bit FIFO details
 
-Chapter 11-58 through 11-91 supplies the scalar effects. Shift amounts and field
-positions/lengths are normalized mathematical inputs here; this reference does
-not decode the register/immediate encoding or establish the register amount's
-significant-bit selection. Positive logical/arithmetic shifts set SV even if no
-nonzero bits are lost. Large magnitudes are bounded before shifting so a signed
-32-bit extreme cannot allocate excessive oracle storage. Rotations wrap modulo
-32. Bit modifications outside the word preserve the data; their SV uses the
-instruction-specific greater-than-31 predicate. BTST writes no data register.
+Chapter 11-58 through 11-91 supplies the scalar effects. LSHIFT and ASHIFT take
+the whole signed 32-bit fixed field of a register count or a signed eight-bit
+immediate. Positive LSHIFT sets SV even when the source is zero. For positive
+ASHIFT, the ADSP-21489 simulator sets SV when the mathematical result exceeds
+the signed 32-bit range. OR-ASHIFT also sets SV for any left count of 32 or
+more. This differs from the unconditional positive-count ASHIFT rule listed
+on pages 11-61 and 11-62. OR forms derive SZ from the combined result and read
+the old destination. The simulator matched these results and flags in 360
+mixed shift probes and 528 arithmetic follow-ups. To repeat the boundary probes,
+shift zero, `0x40000000`, `0x80000000` and `0xffffffff` by `-32`, `0`, `1`, `31`
+and `32` in each form. For the OR forms repeat with zero and nonzero old
+destinations. Capture the raw destination, ASTAT and STKY. Probe full register
+counts with `-2147483648`, `256` and `2147483647`.
 
-FDEP/FEXT use unsigned six-bit position/length inputs. Cross-boundary fields set
-SV even when discarded bits are zero. Sign extension applies only if the field's
-sign bit is in range; OR-deposit combines the completed field with the old
-destination. Leading-bit counts return 0 through 32, with SV for 32 and SZ for
-zero. EXP returns the signed negative count of redundant sign bits, or +1 for
-extended extraction with old AV set; SS uses the old input sign XOR old AV in the
-extended form. Shifter outputs clear the extension byte, preserve other status
-bits and leave all sticky bits unchanged.
+Large magnitudes are bounded before shifting so a signed 32-bit extreme cannot
+allocate excessive oracle storage. Rotations wrap modulo 32. The simulator's
+264 single-bit probes match unsigned register positions. Positions above 31,
+including raw words with the sign bit set, set SV. Bit modifiers keep the fixed
+source word outside that range and clear the destination extension byte. BTST
+sets SZ for an outside position and writes no data register. The assembler
+limits immediate BTST to 0–31. It accepts off-scale byte positions for BCLR,
+BSET and BTGL. Nine additional probes covered `-1`, `32` and `255` for those
+modifiers.
 
-FIFO deposit ORs into the old raw tail, rather than replacing it. Extract aligns
-the remaining bits to the top of the 64-bit FIFO; NU preserves the FIFO, pointer
-and SF. Pointer reads preserve SF and clear SZ/SV/SS. Pointer writes use seven
-bits, update SF at 32 and set SV above 64 without truncating to six bits. The
-lattice starts with SF consistent with the old pointer, including for NU.
+In 684 field probes, FDEP/FEXT consumed the unsigned six-bit position and
+length from the lowest 12 bits of the fixed count or the type 6a DATA/DATAEX
+fields. SV is set when the position plus length exceeds 32, including an
+off-scale empty field. Sign extension requires a nonempty field whose sign
+bit is in range. OR-deposit combines the completed field with the old
+destination before computing SZ.
+
+Another 208 probes checked leading-bit counts and both exponent forms. LEFTZ
+and LEFTO return 0 through 32, with SV for 32 and SZ for zero. EXP returns the
+signed negative count of redundant sign bits, or +1 for extended extraction
+with old AV set. SS uses the old input sign XOR old AV in the extended form.
+The destination extension byte is zero. Unrelated status and sticky bits are
+preserved.
+
+FIFO deposit preserves the occupied prefix and writes the incoming field at
+the old write pointer. It clears all other bits beyond the old pointer, even
+for a zero-length deposit. The PRM's OR pseudocode on page 11-87 omits that
+clearing step. Extract shifts the complete raw FIFO left. NU preserves storage,
+the pointer and SF. Pointer writes preserve raw FIFO bits. They use seven bits,
+update SF at 32 and set SV above 64. Reads preserve SF and clear SZ/SV/SS.
+
+Register counts use the low six bits of the fixed word. In 48 immediate
+boundary probes, CCES encoded DATAEX in the assembled instruction. The
+functional simulator treated immediate lengths 64, 65 and 96 as out of range
+but treated `0x801` as length 1. The core uses the full documented 12-bit
+immediate and refuses lengths above 32. Silicon behavior for such operands
+remains unverified.
+
+The simulator matched 72 append/extract sequences, 22 pointer cases and 113
+of 117 defined operand-domain cases. The four differences were in the raw
+bits left behind by a 31-bit extract. To expose stored bits outside the logical
+prefix, fill the FIFO with `0x812345679abcdef0`, then set BFFWRP to 7. Apply
+BITDEP with length zero, or BITEXT (NU) with length zero. Set BFFWRP to 64 and
+extract two 32-bit words. The deposit leaves `0x8000000000000000`. The query
+preserves the full original bits. No expected raw result is supplied for
+prohibited lengths or attempts outside the available capacity or data.
+
+An isolated sweep of all extraction lengths from 0 through 32 confirmed the
+returned word, new pointer and occupied FIFO bits in 330 cases. For lengths
+of 8 through 31, the simulator can retain shifted copies of the original
+low bytes in the unoccupied tail. From `0x812345679abcdef0`, a 31-bit extract
+left `0xcd5e6f78006f7800` in the simulator. The reference follows the documented
+64-bit left shift, which leaves `0xcd5e6f7800000000`. Silicon behavior of
+the unoccupied bits remains unverified.
+
 FUNPACK uses all four exponent bits as finite short-format exponents, supports
 the short format's gradual underflow, and clears SZ/SV/SS even for signed zero.
 It ignores unrelated upper input bits and clears the result's extension byte.
@@ -449,6 +527,632 @@ positive infinity to positive zero with AZ and preserves AUS. Negative nonzero
 RSQRTS inputs and either operation's NaNs produce an all-ones floating sentinel
 with AI/AIS and AN clear. The result width controls the sentinel extension byte.
 Ordinary seeds use the observed ROM fraction and instruction-specific exponent.
+
+## Absolute transfers and immediate stores
+
+In 48 authored type-14a normal-word probes, the CCES 2.12.1 ADSP-21489
+functional simulator loaded and stored through both PM and DM with explicit
+R4 or S4. SISD touched one lane. SIMD accessed the addressed word with the
+explicit register and the next word with the complementary register. Setting
+BDCST1 or BDCST9 had no effect on these absolute transfers.
+
+Another 32 type-16a normal-word probes used I1/M3 or I9/M11. A store from
+the last word of a two-word buffer wrote the same immediate to both lane
+addresses in SIMD, including the adjacent word past the buffer. CBUFEN
+affected the single post-modification of I and left the lane addresses
+unchanged. The broadcast bits had no effect on the writes. Programming
+Reference 2.4 gives the extended-word placement in section 9-60 and
+long-word replication in section 2-13.
+
+Eight additional immediate-store probes used short and long SRAM addresses
+for both buses and both PE modes. The short view used `0x32ab` from immediate
+`0x765432ab`, adding a second store at short address +2 in SIMD. The long
+view contained two copies of the full immediate in either mode. The probes
+read the resulting words through their normal-word aliases in the
+[ADSP-21489 memory map](https://www.analog.com/media/en/technical-documentation/data-sheets/ADSP-21483_21486_21487_21488_21489.pdf).
+
+Eight separate aligned forced-long probes loaded or stored R5 through a
+normal-word address using the `(LW)` qualifier. The addressed word used R5
+and the next word used R4 in SISD and SIMD.
+
+In a further 32 forced-long probes at an odd normal-word address, the CCES
+simulator rounded the address down to the preceding even word. It used the
+explicit register for that even word and the same-PE neighbor for the odd
+word. Both buses and explicit R/S registers matched in SISD and SIMD. With
+MODE2.U64MAE set it also raised STKYx.U64MA and IRPTL.IICDI with IICDI masked.
+The same two words transferred with monitoring clear. Programming Reference
+2.4, section 7-25 and Figure 7-9, describe an unaligned access across two
+successive rows. The data placement and timing of the odd-address form remain
+unverified on silicon. The lowered form uses the specified address and the
+next word in that order, with the observed monitor-dependent latches.
+
+The 32 indexed probes used `R5 = DM(2,I1)(LW)` or the PM counterpart. For
+normal-word and long-word addresses, both registers in the pair reached the
+other PE when broadcast was enabled, including in SISD. Without broadcast
+the other PE was unchanged. The simulator also interpreted `(LW)` at a short
+address as a long-word row access. The core follows section 6-8, which applies
+the qualifier to normal-word accesses, and retains the short view width and
+lane stride.
+
+## Predicated single-bus transfers
+
+The CCES 2.12.1 ADSP-21489 functional simulator ran 184 authored normal-word
+packets with `IF EQ`, across PM and DM, SISD and SIMD, independent PEx/PEy
+flags, and selected broadcast reads. All 144 type-3 and type-4 results matched
+independent lane selection for both compute and transfer. A post-modified
+index advanced once if either lane was selected. Pre-modified accesses used
+the offset and preserved the index.
+
+In type 6, the simulator selected the immediate rotation result independently
+in each PE. With exactly one lane selected in SIMD, it still loaded or stored
+both lanes, including both broadcast destinations. This accounts for 12 of
+40 type-6 probes. The index still advanced once if either lane was selected.
+Programming Reference 2.4, section 9-26, specifies independent selection for
+the entire type-6 instruction. The discrepancy remains unverified on silicon.
+
+Another 32 type-3 probes used an explicit S4 read or store. Across both buses
+in SISD and SIMD, the PEx condition controlled the explicit S4 transfer and
+the PEy condition controlled the complementary R4 transfer. The compute
+result still used each PE's condition and data file. Sixteen type-3 and
+type-4 circular-address probes used I = B + 1, L = 2 and an offset of +2.
+Pre-indexing accessed B + 3 and left I unchanged with CBUFEN clear or set.
+Post-modification accessed the old I, then left I at B + 3 with CBUFEN clear
+or B + 1 with CBUFEN set. The observations agreed on PM and DM.
+
+Another 24 SISD broadcast probes separated the two stored EQ flags. Type 3
+required PEx EQ for the read and both EQ flags for the complementary load.
+Type 4 admitted a complementary load and PEy compute with PEy EQ alone.
+Type 6 admitted PEy compute and broadcast to both data files when either
+EQ flag was true. The core follows the documented broadcast examples in
+sections 9-16, 9-21 and 9-27: the admitted PEx read loads both files in SISD
+and compute runs on PEx. The differing simulator cases are unverified on silicon.
+
+Eighty more type-3a probes used a natural long-word address or forced `(LW)`
+at an aligned normal-word address, with independently initialized register
+pairs on both PEs. A load updated the explicit pair only when PEx was
+selected. A store used the explicit pair when either predicate was true,
+including a PEy-only selection. A post-modifying packet advanced I once
+when either predicate was true, including a load with only PEy selected and
+no register writeback. This agrees with the post-modify predicate rule on
+page 4-103 and the explicit long-word data pair on pages 6-8 to 6-9.
+
+## DAG registers as memory operands
+
+The CCES 2.12.1 ADSP-21489 functional simulator matched 164 normal-word and 32
+short-word observations for classic types 3a, 14a and 15a. The probes use both
+buses, both PE modes, all four DAG register classes for normal words, and
+opposite DAGs for indexed forms. A load takes the explicit word when either
+predicate is true in SIMD, including when only PEy is selected. A normal- or
+short-word store sources both selected words from the same DAG register, with
+the usual one- or two-address stride. Read broadcast does not change the DAG
+destination. Type 3a post-modifies its address index once when either SIMD
+predicate is true. Programming Reference 2.4, section 4-106, specifies the
+OR predicate for a memory-to-DAG move.
+
+Another 112 probes used long-word addresses or `(LW)` at aligned normal-word
+addresses. They initialized the neighboring register and upper memory word
+independently. Every admitted load updated both neighboring DAG registers and
+every admitted store wrote both distinct words. With only PEy selected, the
+type-3a transfer still used the whole pair, with the explicit register in the
+low word. Sections 6-7 through 6-10 and Table 6-1 specify the neighboring DAG
+register, including when the explicit register is odd. The installed-image
+fixtures exercise both orders and check the complete register and memory state.
+
+An 81-case DM timing probe bracketed the load and a subsequent `MODIFY` with
+zero, one or two intervening NOPs. The NOP control took three, four and five
+clocks. A normal-word load followed by use of the explicit I register took
+five clocks at each spacing. An unrelated I register matched the control.
+A natural long-word load wrote both registers and interlocked only the
+explicit register. Forced `(LW)` interlocked both registers, including when
+the explicitly named register was odd. The forced form still interlocked
+both registers with a false predicate, while preserving their old values.
+A separate 81-case PM timing probe, using a dependent DM read in place of
+`MODIFY`, showed the same relative dependency pattern and an extra clock on
+the unrelated-index control for a PM load. A further 54 DM probes confirmed
+that a false type-3a predicate reserves the explicitly named DAG register
+even without `(LW)`. Short-word loads use MODE1.SSE to select zero or sign
+extension and interlock the explicit register. At a short address with
+`(LW)` the simulator loaded both neighboring registers and interlocked both,
+the same width discrepancy as the indexed data-register probes. Section 6-8
+limits the override to normal-word addressing. These are functional-simulator
+observations. Silicon timing remains unverified.
+
+## User status and bus exchange registers as memory operands
+
+The CCES 2.12.1 ADSP-21489 functional simulator ran 282 authored DM probes
+with USTAT1–3, PX1, PX2 and combined PX. The absolute, immediate-indexed
+and register-post-modified forms used independently initialized register pairs
+and memory words. The address index matched the expected old index or single
+post-modification in every case. In SIMD normal-word transfers, the PEx
+predicate selects the named USTAT or PX half at the explicit address and
+the PEy predicate selects its peer at the next address. The short-word
+post-modified cases used the same predicates with a stride of two.
+
+Natural and forced long-word indexed transfers used the named USTAT or PX
+half in the low word and its peer in the high word. In Type 3a, a load
+required PEx and a store used the whole pair when either PE was selected.
+All tested absolute long-word transfers of a single USTAT or PX half behaved
+differently: stores duplicated the named register and loads put the high
+word in only that register. This held in SISD and SIMD at natural and forced
+long-word addresses. Programming Reference 2.4, section 2-13, describes a
+long-word USTAT store with both peer registers and a SISD load of only the
+named register. The absolute-versus-indexed data placement still requires
+independent confirmation.
+
+Combined PX moved its low and high halves as one long word for both kinds
+of long-word addressing. In eight SIMD short-address post-modify probes,
+the low, middle and high 16-bit cells at successive short addresses mapped
+to PX bits 31:16, 47:32 and 63:48. Loads cleared bits 15:0 and required PEx.
+Either lane admitted a store of all three cells. The fourth cell retained
+its original value, and either active lane triggered one post-modification.
+The short-address probes used DM and broadcast disabled.
+The normal-word broadcast probes for USTAT1 and PX1 followed independent
+lane selection in SIMD and required both stored EQ flags to update the peer
+in SISD, the same simulator behavior seen for the Type 3a data-register
+broadcast probes. The lowering uses the documented SISD broadcast rule and
+the documented two-word store for the paired absolute form.
+
+A further 240 combined-PX probes used both buses, absolute, immediate-indexed
+and register pre-/post-modified forms, and distinct data at the two- and
+three-column aliases. The 144 unqualified short-address samples matched
+three successive short cells at even and odd addresses. The 88 normal-address
+samples used the three-column layout regardless of the tested SYSCTL.IMDW
+setting. In SIMD without broadcast, only PEx admitted a read. Broadcast
+permitted either selected lane to load the same 48 bits. Either lane admitted
+a store, and a post-modified index advanced once. In eight further probes,
+the simulator used four short cells with `(LW)`, the discrepancy also seen
+with short-address data and DAG register moves. The core applies the override
+only to normal-word accesses, following Programming Reference 2.4, section
+6-8. The functional simulator results establish the observed data placement.
+Silicon timing remains open.
+
+A further 48 indexed long-word broadcast probes covered USTAT1, PX1 and
+combined PX at natural and forced addresses. With only PEx selected, each
+named register received the low word and its peer received the high word.
+With the implicit transfer selected, the order was reversed, including
+immediate-indexed and SISD broadcast reads. The complete pair came from the
+same address. The installed memory fixtures check that order and the original
+single address update.
+
+In a separate 194-case register probe, 110 cases matched the expectations
+for USTAT and PX-half moves, combined-PX moves to and from the raw40 data
+files, and immediate writes. SIMD paired writes use the corresponding
+source and condition for each lane. Combined PX supplies bits 63:24 to a
+data register, and writes from an explicit data register clear bits 23:0.
+An immediate write to combined PX duplicates the immediate in both halves.
+The other 84 cases moved between combined PX and USTAT, a PX half or a
+DAG register. The assembled words use the ordinary type-5a combined PX
+operand in both directions. CCES placed the source in the high half and
+zeroed the low half for `PX = USTAT1` and `PX = I12`. The simulator also
+read PX2 for the reverse moves and performed an implicit USTAT write if
+only PEy was selected. The core follows Programming Reference 2.4, pages
+2-16–2-17 and 4-101–4-103, for combined PX with USTAT or DAG registers.
+A write to PX places the named USTAT in PX1 and its complement in PX2,
+or duplicates the DAG word. The reverse transfer copies PX1 to the named
+destination only. PEx gates the whole transfer. These choices are covered
+by installed-image tests. Silicon confirmation remains open.
+
+A further 320 CCES 2.12.1 probes isolated moves between combined PX and PX1
+or PX2, and a combined-PX self-move. Each opcode was observed in the
+assembled type-5a instruction with and without parallel ADD. The probes
+used four distinct bit patterns, SISD and SIMD, and all old EQ predicate
+pairs. In transfers to a half, the old PX2 word is the source for each
+selected destination. For example, `PX2 = PX` in SIMD copies old PX2 to
+PX1 when PEy is selected, including when only PEy is selected. A move to
+combined PX puts the explicitly named half in PX2 and clears PX1 when PEx
+is selected. `PX = PX` preserves all 64 bits and retires the parallel compute
+in its selected lanes. The independent checks matched both PX halves, the
+ALU destinations, and ASTAT and STKY in every case. The lowering reuses the
+same raw register path for the half transfers and preserves PX through the
+self-move. These projections have simulator and installed-image evidence.
+
+## USTAT bit operations
+
+The CCES 2.12.1 ADSP-21489 functional simulator matched 160 authored classic
+type-18a probes covering every USTAT selector, SET, CLR, TGL, TST and XOR,
+mask values including zero and all ones, and SISD and SIMD. The probes checked
+all four USTATs, ASTATx/y and an immediate TF-dependent register transfer.
+TST sets BTF when the mask is a subset of the old word. XOR sets BTF when
+the whole word matches. Both clear BTF on a failed test. A mutation keeps
+the old flags. In SIMD, the explicit USTAT supplies the PEx operation and
+its paired register supplies PEy, including with USTAT2 or USTAT4 named.
+
+An initial 54 EMUCLK probes and a 192-case branch matrix included NOP
+controls, zero or one intervening NOP and both processing modes. An adjacent
+TF or NOT TF jump gained one cycle after TST or XOR in both the taken and
+fall-through cases. EQ and NE matched their controls, as did unconditional
+jumps and jumps following SET, CLR or TGL. The lowered pipeline carries that
+BTF dependency through the owner boundary and uses it when accounting for
+a native loop. Silicon timing remains open.
+
+## Register MODIFY and DAG interlocks
+
+In 64 authored type-7a probes, the CCES 2.12.1 ADSP-21489 functional simulator
+used source I15/B15/L15 and M14. The program varied both lane predicates, SISD
+and SIMD, CBUFEN, wrap direction and the choice of I15 or I13 as the
+destination. Either active lane triggered one shared update. Only selected
+lanes produced an ALU result. Both destinations raised CB15S in STKYx and
+CB15I in IRPTL on source-buffer wrap with CBUFEN clear or set. The simulator
+also returned bit 18 when reading STKYy in those 40 cases. Programming
+Reference 2.4, Table A-7, defines that bit for STKYx only. The core preserves
+the corresponding STKYy bit. Silicon behavior for the STKYy read remains
+unverified.
+
+An EMUCLK bracket covered one operation followed by a dependent memory load
+with zero, one or two intervening NOPs. The NOP control took three, four and
+five clocks. An explicit I2 load took five clocks at each spacing. Plain
+and enhanced register `MODIFY` matched the NOP timing, and the memory load
+used the resulting I2 at each spacing. A separate bracket around an explicit
+I5, M1, B5 or L5 load followed by enhanced `MODIFY` showed two, one and zero
+extra clocks. This qualifies simulator timing for register `MODIFY`; type 19
+and silicon timing remain separate.
+
+## Control-register read operands
+
+The CCES 2.12.1 ADSP-21489 functional simulator ran 208 authored register
+probes. They combined 13 system registers with independent lane predicates,
+R/S destinations and parallel ADD, or with DAG and combined-PX destinations.
+ASTAT and STKY selected the named register for the explicit result and its
+counterpart for the implicit result. A parallel ADD changed ASTAT after the
+transfer had sampled the old status. Only the explicit predicate enabled the
+combined-PX transfer. The simulator placed the source in PX2 and cleared PX1.
+The core repeats the named source in both halves, following the documented
+system-register exception and its I0 and PC examples in Programming Reference
+2.4, pp. 2-16–2-17. Silicon confirmation remains open for these sources.
+
+Another 240 authored store probes covered absolute DM, post-modifying DM/PM
+and immediate-indexed PM. Normal and short stores followed the selected lanes.
+Indexed wide stores paired ASTAT and STKY, while absolute wide stores repeated
+the named register in the simulator. For unpaired sources the simulator
+repeated the word in absolute wide stores and used the next UREG selector for
+the high word of indexed wide stores. The core uses the documented unpaired
+replication rule, including LCNTR (p. 2-13), and uses the complementary status
+pair in both addressing forms (pp. 4-95–4-96 and 10-31–10-32). Silicon
+confirmation of the differing wide stores remains open.
+
+## Control-register bit tests
+
+In 576 authored `BIT TST` and `BIT XOR` probes, the CCES 2.12.1 ADSP-21489
+functional simulator updated PEx BTF in SISD and both BTF values in SIMD.
+Each ASTAT or STKY test used the named word in PEx and its counterpart in PEy.
+MODE1, MODE2, MMASK, FLAGS, IRPTL, IMASK, IMASKP and LIRPTL produced the same
+BTF result on both lanes. Probes varied the old BTF values and covered an
+adjacent transfer conditional on TF. The flags and transfer results matched
+the per-lane operands read before the bit test. All other ASTAT bits retained
+their prior values.
+
+## Loop preload writes
+
+In 134 authored probes, the CCES 2.12.1 ADSP-21489 functional simulator
+checked register moves, immediate writes and memory loads into LCNTR.
+The explicit lane predicate controlled the register write. Parallel ADD
+preserved the old source for the move. A post-modifying load updated its
+index once when either predicate was true and kept LCNTR unchanged when
+only PEy was selected. Absolute long-word loads took the upper word.
+Indexed long-word loads took the lower word. Both results held for native
+long views and for the normal-word `(LW)` override.
+
+The simulator took PX2 for `LCNTR = PX`. Programming Reference 2.4,
+p. 2-16, explicitly specifies PX1, which the core uses. Silicon confirmation
+remains open. In the timing probes a type 13a `DO ... UNTIL LCE` immediately
+used the new value after an immediate write, register transfer, absolute DM
+load or post-modifying DM load. The clock bracket around the write and three
+five-word loop turns measured 18 clocks in every case. Adding one or two
+NOPs before the DO added one or two clocks, consistent with Table A-10's
+zero read and effect latency for LCNTR.
+
+## Explicit arithmetic status writes
+
+The CCES 2.12.1 ADSP-21489 functional simulator ran 272 register, immediate,
+bit-operation and predicate probes, 108 focused interlock probes and 64
+memory load probes. An explicit ASTAT write is visible in raw readback at
+the next instruction. An adjacent predicate still uses the preceding flags
+when decode does not stall. With one intervening NOP, a conditional consumer
+uses the new flags and adds one clock. With two NOPs it uses the new flags
+without an extra clock. A masked writer produced no ASTAT interlock. In a
+parallel ADD packet, an adjacent non-branch predicate saw the compute flags
+before the explicit write, and an adjacent conditional branch added two
+clocks and used the new flags. The Core retains the pending predicate sample
+across bounds and snapshots.
+
+Another 48 probes checked unconditional ADD and ADDC with zero, one or two
+NOPs after an explicit write. The carry operand was available to ADDC at
+the next instruction, and neither operation added clocks.
+
+An absolute long load used the upper word and wrote the named ASTAT only.
+An indexed long load placed the low word in the named ASTAT and the high word
+in its peer. Both cases covered native long views and `(LW)` in normal views.
+The simulator accepted attempts to write SF and returned asymmetric reserved
+bits for ASTATx and ASTATy. The Core retains the FIFO-derived SF and masks the
+reserved bits consistently on both lanes, following Programming Reference
+2.4, Table A-6. The differing write masks and conditional-interlock timing
+await silicon confirmation.
+
+## Explicit sticky status writes
+
+The CCES 2.12.1 ADSP-21489 functional simulator ran 88 register, immediate
+and bit-operation probes and another 168 memory and timing probes. Register
+transfers and bit operations kept the explicit and complementary lanes
+independent. A parallel ADD left its ASTAT and data result intact, and the
+explicit STKY transfer replaced the computed sticky bits of its physical
+destination. Direct reads and `BIT TST` saw a completed STKY write or
+arithmetic overflow at the next instruction without an extra clock.
+
+Absolute long loads selected the high word and the named register. Indexed
+long loads selected both words when the explicit predicate was true. A
+PEy-only post-modifying long load left both STKY registers unchanged and
+updated the shared index. This held for native long views and the `(LW)`
+override in normal views.
+
+Programming Reference 2.4, Table A-7, assigns the arithmetic sticky bits to
+both lanes and the DAG, memory and stack fields to STKYx. The core preserves
+the read-only stack fields and masks reserved bits. CCES exposed stack bits
+in both registers and accepted writes to reserved fields and to PEy fields
+that the manual assigns to PEx. For the defined writable fields the core uses the observed bit
+replacement behavior, including zero to clear and one to set. The differing
+mask and software set of arithmetic sticky bits await silicon confirmation.
+
+## Emulation clock reads
+
+In 18 authored probes the CCES 2.12.1 ADSP-21489 functional simulator sampled
+EMUCLK at the execute cycle. Consecutive register reads differed by one.
+An indexed store sampled after two address interlocks when its I register
+was loaded by the preceding instruction. A register transfer paired with
+ADD took the same sample as a plain transfer. In a three-turn, one-word DO,
+the last body read and first successor read measured offsets five and nine
+from the preceding clock read. Native fixtures also seed the counter near a
+low-word rollover and verify EMUCLK2 and replay across a stopped boundary.
+
+The core uses its emulation clock backing plus retired cycles from the
+current native call and the sampled instruction's stalls. It keeps each
+clock observation at an exact execution boundary so a batched loop or
+straight-line grant cannot omit cycles from the sample. Programming
+Reference 2.4, pp. 8-14 and A-31, assigns writes to emulation space.
+
+## Sequencer register reads
+
+The CCES 2.12.1 ADSP-21489 functional simulator ran 113 authored probes.
+PC was the executing word address in linear code, either delay slot, the
+target of a jump, a PM store and a register transfer paired with ADD.
+PCSTKP reflected the pushed CALL frame in both delay slots and the popped
+frame after RTS. The simulator returned the low 24 bits for PCSTK and
+`0x00ffffff` when empty. The core uses the complete 26-bit entry and
+`0x03ffffff` when empty, following Programming Reference 2.4, pp. 4-13
+and A-10. Silicon readback of the tag bits remains unverified.
+
+In the final turn of a three-turn counted DO, the first word of a five-word
+body could read the remaining count of one and the loop address word.
+The second word saw an empty loop stack. Both sampled positions in a
+seven-word body saw the active frame. LADDR and CURLCNTR return
+`0xffffffff` when empty (pp. 4-48–4-49). Native tests also check unpaired
+stores and a retained stack word from an owner-provided stack.
+
+FADDR and DADDR remain open for guest reads. In the simulator, ordinary
+register transfers saw PC+4 and PC+2 in linear code. Another 36 probes
+compared absolute and post-modifying DM and PM stores in linear code and
+both slots of a taken delayed branch. Linear DM stores matched the register
+transfers. Linear PM stores saw PC+3 and PC+1. In the delay slots, DM stores
+saw Fetch1 at target+1 and target+2, while PM stores saw target and target+1.
+Decode redirected in the second slot for DM and remained at the slot's
+PC+1 for PM. A preceding load of the addressing DAG register did not change
+these samples.
+
+Eight further probes executed the same store site three times in a software
+or counted loop. DM offsets remained +4/+2. PM offsets were +3/+1 on the
+first turn and +4/+2 on both later turns. The PM loop took one extra clock
+across all three turns. These observations are consistent with the initial
+PM instruction-fetch cache miss in Programming Reference 2.4, p. 4-80.
+
+### Internal instruction-fetch conflicts
+
+Programming Reference 2.4, pp. 4-80–4-83, and ADSP-214xx Hardware
+Reference 1.1, pp. 4-50–4-51, describe a two-way cache with 16 sets
+indexed by the low four bits of the instruction fetch address. An internal
+instruction fetch consults the cache when it conflicts with a PM data
+access. A miss delays the fetch by one cycle and can install the fetched
+instruction. External instruction fetches use the same cache without a PM
+data conflict.
+
+In 38 additional functional simulator visits, each called routine measured
+`EMUCLK` before and five instructions after `PM(I9,M9)=FADDR`.
+A hit stored PC+4 and elapsed six cycles. A miss stored PC+3 and elapsed
+seven cycles. Sites A, B and C were 16 words apart. D was 17 words after C.
+Each case started with a flush and the cache enabled and unfrozen. Mode
+changes and flushes were separated from the next PM access by NOPs.
+
+| Case | Visits and control changes | Results in visit order |
+| --- | --- | --- |
+| Replacement | A B A C A B D A | miss miss hit miss hit miss miss hit |
+| Disable | A, disable, A B, enable, A B B | miss miss miss hit miss hit |
+| Freeze | A, freeze, A B B, thaw, B B | miss hit miss miss miss hit |
+| Recency during freeze | A B, freeze, A, thaw, C A | miss miss hit miss hit |
+| Invalidate | A A, flush, A A | miss hit miss hit |
+| Invalidate while frozen | A, freeze and flush, A A, thaw, A A | miss miss miss miss hit |
+| Invalidate while disabled | A, disable and flush, A, enable, A A | miss miss miss hit |
+
+Disabling kept the existing entries and bypassed lookup and insertion.
+Freezing suppressed insertion on a miss, while a hit still updated recency.
+`FLUSH CACHE` invalidated the entries in either mode. These are simulator
+observations for internal instruction fetches.
+
+Two PM stores shared a fetch address in eight visits. The linear store
+was at P and the taken delayed jump targeted P+3, with the second store
+in its first slot. With a cold cache, whichever store ran first saw
+FADDR=P+3 and took an extra cycle. The other store then saw FADDR=P+4
+with no extra cycle. Cache identity therefore follows the conflicting
+instruction fetch across paths and is independent of the store's PC or
+data address.
+
+In 48 additional samples, a register transfer read FADDR or DADDR one to
+four instructions before an immediate or delayed jump. The samples kept
+their linear PC+4 and PC+2 offsets for unconditional, taken conditional
+and untaken conditional jumps.
+
+In eight predicated PM load visits and four predicated PM store visits,
+the first visit stalled even when the predicate was false. The false
+load preserved the destination register. The false store preserved RAM
+and the post-modified index. A following true visit to either site hit.
+Address-stage cache arbitration and execute-stage memory effects must
+be accounted for separately.
+
+In four clock-store visits, three consecutive instructions read EMUCLK,
+stored EMUCLK to PM or DM, and read EMUCLK again. The store's clock was
+always one greater than the first read. The last read was two greater on
+the cold PM visit and one greater on the warm PM and both DM visits. The
+miss stretched the execute interval to the successor. An installed-image
+comparison at `517befa` gave intervals of one cycle for both buses and
+retired the three-instruction sequence in three base cycles for both.
+
+### PC stack top writes
+
+Thirty-eight register and immediate write probes and 64 memory load
+probes ran in the CCES 2.12.1 ADSP-21489 functional simulator. In the
+predicated cases only PEx selected the write to the shared PCSTK. A
+parallel ADD transferred the old register operand. An indexed load
+post-modified once when either lane was selected, including the PEy-only
+case that left PCSTK unchanged.
+
+Absolute long-word loads used the upper word for PCSTK and kept PCSTKP.
+Indexed long-word loads also wrote PCSTKP from the upper word when PEx
+was selected. This held on both buses and for a long-word view and the
+`(LW)` normal-word override. The simulator took PX2 for the combined
+`PCSTK = PX` source. The Core uses the PX1 rule for DAG and system
+registers from Programming Reference 2.4, p. 2-16. Silicon readback of
+the combined PX source and the 26-bit PCSTK tags remains unverified.
+
+The control probes redirected RTS after a PCSTK write in either CALL
+delay slot and after a write immediately before RTS. A write immediately
+before CALL updated the previous frame and CALL pushed its own return
+address. The first slot could read the original return address before
+the second slot replaced it. With PCSTKP at zero or 31, the simulator
+returned its empty PCSTK value and ignored the write. The Core uses
+`0x03ffffff` for the empty projection and keeps the stored cells.
+
+### PC stack pointer writes
+
+In 171 CCES 2.12.1 timing probes a register or immediate write to PCSTKP
+left the old pointer, top word and PCFL/PCEM visible to the immediately
+following ordinary read. A read after a NOP saw the new values. The
+write used five bits and kept the physical cells when reducing or
+increasing the depth. Writing 29 set SOVFI, including a repeat write
+after clearing the latch. Writing 30 or 31 set PCFL. The simulator
+allowed a later write after explicitly setting 31. The Core treats
+31 as overflow and ignores the write under Programming Reference 2.4,
+pp. 4-13 and A-11. Silicon behavior after an explicit write of 31
+remains unverified.
+
+In 26 flow probes an adjacent CALL and a PCSTK destination used the
+forwarded depth. An ordinary PCSTK or PCSTKP source still used the old
+depth. The self transfer `PCSTKP = PCSTKP` used the forwarded depth.
+A data store interlocked by a recent DAG load also saw the new
+pointer. RTS and RTS (DB) selected the old return word with zero or
+one intervening NOP. With one NOP the pop operated on the new depth.
+After two NOPs, both the target and pop used the new depth.
+Three follow-up probes checked the counted DO push and the first
+target instruction after a write in the second delay slot of JUMP or
+RTS. DO pushed above the forwarded depth. In both delayed forms the
+target's first read saw the new pointer.
+
+In 72 memory probes, an absolute long-word load used the upper word
+for the named port and left its neighbor untouched. An indexed
+long-word load used the low word for the named port and the high word
+for its neighbor, including when PCSTKP was named. PCSTK wrote the
+current top cell while the PCSTKP change remained pending. These
+results held for native long-word addressing and the `(LW)` override
+on both buses. On a PEy-only conditional indexed load, the index
+advanced and both stack ports retained their values.
+
+Nine repeat-site samples compared DM, PM and PM with `(LW)`. In both
+PM forms the cold visit added one clock and the next instruction read
+the new pointer. Both warm visits kept the old pointer for that read,
+as did all three DM visits. The memory transfers are lowered. Aging the
+pending pointer on the cold PM fetch stall remains part of the
+instruction-cache timing work.
+
+## Current loop counter writes
+
+The CCES 2.12.1 ADSP-21489 functional simulator ran 305 authored probes of
+CURLCNTR. In counted bodies longer than four words, let `E` be the last
+word. A register write at `E-6` or earlier reaches the normal fetch sample
+and its decrement. At `E-5` the sample tests the replacement value and
+the write takes priority over the decrement. A replacement of one exits
+on that turn. A larger replacement remains intact on the repeat edge. At
+`E-4` the sample uses the old value before the write. If the sample pops
+the frame, the write sees the new top, including an enclosing loop in the
+nested cases. A write at `E-3` also sees the frame left by the sample. The
+tests varied initial and replacement counts independently and observed the
+readback and total turns.
+
+An interlocked DM load to CURLCNTR at `E-5` retains the write priority even
+with one or two extra DAG clocks. A DAG stall at `E-4` instead separates
+the sample from the write and restores the decrement. A cold PM access at
+either site also restores the decrement. The core handles the modeled DAG
+stall and refuses PM sequences whose result depends on the unmodeled
+instruction-fetch cache. The Programming Reference, pp. 4-55–4-56,
+prohibits a memory load to CURLCNTR at `E-4` and `IF NOT LCE` immediately
+after a write. Preparation checks both restrictions.
+
+Absolute long-word loads use the upper word, including `(LW)` on a normal
+view. Indexed narrow loads use the addressed word. PEx selects the shared
+register write and either predicate enables post-modification. The empty
+stack ignores a write and reads as `0xffffffff`. The simulator returned
+the written word in an arithmetic DO and on a manually occupied stack,
+without changing LCNTR or the arithmetic termination condition. The core
+preserves that raw readback. Silicon behavior remains open where the
+Programming Reference, p. 4-50, says writes outside a counted DO have no
+effect. Buffered short counted loops, writes to a sequencer-owned LADDR,
+and competing refill or asynchronous events remain open.
+
+## Loop address stack write observations
+
+In 66 authored CCES 2.12.1 ADSP-21489 simulator probes, LADDR writes left
+an empty stack untouched. On a manually occupied stack, register and
+immediate moves replaced the top address word and preserved CURLCNTR and
+LCNTR. PEx selected the write, including for a combined PX source. CCES
+selected PX2, whereas the general system-register moves in Programming
+Reference 2.4, p. 2-16, specify PX1.
+
+On DM and PM, absolute wide loads placed the upper word in LADDR and
+preserved CURLCNTR. Indexed wide loads placed the low word in LADDR and
+the high word in CURLCNTR, with both native long views and `(LW)`. Indexed
+narrow loads used the addressed word. A post-modifying load updated its
+index when either PE was selected and wrote the stack only for PEx.
+Another 24 probes named CURLCNTR in the same wide addressing forms and
+confirmed the inverse indexed pair. The probes used a manually occupied
+stack with no reachable endpoint. Installed fixtures use PX1 for the
+combined PX source following the manual's general system-register rule.
+
+In another 54 authored probes, a 13-word counted DO wrote its end word
+with the same count termination code. Rewriting the same endpoint at
+the sampled sites preserved the loop. When writing `E-2` at the original
+`E-7` or earlier, the loop repeated from the new endpoint. Writing `E-2`
+at `E-6` or `E-5` missed the new fetch sample and displaced the old one.
+Execution fell through with the original counter and a live frame for
+the new address. Extending to `E+2` at `E-5` or earlier used the new
+endpoint for all repeats. At `E-4` or `E-3`, the sample had already
+committed the old endpoint for the current pass. Repeating used the
+replacement on the next pass.
+
+Installed fixtures reproduce these outcomes for plain register and
+immediate writes in outermost long counted loops. Fetch1 samples the old
+address before a simultaneous write. The repeat retains its sampled
+endpoint separately from the raw stack word. The core refuses edited-loop
+sequencer events that need additional timing evidence, including taken
+branches, another DO, IDLE, interlocks, PM transfers, explicit count
+updates and a code handoff. Variants that observe `NOT LCE` retain the
+guard on active address edits pending termination-tail qualification.
+
+Sixteen arithmetic DO probes retained the endpoint and switched between
+EQ and NE. Both switches reached the condition sample when written at
+`E-3` or earlier. A write at `E-2` or later left the original condition
+in effect for that pass. These observations distinguish the fetch sample
+for an endpoint from the later decode sample for its arithmetic condition.
+Twelve further probes moved the endpoint by two words and changed EQ to NE
+in the same write. A write at the original `E-4` or `E-3` retained the old
+endpoint but used the new condition on the first pass. At `E-2` both decisions
+used the old word. An early write to the shorter endpoint could repeat there.
+Missing both endpoint samples left the edited frame on the stack.
+Writes that change a sequencer-owned arithmetic frame remain open.
 
 ## Fixed multiplier details
 

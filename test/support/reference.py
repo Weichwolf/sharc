@@ -579,29 +579,36 @@ def _shifter_result(value: int, astat: int, stky: int, *, overflow: bool = False
     return IntegerResult(value << 8 if write else None, (astat & ~SHIFTER_FLAGS) | flags, stky)
 
 
-def shift(operation: str, raw: int, amount: int, *, astat: int = 0,
-          stky: int = 0) -> IntegerResult:
-    """Normalized signed shift/bit position; operand projection is preparation's job."""
+def shift(operation: str, raw: int, amount: int, *, old_destination: int = 0,
+          astat: int = 0, stky: int = 0) -> IntegerResult:
+    """Use signed shift counts and interpret bit positions as unsigned words."""
     if not isinstance(amount, int) or not -(1 << 31) <= amount < 1 << 31:
         raise ValueError("shift amount must be a signed 32-bit integer")
     x = raw_word(raw)
     overflow = False
-    if operation in ("lshift", "ashift"):
-        overflow = amount > 0  # Independent of whether any nonzero bit is lost.
+    if operation in ("lshift", "lshift_or", "ashift", "ashift_or"):
+        arithmetic = operation.startswith("ashift")
+        source = signed(x) if arithmetic else x
+        overflow = amount > 0
+        if arithmetic and overflow:
+            mathematical = source * 2**min(amount, 32)
+            overflow = mathematical != signed(mathematical)
+            overflow |= operation == "ashift_or" and amount >= 32
         if amount >= 32:
             value = 0
         elif amount >= 0:
             value = x << amount
         else:
-            value = (signed(x) if operation == "ashift" else x) >> min(-amount, 32)
+            value = source >> min(-amount, 32)
+        if operation.endswith("_or"):
+            value |= raw_word(old_destination)
     elif operation == "rot":
         count = amount % 32
         value = (x << count) | (x >> (32 - count))
     elif operation in ("bclr", "bset", "btgl", "btst"):
-        if amount < 0 and operation == "btst":
-            raise Unqualified("negative BTST position has no qualified SZ expectation")
-        overflow = amount > 31
-        bit = 1 << amount if 0 <= amount < 32 else 0
+        position = amount & WORD_MASK
+        overflow = position >= 32
+        bit = 0 if overflow else 1 << position
         value = {"bclr": x & ~bit, "bset": x | bit,
                  "btgl": x ^ bit, "btst": x & bit}[operation]
     else:
@@ -616,8 +623,6 @@ def field(operation: str, raw: int, position: int, length: int, *,
     if any(not isinstance(value, int) or not 0 <= value < 64 for value in (position, length)):
         raise ValueError("field position and length must be unsigned six-bit values")
     x, old = raw_word(raw), raw_word(old_destination)
-    if sign_extend and length == 0:
-        raise Unqualified("sign extension of a zero-length field requires qualification")
     mask = (1 << length) - 1
     if operation in ("deposit", "deposit_or"):
         value = (x & mask) << position
@@ -628,7 +633,7 @@ def field(operation: str, raw: int, position: int, length: int, *,
             value |= old
     elif operation == "extract":
         value = (x >> position) & mask
-        if sign_extend and position + length <= 32 and value & (1 << (length - 1)):
+        if sign_extend and length and position + length <= 32 and value & (1 << (length - 1)):
             value |= WORD_MASK ^ mask
     else:
         raise Unqualified(f"unmodeled field operation: {operation}")
@@ -681,6 +686,7 @@ def bit_fifo(operation: str, fifo: int, pointer: int, *, raw: int = 0,
         if operation == "deposit":
             if pointer + length > 64:
                 raise Unqualified("bit FIFO deposit exceeds available capacity")
+            fifo &= ~((1 << (64 - pointer)) - 1)
             pointer += length
             fifo |= (x & ((1 << length) - 1)) << (64 - pointer)
         else:

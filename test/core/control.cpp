@@ -2,6 +2,7 @@
 #include "../support/check.hpp"
 #include "../support/isa.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -680,6 +681,850 @@ void idle_in_taken_delay_slots() {
   }
 }
 
+void flag_driver_latency() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t flag0_level = 1U;
+  constexpr std::uint32_t flag0_output = 1U << 1;
+  constexpr std::uint32_t flag15_level = 1U << 30;
+  constexpr std::uint32_t flag15_output = 1U << 31;
+  constexpr auto directions = flag0_output | flag15_output;
+  constexpr std::uint32_t btf = 1U << 18;
+  constexpr std::uint64_t set = 0x140500000000;
+  constexpr std::uint64_t clear = 0x142500000000;
+  constexpr std::uint64_t toggle = 0x144500000000;
+  constexpr std::uint64_t test = 0x148500000000;
+  const std::array words{std::uint64_t{0},
+                         std::uint64_t{0},
+                         set | directions,
+                         set | flag0_level,
+                         clear | flag15_level,
+                         toggle | flag15_output,
+                         test | flag15_level,
+                         std::uint64_t{0},
+                         set | flag15_level};
+  fixture::Program program(words);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    (void)core.install(native, fixture::Program::variant_id);
+    core.reset(base);
+    auto registers = core.registers();
+    registers.flags = flag15_level;
+    registers.flag_latches = flag15_level;
+    core.set_registers(registers);
+    check(core.flag_outputs() == 0 && fixture::completed(core.run(3), 3, 3) &&
+              core.flag_outputs() == 0 && core.registers().flags == (directions | flag15_level),
+          "batched prefix applied a FLAGS direction write too early");
+    const auto pending_direction = core.save();
+    check(fixture::completed(core.run_until(4), 1, 1) &&
+              core.flag_outputs() == (directions | flag15_level),
+          "adjacent FLAGS writes lost their driver order");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.flag_outputs() == (directions | flag15_level | flag0_level),
+          "consecutive level writes lost the first latch update");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.flag_outputs() == (directions | flag0_level),
+          "direction toggle took effect before the latch clear");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.flag_outputs() == (flag0_output | flag0_level) &&
+              (core.registers().pe[0].astat & btf) != 0 &&
+              core.registers().flags == (flag0_output | flag15_level),
+          "FLAGS test used the output latch instead of the input sample");
+    const auto settled = core.state();
+    core.restore(pending_direction);
+    registers = core.registers();
+    registers.flags &= ~flag15_level;
+    core.set_registers(registers);
+    check(core.flag_outputs() == 0, "input sample update prematurely published pending drivers");
+    core.restore(pending_direction);
+    check(fixture::completed(core.run(4), 4, 4) && core.state() == settled &&
+              core.flag_outputs() == (flag0_output | flag0_level),
+          "FLAGS snapshot replay changed the retired or effective state");
+    const auto refusal = core.run(2);
+    check(refusal.has_fault && refusal.fault.reason == sharc::FaultReason::unsupported_feature &&
+              refusal.fault.address == base + 8 && refusal.fault.instruction == words.back() &&
+              refusal.progress == sharc::Progress{.instructions = 1, .base_cycles = 1} &&
+              core.registers().flag_latches == flag0_level &&
+              core.flag_outputs() == (flag0_output | flag0_level),
+          "level write to an input failed to preserve the completed prefix");
+  }
+
+  const auto simultaneous =
+      fixture::refusal(fixture::image(sharc::InstructionSet::isa, set | flag0_level | flag0_output),
+                       "simultaneous FLAGS direction and level write was admitted");
+  check(simultaneous.reason == sharc::FaultReason::invalid_encoding,
+        "simultaneous FLAGS direction and level write lost its encoding refusal");
+  const auto level_toggle =
+      fixture::refusal(fixture::image(sharc::InstructionSet::isa, toggle | flag0_level),
+                       "unqualified FLAGS level toggle was admitted");
+  check(level_toggle.reason == sharc::FaultReason::unsupported_instruction,
+        "legal FLAGS level toggle was misclassified");
+}
+
+void delayed_call_in_four_word_do() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto caller = base + 1;
+  constexpr auto endpoint = base + 4;
+  constexpr auto subroutine = base + 8;
+  constexpr std::uint64_t count_in_r9 = 0x0d0900000004;
+  constexpr std::uint64_t call_db = 0x06be04000000;
+  constexpr std::uint64_t rts = 0x0a3e00000000;
+  constexpr std::uint32_t ordinary_call = 1U << 24;
+  constexpr std::uint32_t termination_tag = 1U << 25;
+  constexpr std::uint64_t raw_one = 1U << 8;
+  const std::array words{count_in_r9,
+                         call_db | subroutine,
+                         fixture::add(5, 5, 1),
+                         fixture::add(6, 6, 1),
+                         fixture::add(0, 0, 1),
+                         idle,
+                         std::uint64_t{0},
+                         std::uint64_t{0},
+                         fixture::add(3, 3, 1),
+                         rts};
+  fixture::Program program(words);
+  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  for (const unsigned count : {1U, 2U}) {
+    sharc::Core core(program.memory());
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.pe[0].data[0][1] = raw_one;
+    initial.pe[0].data[0][9] = count * raw_one;
+    fixture::install(core, native, initial);
+    const auto start = core.save();
+    check(fixture::completed(core.run(2), 2, 3) && core.registers().pc == caller + 1 &&
+              core.registers().pc_stack_pointer == count &&
+              core.registers().pc_stack[count - 1] == (ordinary_call | endpoint),
+          "delayed CALL failed to retain its return address and initial fetch count");
+    const auto first_slot = core.save();
+    check(fixture::completed(core.run(4), 4, 8) && core.registers().pc == endpoint,
+          "plain RTS failed to resume the fourth DO word after both delay slots");
+    const auto resumed = core.state();
+    core.restore(first_slot);
+    check(fixture::completed(core.run_until(11), 4, 8) && core.state() == resumed,
+          "delay-slot snapshot changed the buffered DO suffix");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pc == (count == 1 ? endpoint + 1 : caller),
+          "resumed endpoint consumed the wrong number of iterations");
+    if (count == 2) {
+      check(fixture::completed(core.run(1), 1, 1) &&
+                core.registers().pc_stack[0] == (ordinary_call | termination_tag | endpoint),
+            "delayed CALL lost the steady-turn termination tag");
+      check(fixture::completed(core.run(5), 5, 9), "final steady CALL or return failed");
+    }
+    const auto end = core.state();
+    const auto &data = end.registers.pe[0].data[0];
+    check(end.registers.pc == endpoint + 1 && end.registers.pc_stack_pointer == 0 &&
+              end.registers.loop_address_depth == 0 && data[0] == count * raw_one &&
+              data[3] == data[0] && data[5] == data[0] && data[6] == data[0],
+          "DO lost a callee, delay slot or final body effect");
+    core.restore(start);
+    check(!core.run(end.progress.instructions).has_fault && core.state() == end,
+          "batched delayed CALL differs from bounded steps and replay");
+  }
+}
+
+void deferred_arithmetic_do_setup() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto endpoint = base - 8;
+  constexpr auto rewritten_start = endpoint - 1;
+  constexpr std::uint64_t do_eq = 0x0e0000000000;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr unsigned pcstk = 0x64;
+  constexpr auto offset = (endpoint - base) & 0xffffffU;
+  constexpr std::uint32_t call_tag = 1U << 24;
+  constexpr std::uint32_t payload = 0x95;
+  constexpr std::uint64_t raw_payload = std::uint64_t{payload} << 8;
+  const auto code = [&](std::uint32_t start) {
+    return std::array{do_eq | offset,
+                      fixture::immediate(pcstk, start),
+                      fixture::immediate(3, payload),
+                      jump | rewritten_start};
+  };
+  const auto words = code(rewritten_start);
+  fixture::Program program(words);
+  sharc::Core core(program.memory());
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  core.reset(base);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  check(fixture::completed(core.run(1), 1, 1), "backward DO setup failed");
+  const auto initial = core.registers();
+  check(initial.pc_stack_pointer == 1 && initial.pc_stack[0] == base + 1 &&
+            initial.loop_address_depth == 1 && initial.loop_address_stack[0] == endpoint,
+        "deferred DO did not retain its sequential start, endpoint and arithmetic type");
+  const auto setup = core.save();
+  check(fixture::completed(core.run(2), 2, 2), "deferred setup tail refused a register write");
+  const auto rewritten = core.state();
+  check(rewritten.registers.pc_stack[0] == rewritten_start &&
+            rewritten.registers.loop_address_stack[0] == endpoint &&
+            rewritten.registers.pe[0].data[0][3] == raw_payload,
+        "PCSTK update reclassified the deferred arithmetic frame");
+  const auto refused = core.run(1);
+  check(refused.has_fault && refused.progress.instructions == 0 &&
+            refused.fault.address == base + 3 && core.registers() == rewritten.registers,
+        "unqualified transfer consumed a deferred DO instruction or frame");
+  core.restore(setup);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == rewritten,
+        "snapshot lost the deferred setup or PCSTK rewrite");
+
+  const auto tagged_words = code(rewritten_start | call_tag);
+  fixture::Program tagged(tagged_words);
+  sharc::Core guarded(tagged.memory());
+  const auto tagged_image =
+      sharc::Core::compile(tagged.code, {.callbacks = {}, .mode1_context = 0});
+  guarded.reset(base);
+  static_cast<void>(guarded.install(tagged_image, fixture::Program::variant_id));
+  const auto tagged_result = guarded.run(2);
+  check(tagged_result.has_fault && tagged_result.progress.instructions == 1 &&
+            tagged_result.fault.address == base + 1 && guarded.registers().pc_stack[0] == base + 1,
+        "tagged PCSTK immediate changed a deferred DO frame");
+}
+
+constexpr std::uint32_t deferred_ram_id = 55;
+
+void resume_deferred_loop(sharc::Core &core, fixture::Program &program, std::uint32_t target) {
+  constexpr auto mode = sharc::CompileOptions{.callbacks = {}, .mode1_context = 0};
+  constexpr std::uint32_t new_value = 29;
+  constexpr unsigned raw_shift = 8;
+  auto body = program.code;
+  auto &variant = body.variants.front();
+  variant.entries = {target};
+  variant.interrupt_vectors.clear();
+  variant.spans = {variant.spans.back()};
+  variant.layout.regions = {variant.layout.regions.back()};
+  auto data = fixture::normal_region(0, 1, deferred_ram_id);
+  variant.layout.regions.push_back(data);
+  data.space = sharc::MemorySpace::program;
+  data.byte_offset = sizeof(std::uint32_t);
+  variant.layout.regions.push_back(data);
+  variant.deferred_loop = {.start = target, .condition = 1, .program_store_before_fetch = true};
+  const auto incompatible = sharc::Core::compile(body, mode);
+  const auto before = core.state();
+  fixture::throws<sharc::PreparationError>([&] { (void)core.install(incompatible, variant.id); },
+                                           "wrong LADDR condition accepted");
+  check(core.state() == before, "rejected resumed-loop image changed the core");
+
+  variant.deferred_loop->condition = 0;
+  const auto first = sharc::Core::compile(body, mode);
+  (void)core.install(first, variant.id);
+  check(core.state() == before, "binding the restored loop changed architectural state");
+  const auto prefix = core.run(2);
+  check(!prefix.has_fault && prefix.progress.instructions == 2 && core.registers().pc == target &&
+            core.registers().loop_address_depth == 0 && (core.registers().pe[0].astat & 1) != 0,
+        "the late fetch failed to sample the arithmetic result of the parallel store");
+
+  const auto replacement = fixture::immediate(1, new_value);
+  auto &span = variant.spans.front();
+  span.parcels.resize(fixture::Program::word_bytes / sizeof(std::uint16_t));
+  fixture::append(span, replacement);
+  const auto offset = program.bytes.size() - fixture::Program::word_bytes;
+  for (unsigned byte = 0; byte < fixture::Program::word_bytes; ++byte) {
+    program.bytes[offset + byte] = static_cast<std::byte>(replacement >> (byte * raw_shift));
+  }
+  const auto modified = sharc::Core::compile(body, mode);
+  const auto pending = core.state();
+  (void)core.install(modified, variant.id);
+  check(core.state() == pending, "replacing the loop body changed architectural state");
+  const auto completed = core.run(2);
+  check(!completed.has_fault && completed.progress.instructions == 2 &&
+            core.registers().pc == target + 2 && core.registers().loop_address_depth == 0 &&
+            core.registers().pc_stack_pointer == 0 &&
+            core.registers().pe[0].data[0][1] == (new_value << raw_shift),
+        "rewritten word or arithmetic loop drain did not retire");
+}
+
+void deferred_delay_wake() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto end = base - 8;
+  constexpr auto target = end - 1;
+  constexpr auto displacement = (end - base) & 0xffffffU;
+  constexpr std::uint64_t do_eq = 0x0e0000000000;
+  constexpr std::uint64_t jump_db = 0x063e04000000;
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  constexpr unsigned pcstk = 0x64;
+  constexpr unsigned imask = 0x7b;
+  constexpr std::uint8_t p1i = 12;
+  constexpr std::uint32_t enable = 1U << p1i;
+  constexpr std::uint32_t mask_reset = 3;
+  constexpr std::uint32_t interrupt_pc_tag = 1U << 25;
+  constexpr sharc::InterruptRequest completion{.source = p1i, .vector = base + 0x20};
+  constexpr auto parallel_store = 0x302000000000ULL;
+  constexpr auto compute_mask = 0x7fffff;
+  constexpr std::uint64_t end_word = parallel_store | (fixture::add(1, 0, 0) & compute_mask);
+  const std::array words{do_eq | displacement,
+                         fixture::immediate(pcstk, target),
+                         jump_db | target,
+                         idle,
+                         fixture::immediate(imask, 0)};
+  fixture::Program program(words);
+  program.add_span(completion.vector, std::array{rti});
+  program.add_span(target, std::array{std::uint64_t{0}, end_word});
+  program.code.variants.front().interrupt_vectors = {completion};
+  auto prefix = program.code;
+  prefix.variants.front().spans.pop_back();
+  prefix.variants.front().layout.regions.pop_back();
+  const auto native = sharc::Core::compile(prefix, {.callbacks = {}, .mode1_context = 0});
+  std::array<std::byte, 2 * sizeof(std::uint32_t)> ram{};
+  sharc::Core core(program.memory(deferred_ram_id, ram));
+  core.reset(base);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  auto initial = core.registers();
+  initial.mode1 = enable;
+  initial.imask |= enable;
+  core.set_registers(initial);
+
+  const auto blocked = core.run(9);
+  check(fixture::completed(blocked, 4, 4) && blocked.execution == sharc::ExecutionState::sleeping &&
+            core.registers().pc == base + 3 && core.registers().pc_stack[0] == target,
+        "deferred branch lost its frame or retired past first-slot IDLE");
+  const auto sleeping = core.save();
+  check(!core.wake_delayed_idle(p1i), "IDLE woke without an event");
+  core.latch_interrupt(p1i);
+  auto masked = core.registers();
+  masked.imask = mask_reset;
+  core.set_registers(masked);
+  check(!core.wake_delayed_idle(p1i) && core.registers() == masked,
+        "masked P1I changed the sleeping frame");
+  core.restore(sleeping);
+  core.latch_interrupt(p1i);
+  const auto before = core.state().progress;
+  check(core.wake_delayed_idle(p1i) && core.state().progress == before &&
+            core.registers().pc == base + 4 && core.registers().imask == (enable | mask_reset) &&
+            core.interrupt_latched(p1i) && !core.interrupt_ready(completion),
+        "P1I wake consumed the interrupt or skipped the captured final slot");
+  const auto awake = core.save();
+  check(fixture::completed(core.run(1), 1, 2) && core.registers().pc == target &&
+            core.registers().imask == mask_reset && core.registers().loop_address_stack[0] == end &&
+            core.registers().pc_stack_pointer == 1 && core.interrupt_latched(p1i),
+        "the captured IMASK slot failed to complete the original delayed jump");
+  const auto redirected = core.state();
+  core.restore(awake);
+  check(fixture::completed(core.run(1), 1, 2) && core.state() == redirected,
+        "snapshot replay moved the wake or second-slot boundary");
+
+  check(core.interrupt_ready(completion), "the retained branch did not admit P1I at loop entry");
+  core.interrupt(completion);
+  const auto handler = core.registers();
+  check(handler.pc == completion.vector && handler.pc_stack_pointer == 2 &&
+            handler.pc_stack[1] == (target | interrupt_pc_tag) &&
+            handler.loop_address_stack[0] == end && (handler.imaskp & enable) != 0,
+        "P1I entry did not preserve the deferred loop below its interrupt frame");
+  const auto returned = core.run(1);
+  const auto resumed = core.registers();
+  check(fixture::completed(returned, 1, 4) && resumed.pc == target &&
+            resumed.pc_stack_pointer == 1 && resumed.pc_stack[0] == target &&
+            resumed.loop_address_depth == 1 && resumed.loop_address_stack[0] == end &&
+            (resumed.imaskp & enable) == 0 && !core.interrupt_latched(p1i),
+        "RTI did not resume the deferred loop after the acknowledged DMA completion");
+  resume_deferred_loop(core, program, target);
+}
+
+constexpr std::uint32_t cache_pm_word = 0x94000;
+constexpr std::uint64_t pm_load = 0x120000000000 | cache_pm_word;
+constexpr std::uint64_t cache_flush = 0x170200000000;
+
+fixture::Program cache_program(std::span<const std::uint64_t> words, std::uint32_t base) {
+  fixture::Program program(words, base);
+  program.code.variants.front().layout.regions.push_back(
+      {.space = sharc::MemorySpace::program,
+       .first = cache_pm_word,
+       .count = 1,
+       .storage_id = fixture::Program::storage_id,
+       .byte_stride = fixture::Program::word_bytes,
+       .writable = false,
+       .initialized = true});
+  return program;
+}
+
+void cache_invalidation() {
+  constexpr std::uint32_t internal = 0x88000;
+  constexpr std::uint32_t external = 0x200000;
+  constexpr std::uint64_t nop = 0;
+  const std::array words{pm_load, cache_flush, nop, nop, pm_load};
+  for (const auto base : {internal, external}) {
+    auto program = cache_program(words, base);
+    const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+    sharc::Core core(program.memory());
+    core.reset(base);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    check(core.instruction_cache().known_empty, "reset did not invalidate the cache");
+    check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+          "program-memory access hid possible cache contents");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.instruction_cache() ==
+                  sharc::InstructionCacheState{.known_empty = false, .invalidation_pending = true},
+          "FLUSH CACHE effect appeared before the next processor clock");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.instruction_cache().known_empty == (base == internal) &&
+              core.instruction_cache().invalidation_pending == (base == external),
+          "cache invalidation did not distinguish internal and external clocks");
+    check(fixture::completed(core.run(1), 1, 1) && core.instruction_cache().known_empty,
+          "cache invalidation did not settle after the external effect clock");
+    const auto settled = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(2), 2, 2) && core.state() == settled &&
+              core.instruction_cache().known_empty,
+          "cache deadline changed across snapshot restore or native grant sizes");
+    check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+          "program data after FLUSH CACHE did not affect cache knowledge");
+  }
+}
+
+void cache_rejects_program_follower() {
+  const auto base = fixture::code_address;
+  const std::array words{pm_load, cache_flush, pm_load};
+  auto program = cache_program(words, base);
+  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  sharc::Core core(program.memory());
+  core.reset(base);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  const auto result = core.run(3);
+  check(result.has_fault && result.fault.address == base + 2 &&
+            result.progress == sharc::Progress{.instructions = 2, .base_cycles = 2} &&
+            core.instruction_cache().invalidation_pending && !core.instruction_cache().known_empty,
+        "a PM follower retired or changed the flush before the refused access");
+}
+
+void add_visa_code(fixture::Program &program,
+                   std::uint32_t address,
+                   std::span<const std::uint16_t> words) {
+  auto &variant = program.code.variants.front();
+  variant.spans.push_back({.address = address,
+                           .instruction_set = sharc::InstructionSet::visa,
+                           .parcels = {words.begin(), words.end()}});
+  variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
+                                    .view = sharc::MemoryView::short_instruction,
+                                    .first = address,
+                                    .count = words.size(),
+                                    .storage_id = fixture::Program::storage_id,
+                                    .byte_offset = program.bytes.size(),
+                                    .byte_stride = sizeof(std::uint16_t),
+                                    .writable = false,
+                                    .initialized = true});
+  for (const auto word : words) {
+    program.bytes.push_back(static_cast<std::byte>(word));
+    program.bytes.push_back(static_cast<std::byte>(word >> 8));
+  }
+}
+
+void visa_control_flow() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120031;
+  constexpr std::uint32_t routine = 0x120099;
+  constexpr std::uint32_t return_pc = visa + 3;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint32_t call_tag = 1U << 24;
+  constexpr std::uint32_t short_counted_frame = 0x4f000000;
+  constexpr unsigned body_instructions = 4;
+  const std::array words{jump | visa, fixture::immediate(1, final_marker)};
+  fixture::Program program(words);
+  const auto first_parcel = program.bytes.size();
+  constexpr std::array<std::uint16_t, 7> caller{
+      0x06be, 0x0012, 0x0099, 0x0001, 0x063e, 0x0000, base + 1};
+  constexpr std::array<std::uint16_t, 7> callee{
+      0x0c00, 0x0400, 0x0003, 0x0000, 0x0000, 0x0000, 0x0abe};
+  add_visa_code(program, visa, caller);
+  add_visa_code(program, routine, callee);
+  const auto image = fixture::compile(program.code, sharc::ExecutionMode::strict);
+  sharc::Core core(program.memory());
+  core.reset(base);
+  program.bytes[first_parcel] ^= std::byte{1};
+  fixture::throws<sharc::PreparationError>(
+      [&] { (void)core.install(image, fixture::Program::variant_id); },
+      "mismatched VISA instruction parcel accepted");
+  program.bytes[first_parcel] ^= std::byte{1};
+  (void)core.install(image, fixture::Program::variant_id);
+  const auto initial = core.save();
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "classic JUMP did not select the declared VISA entry");
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == routine &&
+            core.registers().pc_stack[0] == (return_pc | call_tag),
+        "VISA CALL did not push its short-word successor");
+  check(!core.run(1).has_fault && core.registers().pc == routine + 3 &&
+            core.registers().loop_address_stack[0] == (short_counted_frame | (routine + 3)),
+        "VISA DO did not use its native-width body and short-word PC");
+  check(!core.run(body_instructions).has_fault && core.registers().pc == routine + 6 &&
+            core.registers().loop_address_depth == 0 && core.registers().pc_stack_pointer == 1,
+        "VISA single-instruction loop did not retire the exact count");
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == return_pc &&
+            core.registers().pc_stack_pointer == 0,
+        "compact VISA RTS did not return to the short-word address");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == return_pc + 1 &&
+            fixture::completed(core.run(1), 1, 4) && core.registers().pc == base + 1 &&
+            core.state().instruction_set == sharc::InstructionSet::isa,
+        "compact NOP or VISA-to-classic jump used the wrong PC units");
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][1] == (final_marker << 8),
+        "classic successor did not run after the mixed-width calls");
+  const auto complete = core.state();
+  core.restore(initial);
+  constexpr unsigned instructions = 11;
+  check(core.run(instructions).progress.instructions == instructions && core.state() == complete,
+        "grouped VISA execution changed the mixed-width result");
+}
+
+void visa_compact_register_moves() {
+  constexpr std::uint32_t visa = 0x120200;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 12> moves{
+      0x0f82,
+      0x8000, // R2 = -32768.
+      0x0f84,
+      0x7fff, // R4 = 32767.
+      0x703f,
+      0x01bf, // R3 = R2.
+      0x7001,
+      0x023f, // IF EQ R4 = R2.
+      0x703f,
+      0x13bf, // M7 = R2.
+      0x0f80,
+      0xffff // R0 = -1.
+  };
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, moves);
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  core.reset(fixture::code_address);
+  (void)core.install(image, fixture::Program::variant_id);
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+        "failed to enter compact register moves");
+  for (unsigned i = 1; i <= 6; ++i) {
+    const auto result = core.run(1);
+    check(!result.has_fault && result.progress.instructions == 1 &&
+              core.registers().pc == visa + 2 * i,
+          "compact register move did not advance two parcels");
+  }
+  const auto registers = core.registers();
+  const auto &r = registers.pe[0].data[0];
+  constexpr std::uint64_t minus_one = 0xffffffff00;
+  constexpr std::uint64_t signed_minimum = 0xffff800000;
+  constexpr std::uint64_t signed_maximum = 0x00007fff00;
+  constexpr std::uint32_t modifier = 0xffff8000;
+  check(r[0] == minus_one && r[2] == signed_minimum && r[3] == signed_minimum &&
+            r[4] == signed_maximum && registers.dag[0][7].modifier == modifier,
+        "compact register moves changed sign extension, the condition, or the DAG modifier");
+}
+
+void visa_compact_compute() {
+  constexpr std::uint32_t visa = 0x120220;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::array<std::uint16_t, 5> words{
+      0x0184,
+      0x0012, // R0 = R1 AND R2 (TYPE 2b).
+      0xcc12, // R1 = R1 AND R2.
+      0xcd13, // R1 = R1 OR R3.
+      0xc411  // R1 = NOT R1.
+  };
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, words);
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  constexpr std::array<std::uint64_t, 4> x{0, 0xffffaaaa00, 0x1234567800, 0x8000000100};
+  constexpr std::array<std::uint64_t, 4> y{0, 0xff0000ff00, 0x1000f0f000, 0x0000000200};
+  constexpr std::uint64_t and_x = 0x1234022800;
+  constexpr std::uint64_t and_y = 0x100000f000;
+  constexpr std::uint64_t final_x = 0x6dcbfdd600;
+  constexpr std::uint64_t final_y = 0xefffff0d00;
+  for (const auto mode : {0U, simd}) {
+    core.reset(fixture::code_address);
+    auto registers = core.registers();
+    registers.mode1 = mode;
+    std::ranges::copy(x, registers.pe[0].data[0].begin());
+    std::ranges::copy(y, registers.pe[1].data[0].begin());
+    core.set_registers(registers);
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+          "failed to enter compact compute");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 2 &&
+              core.registers().pe[0].data[0][0] == and_x,
+          "Type 2b treated packed compute bits as a predicate");
+    constexpr unsigned count = 3;
+    check(fixture::completed(core.run(count), count, count) &&
+              core.registers().pc == visa + words.size(),
+          "Type 2c compute did not advance one parcel per instruction");
+    const auto after = core.registers();
+    check(after.pe[0].data[0][1] == final_x &&
+              after.pe[1].data[0][0] == (mode == simd ? and_y : y[0]) &&
+              after.pe[1].data[0][1] == (mode == simd ? final_y : y[1]),
+          "compact compute lost unconditional execution or lane selection");
+  }
+}
+
+void visa_immediate_shift() {
+  constexpr std::uint32_t visa = 0x120300;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 7> words{
+      0x023e,
+      0,
+      0x0532, // R3 = LSHIFT R2 BY 5.
+      0x0001, // Compact NOP.
+      0x023e,
+      1,
+      0xfc42 // R4 = ASHIFT R2 BY -4.
+  };
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, words);
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  core.reset(fixture::code_address);
+  auto registers = core.registers();
+  constexpr std::uint64_t input = 0x8123456700;
+  registers.pe[0].data[0][2] = input;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+        "failed to enter the uncompressed VISA shifts");
+  constexpr std::uint64_t shifted_left = 0x2468ace000;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3 &&
+            core.registers().pe[0].data[0][3] == shifted_left,
+        "VISA Type 6a LSHIFT did not retire three parcels or lost the shifted bits");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 4,
+        "compact successor did not retire immediately after the uncompressed shift");
+  constexpr std::uint64_t shifted_right = 0xf812345600;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + words.size() &&
+            core.registers().pe[0].data[0][2] == input &&
+            core.registers().pe[0].data[0][4] == shifted_right,
+        "VISA Type 6a ASHIFT lost the negative immediate, sign, or source");
+}
+
+void mode_data_write() {
+  constexpr std::uint32_t circular = 1U << 24;
+  constexpr std::uint32_t rounding = 1U << 16;
+  constexpr std::uint64_t set_circular = 0x140200000000 | circular;
+  constexpr std::uint64_t clear_rounding = 0x142200000000 | rounding;
+  constexpr std::uint64_t modify_i7 = 0x160700000001;
+  constexpr std::uint32_t base = fixture::code_address;
+  constexpr std::uint32_t dag_base = 0x80001;
+  fixture::Program program(std::array{clear_rounding, set_circular, std::uint64_t{}, modify_i7});
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = rounding;
+  registers.dag[0][7].base = dag_base;
+  registers.dag[0][7].index = dag_base;
+  core.set_registers(registers);
+  const auto initial = core.save();
+  constexpr std::uint32_t dag_latch = 1U << 20;
+  const auto check_result = [&core] {
+    const auto result = core.registers();
+    return result.mode1 == circular && result.dag[0][7].index == dag_base + 1 &&
+           (result.irptl & dag_latch) != 0 && result.pc == base + 4;
+  };
+  check(fixture::completed(core.run(4), 4, 6) && check_result(),
+        "MODE1 control writes lost a timing stall or used the earlier circular context");
+  const auto final = core.state();
+  core.restore(initial);
+  check(fixture::completed(core.run(2), 2, 3) && core.registers().mode1 == circular &&
+            core.registers().pc == base + 2 && (core.registers().irptl & dag_latch) == 0,
+        "MODE1 write did not leave the exact prefix before its held successor");
+  const auto held = core.save();
+  check(fixture::completed(core.run(2), 2, 3) && core.state() == final,
+        "bounded MODE1 execution lost the redispatched continuation");
+  core.restore(held);
+  check(fixture::completed(core.run(2), 2, 3) && core.state() == final,
+        "restored MODE1 write lost its pending stall");
+
+  fixture::Program unsafe(std::array{set_circular, modify_i7});
+  const auto unsafe_image = sharc::Core::compile(unsafe.code);
+  sharc::Core guarded(unsafe.memory());
+  (void)guarded.install(unsafe_image, fixture::Program::variant_id);
+  guarded.reset(base);
+  const auto before = guarded.registers();
+  const auto refused = guarded.run(2);
+  check(refused.has_fault && refused.fault.instruction == set_circular &&
+            refused.progress.instructions == 0 && guarded.registers() == before,
+        "MODE1 write with a mode-dependent decoded successor did not refuse atomically");
+}
+
+void mode_register_moves() {
+  constexpr std::uint32_t base = fixture::code_address;
+  constexpr std::uint32_t mode1 = 0x72;
+  constexpr std::uint32_t bank = 1U << 10;
+  constexpr std::uint32_t reserved = 1U << 29;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint64_t from_ustat1 = 0x773e39000000;
+  constexpr std::uint32_t first_value = 0x1122;
+  constexpr std::uint32_t second_value = 0x3344;
+  fixture::Program program(std::array{fixture::immediate(mode1, bank),
+                                      nop,
+                                      fixture::immediate(2, first_value),
+                                      from_ustat1,
+                                      nop,
+                                      fixture::immediate(2, second_value)});
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = reserved;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(3), 3, 4) && core.registers().mode1 == (bank | reserved) &&
+            core.registers().pe[0].data[1][2] == (first_value << 8) &&
+            core.registers().pe[0].data[0][2] == 0,
+        "MODE1 immediate write used the old bank or changed reserved bits");
+  check(fixture::completed(core.run(3), 3, 4) && core.registers().mode1 == reserved &&
+            core.registers().pe[0].data[0][2] == (second_value << 8) &&
+            core.registers().pe[0].data[1][2] == (first_value << 8),
+        "MODE1 restore from USTAT1 failed to select the primary bank");
+}
+
+void mode_memory_loads() {
+  constexpr std::uint32_t ram_address = 0x80420;
+  constexpr std::uint32_t ram_storage = 88;
+  constexpr std::uint32_t compact_entry = 0x120142;
+  constexpr std::uint64_t absolute_mode_load = 0x107200000000;
+  constexpr std::uint16_t compact_mode_load = 0x1072;
+  constexpr std::uint16_t compact_r2_immediate = 0x0f82;
+  constexpr unsigned int parcel_bits = 16;
+  constexpr std::uint32_t alternate_low_bank = 1U << 10;
+  constexpr std::uint32_t preserved = 1U << 29;
+  constexpr std::uint32_t result_word = 0x1327;
+  fixture::Program program(std::array{
+      absolute_mode_load | ram_address, std::uint64_t{0}, fixture::immediate(2, result_word)});
+  const std::array<std::uint16_t, 6> compact_words{
+      compact_mode_load,
+      static_cast<std::uint16_t>(ram_address >> parcel_bits),
+      static_cast<std::uint16_t>(ram_address),
+      1,
+      compact_r2_immediate,
+      result_word};
+  add_visa_code(program, compact_entry, compact_words);
+  program.code.variants.front().entries.push_back(compact_entry);
+  program.code.variants.front().layout.regions.push_back({.first = ram_address,
+                                                          .count = 1,
+                                                          .storage_id = ram_storage,
+                                                          .byte_stride = 4,
+                                                          .initialized = true});
+  std::array storage{std::byte{0}, std::byte{4}, std::byte{0}, std::byte{0x10}};
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory(ram_storage, storage));
+  (void)core.install(image, fixture::Program::variant_id);
+  for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+    const bool compact = isa == sharc::InstructionSet::visa;
+    const auto entry = compact ? compact_entry : fixture::code_address;
+    core.reset(entry, isa);
+    auto registers = core.registers();
+    registers.mode1 = preserved;
+    core.set_registers(registers);
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pc == entry + (compact ? 3U : 1U) &&
+              core.registers().mode1 == (preserved | alternate_low_bank),
+          "absolute MODE1 load lost its word, PC width or reserved bits");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(2), 2, 3) &&
+              core.registers().pe[0].data[1][2] == (result_word << 8) &&
+              core.registers().pe[0].data[0][2] == 0,
+          "memory-loaded MODE1 lost the hold or selected the wrong register bank");
+    const auto finished = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(2), 2, 3) && core.state() == finished,
+          "restoring an absolute MODE1 load lost its pending effect");
+  }
+}
+
+void visa_interrupt_return() {
+  constexpr std::uint32_t foreground = 0x120114;
+  constexpr std::uint32_t handler = 0x120241;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr sharc::InterruptRequest irq{.source = 17, .vector = fixture::code_address + 0x20};
+  constexpr std::uint32_t interrupt_enable = 1U << 12;
+  constexpr std::uint32_t p6_enable = 1U << 10;
+  constexpr std::uint32_t p6_active = 1U << 20;
+  constexpr std::uint32_t irq_tag = 1U << 25;
+  constexpr unsigned int short_bits = 16;
+  constexpr std::uint64_t compact_rti = 0x0bbe00000000;
+  constexpr std::array<std::uint16_t, 3> foreground_words{0x0001, 0x0f81, 0x1234};
+  constexpr std::array<std::uint16_t, 2> handler_words{0x0b80, 0x0bbe};
+
+  fixture::Program program(std::array{jump | foreground});
+  program.add_span(irq.vector, std::array{jump | handler});
+  add_visa_code(program, foreground, foreground_words);
+  add_visa_code(program, handler, handler_words);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(handler + 1);
+  variant.interrupt_vectors.push_back(irq);
+
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  core.reset(fixture::code_address);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  registers.lirptl = p6_enable;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(2), 2, 5) && core.registers().pc == foreground + 1 &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "startup did not reach the interrupted short-word instruction");
+  core.latch_interrupt(irq.source);
+  check(core.interrupt_ready(irq), "a declared native vector refused a short-word continuation");
+  core.interrupt(irq);
+  check(core.registers().pc == irq.vector && core.registers().pc_stack_pointer == 1 &&
+            core.registers().pc_stack[0] == ((foreground + 1) | irq_tag) &&
+            core.registers().lirptl == (p6_enable | p6_active) &&
+            core.state().instruction_set == sharc::InstructionSet::isa,
+        "P6 did not preserve the interrupted short-word PC on native vector entry");
+  check(fixture::completed(core.run(2), 2, 5) && core.registers().pc == handler + 1 &&
+            core.registers().pc_stack_pointer == 1 &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "false compact RTI did not fall through one parcel with the service frame intact");
+  const auto paused = core.save();
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == foreground + 1 &&
+            core.registers().pc_stack_pointer == 0 && core.registers().lirptl == p6_enable &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "taken compact RTI did not restore the original VISA address and finish P6");
+  const auto returned = core.state();
+  core.restore(paused);
+  check(fixture::completed(core.run(1), 1, 4) && core.state() == returned,
+        "replayed compact RTI changed the restored continuation");
+  constexpr std::uint64_t resumed_result = 0x123400;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == foreground + 3 &&
+            core.registers().pe[0].data[0][1] == resumed_result,
+        "the resumed compact immediate did not retire at its saved address");
+  core.reset(handler + 1, sharc::InstructionSet::visa);
+  const auto fault = core.run(1);
+  check(fault.has_fault && fault.progress.instructions == 0 && fault.fault.address == handler + 1 &&
+            fault.fault.instruction == compact_rti && fault.fault.instruction_bits == short_bits &&
+            core.registers().pc_stack_pointer == 0,
+        "unframed compact RTI lost its fault encoding or consumed a stack cell");
+}
+
+void visa_code_alias() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120180;
+  constexpr std::uint64_t dm_store = 0x110000000000;
+  constexpr unsigned register_shift = 8;
+  fixture::Program program(std::array{dm_store | visa});
+  const auto first_parcel = program.bytes.size();
+  add_visa_code(program, visa, std::array<std::uint16_t, 3>{});
+  program.code.variants.front().layout.regions.push_back(
+      {.view = sharc::MemoryView::short_word,
+       .first = visa,
+       .count = 1,
+       .storage_id = fixture::Program::storage_id,
+       .byte_offset = first_parcel,
+       .byte_stride = sizeof(std::uint16_t),
+       .initialized = true});
+  const auto image = fixture::compile(program.code, sharc::ExecutionMode::strict);
+  sharc::Core core(program.memory());
+  core.reset(base);
+  (void)core.install(image, fixture::Program::variant_id);
+  check(fixture::completed(core.run(1), 1, 1), "equal VISA alias store revoked the binding");
+  core.reset(base);
+  auto registers = core.registers();
+  registers.pe[0].data[0][0] = 1U << register_shift;
+  core.set_registers(registers);
+  const auto changed = core.run(1);
+  check(changed.has_fault && changed.progress == sharc::Progress{} &&
+            changed.fault.detail.contains("store may alias prepared instruction storage") &&
+            program.bytes[first_parcel] == std::byte{0} && core.registers().pc == base,
+        "a changed VISA parcel was written without a prepared transition");
+}
+
 } // namespace
 
 int main() {
@@ -699,5 +1544,20 @@ int main() {
     reset_during_delay_slots();
     idle_boundaries();
     idle_in_taken_delay_slots();
+    flag_driver_latency();
+    delayed_call_in_four_word_do();
+    deferred_arithmetic_do_setup();
+    deferred_delay_wake();
+    cache_invalidation();
+    cache_rejects_program_follower();
+    visa_control_flow();
+    visa_compact_register_moves();
+    visa_compact_compute();
+    visa_immediate_shift();
+    mode_data_write();
+    mode_register_moves();
+    mode_memory_loads();
+    visa_interrupt_return();
+    visa_code_alias();
   });
 }

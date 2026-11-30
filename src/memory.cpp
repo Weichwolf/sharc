@@ -20,9 +20,7 @@
 namespace sharc::detail {
 namespace {
 constexpr unsigned normal_bytes = memory_bytes(MemoryView::normal_word);
-constexpr unsigned code_bytes = memory_bytes(MemoryView::instruction);
 constexpr unsigned parcel_bytes = sizeof(std::uint16_t);
-constexpr unsigned parcels_per_instruction = code_bytes / parcel_bytes;
 constexpr unsigned byte_bits = 8;
 constexpr auto address_count = std::uint64_t{1} << 32;
 
@@ -73,7 +71,8 @@ struct StoreSpan {
 };
 
 bool changes_word(const CodeSpan &span, std::uint32_t pc, std::uint64_t first, StoreSpan store) {
-  const auto parcel = std::size_t{pc - span.address} * parcels_per_instruction;
+  const auto code_bytes = memory_bytes(instruction_view(span.instruction_set));
+  const auto parcel = std::size_t{pc - span.address} * (code_bytes / parcel_bytes);
   const auto end = std::min(store.end, first + code_bytes);
   for (auto offset = std::max(store.first, first); offset < end; ++offset) {
     const auto code_byte = offset - first;
@@ -88,15 +87,16 @@ bool changes_word(const CodeSpan &span, std::uint32_t pc, std::uint64_t first, S
 }
 
 bool changes_layout(const CodeVariant &variant, const RegionLayout &layout, StoreSpan store) {
+  const auto code_bytes = memory_bytes(layout.view);
   if (layout.byte_stride < code_bytes || store.end <= layout.byte_offset) { return false; }
   const auto offset = layout.byte_offset;
   const auto first = (std::max(store.first, offset) - offset) / layout.byte_stride;
   const auto end = std::min(layout.count, ((store.end - 1 - offset) / layout.byte_stride) + 1);
   for (auto index = first; index < end; ++index) {
     const auto pc = layout.first + static_cast<std::uint32_t>(index);
-    const auto span = std::ranges::find_if(variant.spans, [pc](const CodeSpan &candidate) {
-      return pc >= candidate.address &&
-             pc - candidate.address < candidate.parcels.size() / parcels_per_instruction;
+    const auto span = std::ranges::find_if(variant.spans, [pc, &layout](const CodeSpan &candidate) {
+      return instruction_view(candidate.instruction_set) == layout.view &&
+             pc >= candidate.address && pc - candidate.address < code_extent(candidate);
     });
     if (span != variant.spans.end() &&
         changes_word(*span, pc, offset + (index * layout.byte_stride), store)) {
@@ -109,14 +109,14 @@ bool changes_layout(const CodeVariant &variant, const RegionLayout &layout, Stor
 
 bool code_storage_declared(const CodeVariant &variant) {
   for (const auto &span : variant.spans) {
-    if (span.instruction_set != InstructionSet::isa) { return false; }
     auto cursor = std::uint64_t{span.address};
-    const auto end = cursor + (span.parcels.size() / parcels_per_instruction);
+    const auto end = cursor + code_extent(span);
     while (cursor < end) {
       auto next = cursor;
       for (const auto &layout : variant.layout.regions) {
-        if (layout.space == MemorySpace::program && layout.view == MemoryView::instruction &&
-            layout.initialized && layout.first <= cursor) {
+        if (layout.space == MemorySpace::program &&
+            layout.view == instruction_view(span.instruction_set) && layout.initialized &&
+            layout.first <= cursor) {
           next = std::max(next, std::uint64_t{layout.first} + layout.count);
         }
       }
@@ -174,15 +174,18 @@ void validate_memory_layout(const CodeVariant &variant, std::string_view identit
              a.first,
              "memory layout exceeds address space");
     }
-    const bool instruction = a.view == MemoryView::instruction;
+    const auto view_group = [](MemoryView view) {
+      return is_instruction_view(view) || view == MemoryView::packed_48 ? view
+                                                                        : MemoryView::normal_word;
+    };
     for (std::size_t j = i + 1; j < regions.size(); ++j) {
       const auto &b = regions[j];
-      if (instruction == (b.view == MemoryView::instruction) && overlaps(a, b)) {
+      if (view_group(a.view) == view_group(b.view) && overlaps(a, b)) {
         refuse(FaultReason::invalid_image,
                identity,
                variant.id,
                a.first,
-               instruction ? "ambiguous instruction memory views" : "ambiguous data memory views");
+               "ambiguous memory views for the same access");
       }
     }
   }
@@ -212,9 +215,7 @@ direct_memory(const PreparedImage &image, std::uint32_t variant_id, const Memory
   std::vector<void *> result(count * 2);
   for (std::size_t i = 0; i < count; ++i) {
     const auto &layout = variant->layout.regions[i];
-    if (!layout.initialized || layout.count == 0 || layout.view == MemoryView::instruction) {
-      continue;
-    }
+    if (!layout.initialized || layout.count == 0 || is_instruction_view(layout.view)) { continue; }
     const auto region =
         std::ranges::find(memory.regions, layout.storage_id, &MemoryRegion::storage_id);
     const auto width = memory_bytes(layout.view);
@@ -244,19 +245,21 @@ bool aliases_code(const CodeVariant &variant, std::size_t region) {
   const auto &data = variant.layout.regions[region];
   const auto data_end = end_offset(data, memory_bytes(data.view));
   return std::ranges::any_of(variant.layout.regions, [&](const auto &code) {
-    return code.space == MemorySpace::program && code.view == MemoryView::instruction &&
+    return code.space == MemorySpace::program && is_instruction_view(code.view) &&
            code.initialized && code.count != 0 && code.storage_id == data.storage_id &&
-           data.byte_offset < end_offset(code, code_bytes) && code.byte_offset < data_end;
+           data.byte_offset < end_offset(code, memory_bytes(code.view)) &&
+           code.byte_offset < data_end;
   });
 }
 
 bool changes_code(const CodeVariant &variant,
                   std::uint64_t payload,
                   MemorySpace space,
+                  MemoryView view,
                   std::uint32_t address) noexcept {
   const auto &regions = variant.layout.regions;
   const auto data = std::ranges::find_if(regions, [&](const RegionLayout &layout) {
-    return layout.space == space && layout.view != MemoryView::instruction && layout.initialized &&
+    return layout.space == space && layout.view == view && layout.initialized &&
            address >= layout.first && std::uint64_t{address} - layout.first < layout.count;
   });
   if (data == regions.end()) { return false; }
@@ -265,7 +268,7 @@ bool changes_code(const CodeVariant &variant,
   const StoreSpan store{
       .first = offset, .end = offset + memory_bytes(data->view), .payload = payload};
   return std::ranges::any_of(regions, [&](const RegionLayout &code) {
-    return code.space == MemorySpace::program && code.view == MemoryView::instruction &&
+    return code.space == MemorySpace::program && is_instruction_view(code.view) &&
            code.initialized && code.storage_id == data->storage_id &&
            changes_layout(variant, code, store);
   });

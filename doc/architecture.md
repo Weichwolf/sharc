@@ -104,6 +104,10 @@ declared entries. The selected caller root survives an exact return bound and
 its snapshot. A shared reload and spill handle the pinned set; an explicit
 `SHARC_POISON_NATIVE_STATE` build verifies that its old Core fields stay untouched
 while native code runs. This build selection changes prepared-code identity.
+A consumer can use `CompileOptions::mode1_context` to prepare one MODE1 context
+per entry using the relevant bits of its supplied value. The native dispatcher
+checks those bits on every entry and resume. The artifact identity includes
+the selection.
 Used I/M/L/B fields remain SSA within each unit; unused DAG PHIs are omitted.
 A packed 32-bit pipeline argument carries the preceding-compute interlock and
 two physical DAG-load dependency tags under the existing native signature.

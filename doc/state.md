@@ -78,6 +78,12 @@ interrupt eligibility uses the previous mask until one further core clock has
 elapsed. The pending effect survives a snapshot and is cleared by reset or
 explicit replacement of IMASK through `set_registers`.
 
+An immediate IRPTL write has the same readback and effect timing. The owner can
+use `interrupt_latched(source)` to arbitrate core latch requests alongside its
+device events. This query reports the effective latch at the current boundary.
+The owner checks eligibility separately before vector entry. The in-service
+latch suppression also applies to writes from guest software.
+
 IRQ2 through IRQ0 and the two timer priorities also push both ASTAT registers
 and MODE1, then clear the MODE1 bits selected by MMASK. Classic RTI restores
 that frame and clears the source's latch and active bit. RTI (DB) is admitted
@@ -101,19 +107,28 @@ interrupt vectors omit this tracking.
 
 `State` adds cumulative instruction/base-cycle progress, instruction set, execution
 state and a latched fault. `Snapshot` is an immutable owning copy of the current
-state, yield request, prepared continuation identity/entry/address and preceding-compute
-history, tagged with the numerical mode. That history preserves the conditional
-branch interlock across run bounds and snapshots. Non-delayed CALL/RTS also retain
+state, yield request, prepared continuation identity/entry/address and pipeline
+history, tagged with the numerical mode. That history preserves conditional
+branch interlocks across run bounds and snapshots. Non-delayed CALL/RTS also retain
 every PC-stack cell, including popped entries; changing a return cell while
 stopped is observed by the guarded native return. Restore replaces that
 state, including clearing a later fault. It does not replace consumer memory or
 bindings. `set_registers` preserves hidden continuation when PC is unchanged;
 replacing PC starts a fresh declared entry and clears its pipeline history.
-Snapshots retain the preceding-compute interlock, two recent physical DAG
-register-load tags and a taken classic delayed transfer's destination and slot
-phase. Cross-Core replay preserves the destination even when a slot changes a
-contributing DAG register. Mode-register writes and declared code transfers
-still need execution and snapshot qualification.
+Snapshots retain the preceding instruction's compute or BTF dependency, two
+recent physical DAG register-load tags and a taken classic delayed transfer's
+destination and slot phase. They also retain the pending sample and age for
+conditions following an explicit ASTAT write. Cross-Core replay preserves
+the destination even when a slot changes a contributing DAG register.
+The history also retains a pending PCSTKP update and the older stack depth
+used to sample the next return. A declared variant transition carries that
+history into the destination. An unrelated prepared entry cannot consume a
+live stack-pointer continuation.
+Owner-delivered interrupt entry uses the depth reached during vector refill
+for the interrupt push. Native replay covers this ordering. Its overlap
+with interrupt recognition remains unverified on silicon.
+Mode-register writes and declared code transfers still need execution and
+snapshot qualification.
 
 For admitted DO forms, snapshots retain the PC-stack ownership of each
 hardware loop frame and its fetch decision. They also retain the pending
@@ -133,6 +148,9 @@ progress forward relative to the middle endpoint and preserves any outer
 decision already reached during the inner drain.
 A counted DO loads LCNTR once. The current count then evolves on the loop
 counter stack while LCNTR continues to hold the setup value.
+An admitted write to LADDR changes the raw endpoint immediately. An
+already scheduled repeat retains the earlier sampled end for its redirect
+and FADDR/DADDR observation. Snapshots retain both values across a bound.
 A qualified CALL saves a suspended terminating tail with its PC-stack entry.
 For a delayed `RTS (LR)`, the tail becomes active after the two return slots.
 An overlapping short CALL also saves the ancestor fetch position and any

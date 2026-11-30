@@ -118,6 +118,8 @@ NativeAbi::NativeAbi(llvm::Module &module,
         llvm::GlobalValue::ExternalLinkage,
         unit.symbol,
         module);
+    // Clang's function sanitizer probes eight bytes before an indirect target.
+    entry->setPrefixData(builder.getInt64(0));
     builder.SetInsertPoint(llvm::BasicBlock::Create(module.getContext(), "entry", entry));
     builder.CreateCall(
         reload_, {entry->getArg(0), entry->getArg(1), function, builder.getInt32(unit.entry)});

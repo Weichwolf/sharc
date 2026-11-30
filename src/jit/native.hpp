@@ -61,10 +61,39 @@ inline constexpr std::size_t io_owner_slot = io_write_slot + 1;
 inline constexpr std::size_t owner_events_slot = io_owner_slot + 1;
 inline constexpr std::size_t code_owner_slot = owner_events_slot + 1;
 inline constexpr std::size_t code_check_slot = code_owner_slot + 1;
-inline constexpr std::size_t interrupt_mask_slot = code_check_slot + 1;
-inline constexpr std::size_t previous_interrupt_mask_slot = interrupt_mask_slot + 1;
+inline constexpr std::size_t fifo_slot = code_check_slot + 1;
+inline constexpr std::size_t fifo_pointer_slot = fifo_slot + 2;
+inline constexpr std::size_t mode2_slot = fifo_pointer_slot + 2;
+inline constexpr std::size_t px_slot = mode2_slot + 1;
+inline constexpr std::size_t ustat_slot = px_slot + 1;
+inline constexpr unsigned ustat_register_count = 4;
+inline constexpr std::size_t mode_mask_slot = ustat_slot + ustat_register_count;
+inline constexpr std::size_t flags_slot = mode_mask_slot + 1;
+inline constexpr std::size_t interrupt_mask_slot = flags_slot + 1;
+inline constexpr std::size_t interrupt_mask_pointer_slot = interrupt_mask_slot + 1;
+inline constexpr std::size_t extended_interrupt_slot = interrupt_mask_pointer_slot + 1;
+inline constexpr std::size_t astat_effect_slot = extended_interrupt_slot + 1;
+inline constexpr std::size_t loop_retarget_slot = astat_effect_slot + 1;
+inline constexpr std::size_t previous_interrupt_mask_slot = loop_retarget_slot + 1;
 inline constexpr std::size_t interrupt_mask_effect_slot = previous_interrupt_mask_slot + 1;
-inline constexpr std::size_t register_pointer_count = interrupt_mask_effect_slot + 1;
+inline constexpr std::size_t previous_interrupt_latch_slot = interrupt_mask_effect_slot + 1;
+inline constexpr std::size_t interrupt_latch_effect_slot = previous_interrupt_latch_slot + 1;
+inline constexpr std::size_t flag_latch_slot = interrupt_latch_effect_slot + 1;
+inline constexpr std::size_t previous_flag_output_slot = flag_latch_slot + 1;
+inline constexpr std::size_t flag_effect_slot = previous_flag_output_slot + 1;
+inline constexpr std::size_t previous_interrupt_mode_slot = flag_effect_slot + 1;
+inline constexpr std::size_t interrupt_mode_effect_slot = previous_interrupt_mode_slot + 1;
+inline constexpr std::size_t lirptl_mask_effect_slot = interrupt_mode_effect_slot + 1;
+inline constexpr std::size_t cache_follower_slot = lirptl_mask_effect_slot + 1;
+inline constexpr std::size_t register_pointer_count = cache_follower_slot + 1;
+inline constexpr std::uint32_t flag_level_mask = 0x55555555;
+inline constexpr std::uint32_t flag_direction_mask = ~flag_level_mask;
+inline constexpr std::uint32_t interrupt_mode_bits = (1U << 11) | (1U << 12);
+inline constexpr unsigned lirptl_enable_shift = 10;
+inline constexpr unsigned lirptl_pointer_shift = 20;
+inline constexpr std::uint32_t lirptl_latch_mask = (1U << lirptl_enable_shift) - 1;
+inline constexpr std::uint32_t lirptl_enable_mask = lirptl_latch_mask << lirptl_enable_shift;
+inline constexpr std::uint32_t lirptl_pointer_mask = lirptl_latch_mask << lirptl_pointer_shift;
 inline constexpr std::uint8_t owner_yield_event = 1;
 inline constexpr std::uint8_t code_write_event = 2;
 
@@ -78,6 +107,9 @@ inline constexpr unsigned suspended_call_state_words = 4 + loop_stack_capacity +
 inline constexpr std::uint32_t loop_pc_index_mask = 31;
 inline constexpr std::uint32_t loop_frame_live = 1U << 5;
 inline constexpr std::uint32_t loop_repeat_scheduled = 1U << 6;
+inline constexpr std::uint32_t loop_counter_written = 1U << 7;
+inline constexpr std::uint32_t loop_frame_deferred = 1U << 8;
+inline constexpr std::uint32_t loop_retarget_live = maximum_pc + 1U;
 inline constexpr unsigned loop_fetch_distance = 4;
 inline constexpr unsigned loop_decode_distance = 2;
 inline constexpr unsigned loop_refill_end_shift = 24;
@@ -86,6 +118,15 @@ inline constexpr std::uint64_t counted_loop_tail = 1ULL << 49;
 inline constexpr std::uint64_t loop_call_live = 1ULL << 63;
 inline constexpr std::uint32_t pc_call_tag = 1U << 24;
 inline constexpr std::uint32_t pc_sequencer_tag = 1U << 25;
+inline constexpr unsigned pc_stack_pointer_bits = 5;
+inline constexpr std::uint32_t pc_stack_pointer_mask = (1U << pc_stack_pointer_bits) - 1;
+// Bits in the packed native pipeline word, following the DAG and ASTAT history.
+inline constexpr unsigned pending_pc_stack_shift = 21;
+inline constexpr unsigned prior_pc_stack_shift = pending_pc_stack_shift + pc_stack_pointer_bits + 1;
+inline constexpr std::uint32_t pending_pc_stack_valid = 1U << pc_stack_pointer_bits;
+inline constexpr std::uint32_t pending_pc_stack_mask =
+    (pending_pc_stack_valid | pc_stack_pointer_mask) << pending_pc_stack_shift;
+inline constexpr std::uint32_t prior_pc_stack_mask = pc_stack_pointer_mask << prior_pc_stack_shift;
 inline constexpr std::uint32_t interrupt_status_frame = 1U << 8;
 
 enum ShortLoopWord : std::uint8_t {
@@ -146,8 +187,11 @@ enum ControlSlot : std::uint8_t {
   memory_address,
   memory_space,
   fault_instruction,
+  fault_instruction_bits,
   resume_entry,
   io_word,
+  cache_flush_latency,
+  cache_possible_fill,
   control_count
 };
 enum class NativeExit : std::uint8_t {
@@ -167,7 +211,21 @@ enum class NativeExit : std::uint8_t {
   interrupt_return,
   invalid_interrupt_return,
   interrupt_return_slots,
-  interrupt_return_redirect
+  interrupt_return_redirect,
+  invalid_fifo,
+  unsupported_memory_width,
+  unsupported_pc_stack_write,
+  unsupported_pc_stack_pointer_write,
+  unsupported_loop_counter_write,
+  unsupported_pm_loop_counter_write,
+  unsupported_loop_address_write,
+  unsupported_flag_write,
+  unsupported_deferred_loop,
+  cache_flush,
+  invalid_cache_follower,
+  mode_transition,
+  unsupported_mode_write,
+  unsupported_lirptl_write
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;
@@ -216,16 +274,27 @@ direct_memory(const PreparedImage &image, std::uint32_t variant, const Memory &m
 [[nodiscard]] bool changes_code(const CodeVariant &variant,
                                 std::uint64_t payload,
                                 MemorySpace space,
+                                MemoryView view,
                                 std::uint32_t address) noexcept;
 
 [[nodiscard]] constexpr unsigned memory_bytes(MemoryView view) {
   switch (view) {
-    case MemoryView::short_word: return 2;
+    case MemoryView::short_word:
+    case MemoryView::short_instruction: return 2;
     case MemoryView::normal_word: return 4;
     case MemoryView::long_word: return 8;
     case MemoryView::instruction: return 6;
     case MemoryView::extended: return 5;
+    case MemoryView::packed_48: return 6;
   }
   return 0;
+}
+
+[[nodiscard]] constexpr MemoryView instruction_view(InstructionSet set) {
+  return set == InstructionSet::visa ? MemoryView::short_instruction : MemoryView::instruction;
+}
+
+[[nodiscard]] constexpr bool is_instruction_view(MemoryView view) {
+  return view == MemoryView::instruction || view == MemoryView::short_instruction;
 }
 } // namespace sharc::detail

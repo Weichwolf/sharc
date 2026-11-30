@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <sharc/memory.hpp>
 #include <span>
 #include <stdexcept>
@@ -74,7 +75,9 @@ struct Registers {
   std::uint8_t status_depth{};
   std::uint32_t lcntr{};
   std::uint64_t px{}; // PX1 = low 32 bits; PX2 = high 32 bits.
-  std::uint32_t mode1{}, mode2{}, mmask{}, flags{};
+  std::uint32_t mode1{}, mode2{}, mmask{};
+  std::uint32_t flags{};        // Directions in odd bits, external pin samples in even bits.
+  std::uint32_t flag_latches{}; // Output latches in the even FLAGS bit positions.
   std::uint32_t irptl{}, imask{}, imaskp{}, lirptl{};
   std::array<std::uint32_t, 4> ustat{};
   std::uint32_t tperiod{}, tcount{};
@@ -85,6 +88,12 @@ struct Registers {
 struct Progress {
   std::uint64_t instructions{}, base_cycles{};
   bool operator==(const Progress &) const = default;
+};
+
+struct InstructionCacheState {
+  bool known_empty{};
+  bool invalidation_pending{};
+  bool operator==(const InstructionCacheState &) const = default;
 };
 
 struct Fault {
@@ -143,12 +152,22 @@ struct InterruptRequest {
   std::uint32_t vector{};
 };
 
+struct DeferredArithmeticLoop {
+  std::uint32_t start{};
+  std::uint8_t condition{};
+  // The owner completes a conflicting end fetch after the parallel PM store.
+  bool program_store_before_fetch{};
+  bool operator==(const DeferredArithmeticLoop &) const = default;
+};
+
 struct CodeVariant {
   std::uint32_t id{};
   std::vector<CodeSpan> spans;
   std::vector<std::uint32_t> entries;
   std::vector<InterruptRequest> interrupt_vectors;
   VariantLayout layout;
+  // A two-word type-0 loop already established by guest code.
+  std::optional<DeferredArithmeticLoop> deferred_loop = std::nullopt;
 };
 
 struct CodeTransition {
@@ -172,6 +191,9 @@ struct CompileOptions {
   ExecutionMode mode{ExecutionMode::strict};
   MemoryMode memory_mode{MemoryMode::exact};
   std::vector<CallbackBinding> callbacks;
+  // Compile only the relevant MODE1 bits from this supplied context.
+  // Execution checks those bits at each native entry or resume.
+  std::optional<std::uint32_t> mode1_context = std::nullopt;
 };
 
 struct NativeSymbol {
@@ -208,6 +230,12 @@ struct PreparationReport {
   std::size_t native_bytes{};
 };
 
+struct AbsoluteDataAccess {
+  std::uint32_t variant{}, pc{}, address{};
+  bool write{};
+  bool operator==(const AbsoluteDataAccess &) const = default;
+};
+
 class SemanticImage {
 public:
   SemanticImage() = default;
@@ -226,6 +254,9 @@ class NativeImage {
 public:
   NativeImage() = default;
   [[nodiscard]] PreparationReport report() const;
+  // Static absolute DM word operands. The owner decides which addresses are devices.
+  // Indexed, PM and forced long-word forms are outside this list.
+  [[nodiscard]] std::span<const AbsoluteDataAccess> absolute_data_accesses() const noexcept;
 
 private:
   struct Impl;
@@ -268,6 +299,14 @@ public:
   [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
   [[nodiscard]] RunResult run_until(std::uint64_t base_cycle_deadline);
   void request_yield() noexcept;
+  // Effective FLAGS outputs. Odd bits enable the drivers, even bits are driven high.
+  [[nodiscard]] std::uint32_t flag_outputs() const noexcept;
+  [[nodiscard]] InstructionCacheState instruction_cache() const noexcept;
+  [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
+  // Sample a maskable interrupt event at an owner boundary.
+  void latch_interrupt(std::uint8_t source);
+  // Release a held first delay slot on the selected, enabled P1I event.
+  [[nodiscard]] bool wake_delayed_idle(std::uint8_t source);
   [[nodiscard]] bool interrupt_ready(const InterruptRequest &request) const noexcept;
   void interrupt(const InterruptRequest &request);
   // Reset at the consumer's restart address, keeping the installed image and elapsed progress.

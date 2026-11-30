@@ -25,6 +25,117 @@ constexpr std::uint64_t after_inner_return = 18;
 constexpr std::uint64_t after_outer_return = 22;
 constexpr std::uint64_t asleep = 24;
 
+void irq_mode_bit_write(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t set = 0x140200000000;
+  constexpr std::uint64_t clear = 0x142200000000;
+  constexpr std::uint64_t toggle = 0x144200000000;
+  const std::array main{std::uint64_t{0},
+                        set | interrupt_enable,
+                        clear | interrupt_enable,
+                        std::uint64_t{0},
+                        toggle | nesting_enable,
+                        std::uint64_t{0},
+                        idle};
+  const std::array handler{rti};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, handler);
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.imask |= irq2_mask;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().mode1 == interrupt_enable &&
+            !core.interrupt_ready(irq2),
+        "MODE1 enable affected IRQ admission before its Decode hold");
+  const auto pending_enable = core.save();
+  check(fixture::completed(core.run_until(3), 1, 2) && core.registers().mode1 == 0 &&
+            core.interrupt_ready(irq2),
+        "consecutive MODE1 writes lost the hold or delayed interrupt admission");
+  const auto pending_clear = core.save();
+  check(fixture::completed(core.run(1), 1, 2) && !core.interrupt_ready(irq2),
+        "MODE1 clear failed to take effect after its Decode hold");
+  const auto settled = core.state();
+  check(fixture::completed(core.run(2), 2, 3) && core.registers().mode1 == nesting_enable &&
+            !core.interrupt_ready(irq2),
+        "MODE1 nesting toggle changed IRPTEN or omitted its Decode hold");
+  core.restore(pending_enable);
+  check(!core.interrupt_ready(irq2) && fixture::completed(core.run(2), 2, 4) &&
+            !core.interrupt_ready(irq2) && core.state() == settled,
+        "snapshot lost the pending MODE1 enable or follower hold");
+  core.restore(pending_clear);
+  core.interrupt(irq2);
+  check(fixture::completed(core.run(1), 1, 4) && !core.interrupt_ready(irq2),
+        "MODE1 hold survived interrupt entry or dropped the visible IRQ mode");
+
+  core.reset(base);
+  registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  registers.imask |= irq2_mask;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(3), 3, 4) && core.interrupt_ready(irq2),
+        "unchanged MODE1 write skipped its Decode hold");
+}
+
+void lirptl_mask_write(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t set = 0x140d00000000 | p6_enable;
+  constexpr std::uint64_t clear = 0x142d00000000 | p6_enable;
+  constexpr std::uint64_t toggle = 0x144d00000000 | p6_enable;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint32_t reserved = 1U << 30;
+  fixture::Program program(std::array{set, nop, clear, nop, toggle, nop, idle});
+  program.add_span(irq2.vector, std::array{rti});
+  program.add_span(p6.vector, std::array{rti});
+  program.code.variants.front().interrupt_vectors = {irq2, p6};
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(image, fixture::Program::variant_id);
+  const auto reset = [&core] {
+    core.reset(base);
+    auto registers = core.registers();
+    registers.mode1 = interrupt_enable;
+    registers.imask |= irq2_mask;
+    registers.lirptl = reserved;
+    core.set_registers(registers);
+  };
+  reset();
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().lirptl == (reserved | p6_enable),
+        "BIT SET did not commit the LIRPTL mask read view");
+  core.latch_interrupt(p6.source);
+  check(core.interrupt_latched(p6.source) && !core.interrupt_ready(p6) &&
+            !core.interrupt_ready(irq2),
+        "LIRPTL effect clock permitted service or dropped a newly latched interrupt");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.interrupt_ready(p6),
+        "LIRPTL mask did not settle after one processor clock");
+  const auto settled = core.state();
+  core.restore(pending);
+  check(!core.interrupt_ready(p6) && fixture::completed(core.run(1), 1, 1) &&
+            core.state() == settled,
+        "snapshot failed to retain the pending LIRPTL effect");
+  core.interrupt(p6);
+  check(fixture::completed(core.run(1), 1, 4) && !core.interrupt_latched(p6.source) &&
+            core.registers().lirptl == (reserved | p6_enable),
+        "extended IRQ return did not preserve the raw mask");
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().lirptl == reserved &&
+            !core.interrupt_ready(p6),
+        "BIT CLR did not settle the LIRPTL mask without modifying reserved fields");
+  check(fixture::completed(core.run(2), 2, 2) && core.interrupt_ready(p6),
+        "BIT TGL did not settle the enabled mask");
+
+  for (const auto request : {irq2, p6}) {
+    reset();
+    core.latch_interrupt(request.source);
+    const auto before = core.registers();
+    const auto result = core.run(1);
+    check(result.has_fault && result.fault.instruction == set &&
+              result.progress == sharc::Progress{} && core.registers() == before,
+          "LIRPTL mask write during pending service did not refuse atomically");
+  }
+}
+
 void irq_mask_write(sharc::ExecutionMode mode) {
   constexpr unsigned imask = 0x7b;
   constexpr std::uint32_t reserved = 1U << 7;
@@ -68,6 +179,137 @@ void irq_mask_write(sharc::ExecutionMode mode) {
   check(replay.interrupt_ready(irq2) && fixture::completed(replay.run(1), 1, 1) &&
             !replay.interrupt_ready(irq2) && replay.state() == settled,
         "snapshot lost the pending IMASK clear");
+}
+
+void irq_control_bits(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t set_mask = 0x140b00000000;
+  constexpr std::uint64_t clear_latch = 0x142a00000000;
+  constexpr std::uint64_t toggle_mask = 0x144b00000000;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint32_t reset_bits = 3;
+  constexpr std::uint32_t reserved_bit = 1U << 7;
+  constexpr std::uint32_t other_source = 1U << 9;
+  const std::array main{set_mask | irq2_mask | reserved_bit,
+                        nop,
+                        clear_latch | irq2_mask | reset_bits,
+                        nop,
+                        toggle_mask | irq2_mask,
+                        nop,
+                        idle};
+  const std::array handler{rti};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, handler);
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  registers.imask |= other_source;
+  registers.irptl = irq2_mask | other_source | 1U;
+  core.set_registers(registers);
+
+  const auto preserved_mask = reset_bits | other_source;
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().imask == (preserved_mask | irq2_mask) && !core.interrupt_ready(irq2),
+        "IMASK BIT SET changed unrelated bits or admitted an interrupt too early");
+  check(fixture::completed(core.run(1), 1, 1) && core.interrupt_ready(irq2),
+        "IMASK BIT SET failed to take effect after one clock");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().irptl == (other_source | 1U) &&
+            core.interrupt_ready(irq2),
+        "IRPTL BIT CLR changed preserved bits or suppressed the pending request too early");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(3), 3, 3) && core.registers().imask == preserved_mask &&
+            !core.interrupt_latched(irq2.source),
+        "interrupt bit changes did not settle while retaining the unrelated request");
+  const auto settled = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run_until(settled.progress.base_cycles), 3, 3) &&
+            core.state() == settled,
+        "deferred IRPTL bit effect differed after snapshot replay");
+}
+
+void irq_latch_write(sharc::ExecutionMode mode) {
+  constexpr unsigned irptl = 0x7a;
+  constexpr std::uint32_t initial_latch = 1;
+  constexpr std::uint32_t ignored_bits = (1U << 7) | 2U;
+  const std::array main{fixture::immediate(irptl, irq2_mask | ignored_bits),
+                        fixture::immediate(irptl, 0),
+                        std::uint64_t{0},
+                        idle};
+  const std::array handler{fixture::immediate(irptl, irq2_mask), rti};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, handler);
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  registers.imask |= irq2_mask;
+  registers.irptl = initial_latch;
+  core.set_registers(registers);
+
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().irptl == (initial_latch | irq2_mask) &&
+            !core.interrupt_latched(irq2.source),
+        "IRPTL readback or deferred software latch is wrong");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().irptl == initial_latch &&
+            core.interrupt_latched(irq2.source) && core.interrupt_ready(irq2),
+        "back-to-back IRPTL writes did not expose the earlier request");
+  const auto pending_clear = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && !core.interrupt_latched(irq2.source),
+        "IRPTL clear failed to age through the next clock");
+  core.restore(pending_clear);
+  core.latch_interrupt(irq2.source);
+  core.latch_interrupt(p6.source);
+  check(core.registers().irptl == (initial_latch | irq2_mask) &&
+            core.interrupt_latched(p6.source) && !core.interrupt_ready(p6) &&
+            fixture::completed(core.run(1), 1, 1) && core.interrupt_latched(irq2.source),
+        "new owner event was masked or lost when the older software clear matured");
+  core.restore(pending_clear);
+  check(core.interrupt_latched(irq2.source), "snapshot lost the effective software request");
+  core.interrupt(irq2);
+  core.latch_interrupt(irq2.source);
+  check(core.registers().irptl == initial_latch,
+        "owner event re-latched a source already in service");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().irptl == initial_latch &&
+            !core.interrupt_latched(irq2.source),
+        "IRPTL re-latched a source already in service");
+}
+
+void irq_during_pc_stack_write() {
+  constexpr unsigned pcstkp = 0x65;
+  constexpr auto full = sharc::Registers::pc_stack_capacity;
+  const std::array<std::uint64_t, 2> main{fixture::immediate(pcstkp, 1), 0};
+  const std::array handler{rti};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, handler);
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  sharc::Registers initial;
+  initial.pc = base;
+  initial.pc_stack_pointer = full;
+  initial.mode1 = interrupt_enable;
+  initial.imask = irq2_mask;
+  fixture::install(core, native, initial);
+  check(!core.interrupt_ready(irq2) && fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pc_stack_pointer == full && core.interrupt_ready(irq2),
+        "IRQ admission during PCSTKP latency used the old full stack");
+  const auto pending = core.save();
+  core.interrupt(irq2);
+  const auto entered = core.state();
+  check(entered.registers.pc_stack_pointer == 2 &&
+            entered.registers.pc_stack[1] == (irq_tag | (base + 1)),
+        "an interrupt during PCSTKP latency pushed on the wrong stack cell");
+  core.restore(pending);
+  core.interrupt(irq2);
+  check(core.state() == entered && fixture::completed(core.run(1), 1, 4) &&
+            core.registers().pc == base + 1 && core.registers().pc_stack_pointer == 1,
+        "IRQ entry or RTI lost the pending pointer change after snapshot replay");
 }
 
 void nested_service(sharc::Core &core,
@@ -587,12 +829,17 @@ void irq_shadow_after_call_refill() {
 int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
+      irq_mode_bit_write(mode);
+      irq_control_bits(mode);
       irq_mask_write(mode);
+      lirptl_mask_write(mode);
+      irq_latch_write(mode);
       irq_deadlines(mode);
       irq_in_counted_loop(mode);
       irq_shadow_after_arithmetic_abort(mode);
     }
     irq_stack_limits();
+    irq_during_pc_stack_write();
     irq_conditional_return();
     irq_shadow_after_do();
     irq_shadow_after_short_count_expires();

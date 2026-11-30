@@ -2,22 +2,22 @@
 
 Coverage is partial. Format recognition during preparation does not establish
 operand legality or execution coverage. Initial installed LLVM images execute a
-classic ISA subset described below. S2 expectation generation is complete at its
+classic ISA and VISA subset described below. S2 expectation generation is complete at its
 stated scope; full numerical qualification and S3 native execution are incomplete; no complete profile or benchmark acceptance
 is claimed.
 
 | Area | Required evidence | Status |
 |---|---|---|
-| Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: data/DAG transfers, fixed ALU/ROT, direct/indirect flow, normal-word pre-indexed and parallel post-indexed memory, immediate DAG modify/reverse, NOP |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Unimplemented |
-| Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed ALU, multiplier/MR, fixed multifunction, register-count ROT and bank/SIMD execution |
+| Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP and immediate RTS/RTI, selected uncompressed forms and immediate single-body counted DO |
+| Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
-| Parallel operations | Old operands, memory aliases, register exchanges and ordered partial effects | Partial: raw register moves/swaps and type 1a normal-word PM/DM with supported fixed compute |
-| Address generation and memory | Both DAGs, modulo/reverse addressing, PM/DM and physical view aliases | Partial: normal-word pre-indexing, immediate modify/reverse and DAG register-load dependencies |
+| Parallel operations | Old operands, memory aliases, register exchanges and ordered partial effects | Partial: raw register moves/swaps, type 1a PM/DM, and predicated single-bus transfers with data or DAG register operands |
+| Address generation and memory | Both DAGs, modulo/reverse addressing, PM/DM and physical view aliases | Partial: absolute and indexed transfers, physical DAG banks and long-word pairs, circular and bit-reverse addressing, and DAG load dependencies |
 | Sequencer and control | Delayed flow, DO/loop endpoints, LR, stacks, reset and interrupts | Partial: classic direct/indirect transfers, hardware DO and admitted reentry, reset, declared maskable vectors, admitted RTI and IDLE |
-| Chip-profile boundaries | ADSP-21489 memory/vector parameters and explicit I/O ownership | Unimplemented |
-| JIT coherence and hosts | Self-modifying aliases, natural loops, precise exits, x86-64 and ARM64 | Unimplemented |
+| Chip-profile boundaries | ADSP-21489 memory/vector parameters and explicit I/O ownership | Partial: declared layouts, vectors and I/O. Timer and unresolved exceptions remain open |
+| JIT coherence and hosts | Self-modifying aliases, natural loops, precise exits, x86-64 and ARM64 | Partial: cached IR, native loops, precise exits and declared code-write handoffs on Linux x86-64. macOS ARM64 remains untested |
 
 ## S1 preparation evidence (complete milestone)
 
@@ -51,6 +51,59 @@ implementation and installed-image qualification in S3/S4. They are not claimed
 as execution coverage. S2 expectation generation is documented separately below.
 
 ## Initial native execution (S3 incomplete)
+
+Prepared VISA spans validate each live instruction parcel and keep executable
+short-word layouts distinct from data layouts. The ISA/VISA control fixture
+branches in both directions, pushes a short-word CALL return address, runs a
+single uncompressed counted body and returns through compact RTS. Mixed-length
+sequential PC, buffered loop state, grouped execution, changed parcel detection
+and code alias refusal have independent expectations. The qualified loop uses
+an immediate count of at least two. Its body occupies three short words.
+
+Uncompressed VISA direct ordinary flow, absolute memory, immediate register
+moves, system bit operations and NOP reuse the classic lowering. Type 5b
+uses the classic conditional register transfer with the compressed no-compute
+tag. Type 17b extends its signed 16-bit immediate to the 32-bit register
+input, following the legacy `imm16visa` range in the SHARC+ programming
+reference. The compact register fixture verifies two-parcel PC advances,
+signed boundaries, a false predicate and a DAG modifier write. Compact NOP
+and immediate RTS/RTI use their one-parcel length. Interrupts at an unlooped
+VISA boundary enter the declared native vector. The installed P6 fixture
+jumps from that vector to a compact handler and checks the tagged short-word
+frame, false predicate, precise compact fault and restored continuation.
+The visible sequential pipeline addresses use nominal three-parcel fetch
+bursts and the admitted loop's short buffer state. Mixed-width IAB timing,
+delayed VISA flow, VISA loop interrupt entry and remaining compact and
+hardware-loop forms are open.
+
+VISA Type 2a retains its encoded predicate. Type 2b and Type 2c use the
+unconditional compute path with two- and one-parcel PC steps respectively
+(Programming Reference rev. 2.4, 9-10, 10-6 and 12-12). All sixteen Type 2c
+operations prepare. The installed-image fixture verifies compact bitwise
+results and lane selection in both SISD and SIMD.
+The uncompressed Type 6a standalone immediate shifter uses the same operand
+validation and arithmetic as classic ISA. An installed VISA image checks
+its three-parcel step, mixed-width successor, logical left shift and signed
+arithmetic right shift. The compound Type 6a memory form remains open in VISA.
+
+MODE1 bit operations can update interrupt controls, rounding, circular
+buffer control, register banks and multiplier register selection. Immediate
+writes, unconditional USTAT transfers and absolute memory loads preserve
+bits outside the writable register and guard changes to other control fields.
+Type 14a loads use the same timed effect in ISA and VISA. A changed data mode
+requires a declared mode-independent successor outside live loops and delay
+slots. A native grant retires the write, preserves the pending effect and
+resumes in the matching prepared mode. Installed fixtures check bank changes,
+reserved bits, exact clock bounds and snapshot replay, including a refused
+write before a mode-dependent successor. Other MODE1 mutations remain open.
+
+LIRPTL BIT SET, CLR and TGL update the ten source masks while preserving
+latches, service pointers and reserved bits. With IRPTEN enabled, the write
+requires clear interrupt latches and service pointers in both banks. A
+request arriving during the one-clock effect interval stays latched and
+waits for recognition. Synthetic tests cover readback, exact retirement,
+snapshot replay, receipt during the interval and atomic refusal for earlier
+requests. Other LIRPTL write forms and programmable pointer latency remain open.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode
@@ -98,10 +151,18 @@ concurrent whole-image preparation, not partitioning within one image. The curre
 complete normal-word layout binds read and write directions separately and
 explicitly wraps paired word addresses at the top of the space.
 
-Classic ISA support currently includes NOP, immediate moves into data/DAG registers or IMASK, and
+Classic ISA support currently includes NOP, immediate moves into data/DAG registers,
+IMASK and IRPTL, and
 conditional compute with the 21 fixed ALU opcodes ADD/SUB, carry/borrow forms,
-AVG, CMP/COMP, PASS, NEG, INC/DEC, ABS, AND/OR/XOR/NOT, MIN/MAX and CLIP. Fixed
-dual ADD/SUB with distinct outputs is lowered but lacks installed ISA qualification.
+AVG, CMP/COMP, PASS, NEG, INC/DEC, ABS, AND/OR/XOR/NOT, MIN/MAX and CLIP.
+Fixed dual ADD/SUB with distinct outputs uses both old inputs and combines
+the two ALU flag and sticky results. Installed-image tests check both numerical
+modes, SISD and SIMD, every lane predicate, ALUSAT, distinct and aliased inputs
+and outputs, and independent low/high register banks. The packet matrix covers
+types 1a, 2a, 3a, 4a, 5a, 7a and 9a, including `ELSE` compute. It checks
+old store and register-move sources, transfer writeback priority, shared index
+updates and branch decisions based on the old flags. Each matrix compares
+complete state at an instruction boundary and through a longer grant.
 Direct non-delayed absolute and PC-relative jumps use both-lane AND predicates in
 SIMD, link known successors inside one LLVM function and preserve backward edges.
 Taken jumps cost four nominal base cycles; a conditional jump immediately after
@@ -112,11 +173,20 @@ deadline to finish the current instruction; cycle credit cannot wrap under zero.
 External conditions refuse preparation. VISA, timer evolution and remaining
 shifter and memory forms remain unimplemented.
 
-Type 17a writes to IMASK preserve its read-only and reserved bits. The new value
-is readable at retirement, with one further processor clock before it affects
-primary interrupt eligibility (PRM 2.4, Tables A-11 and A-12). Installed-image
-tests cover ordered consecutive writes, cycle and instruction budgets, and
-cross-Core snapshot replay with a pending mask effect in both numerical modes.
+Type 17a writes and Type 18a BIT SET, CLR and TGL on IMASK and IRPTL preserve
+read-only and reserved bits. The new value is readable at retirement, with one
+further processor clock before it affects primary interrupt eligibility or
+latching (PRM 2.4, Tables A-11 and A-12). Installed-image tests cover consecutive
+writes, unrelated interrupt sources, cycle and instruction budgets, snapshot
+replay, and in-service latch suppression in both numerical modes.
+
+Standalone classic Type 20a FLUSH CACHE invalidates the tracked cache after
+one processor clock from internal RAM or two from external memory. The
+next retired instruction cannot use the program data bus. Snapshots retain
+both the effect deadline and the follower restriction. A PM data access
+can make entry validity unknown until the next flush. Cache tags and
+conflict-dependent fetch timing, combined stack operations and the delay-slot
+forms remain open.
 
 Single fixed multiplier computations include register and MR destinations,
 integer and fractional signedness combinations, MAC, MSUB, convergent rounding,
@@ -130,7 +200,11 @@ multiply or accumulate with ADD, SUB or AVG, plus the multiply/ADD/SUB
 butterfly. Installed-image expectations check both lanes and numerical modes,
 accumulator limbs, separate ALU and multiplier flags, old operands and ALU
 write priority over the multiplier. The suite also checks per-lane predicate
-suppression and rejection of a tied pair of ALU destinations.
+suppression and simultaneous ALU writes to one register. The sum wins over
+the difference in the observed ADSP-21489 simulator behavior. Independently
+checked fixed and floating fixtures preserve both operations' flags, including
+when all three butterfly outputs name one register. Silicon confirmation of
+the tied result remains open.
 
 Classic type 1a pairs normal-word PM and DM loads/stores with supported fixed
 compute. Installed images exercise all four direction pairs, old operands,
@@ -261,6 +335,11 @@ and a callee that runs a short DO of its own. Four-word fixtures also
 cover the full-count encoding, IF NOT LCE on the resumed suffix and a
 precise fault for an ordinary RTS on the suspended buffer. The combined
 timing awaits hardware comparison.
+A delayed CALL at the header of a counted four-word DO executes both
+sequential slots and saves the remaining body word across a plain RTS.
+The installed-image fixture checks the startup cycle, the steady final
+turn's return-frame tag, and replay from the first delay slot. The
+count-one startup stack arbitration still needs hardware comparison.
 Immediate CALLs in two- and three-word arithmetic and FOREVER bodies
 retain either the active loop or its buffered exit across `RTS (LR)` and
 `RTS (DB, LR)`. A CALL at the two-word endpoint or the three-word header
@@ -413,6 +492,35 @@ paired with a floating butterfly below. Full Strict qualification of other
 type-5 combinations remains open. Immediate type 17 also writes S0–S15 and all
 DAG fields. Raw transfers retain their extension bytes in FastFP32.
 
+Classic type 18a implements BIT SET, CLR, TGL, TST and XOR for USTAT1–4.
+SISD changes the named register or PEx BTF. SIMD uses the named register
+for PEx and its peer for PEy. TST checks all selected bits, and XOR compares
+the entire word. Both set or clear only the corresponding BTF. The installed
+ISA tests check complete state, both numerical modes and each named/peer
+direction. They also exercise TF and NOT TF predicated transfers, an adjacent
+conditional branch's interlock, snapshot replay and a batched backward branch.
+BIT TST and XOR also read MODE1/2, MMASK, FLAGS, ASTATx/y, STKYx/y, IRPTL,
+IMASK, IMASKP and LIRPTL. With SIMD on, unpaired sources supply the same word
+to both BTF evaluations. ASTAT and STKY supply their named and complementary
+words independently. Fixtures check complete state after each test, including
+when ASTAT supplies the old BTF. See [the simulator probes](numeric-reference.md#control-register-bit-tests).
+FLAGS accepts Type 18a SET and CLR for output selections and output levels,
+and TGL for output selections. Even readback bits are the owner's external
+samples. The output latch is independent and writes change effective drives
+one processor clock after retirement. A level write to an input faults before
+retirement. A single operation that selects both the direction and level of
+the same pin is invalid. Level toggle feedback timing remains open.
+Type 18a SET, CLR and TGL also write MODE1.IRPTEN and MODE1.NESTM. The
+register readback changes at retirement. Interrupt admission sees the new
+mode after one additional processor clock. The Decode hold applies to the
+next instruction even when the write leaves the value unchanged. Installed
+fixtures check successive writes, a nesting toggle, interrupt entry during
+a pending effect, and snapshot replay. Other MODE1 writes remain open.
+The owner can latch a maskable primary or extended interrupt independently of
+its mask and vector admission. A new primary event survives a pending software
+latch write, and the active interrupt suppresses events for its own source.
+Other SREG operands and their architectural effects are tracked in #27.
+
 DAG loads retain two recent physical-register dependency tags across owner
 bounds, native transfers and snapshots. Address generation after I/B/L loads of
 the same index stalls two cycles, or one with an intervening unrelated cycle;
@@ -451,10 +559,56 @@ zero/full words and every source bit, source/destination aliases, distinct
 physical read/write banks, SISD/SIMD predicates, raw extensions, flags and sticky
 preservation under all bank/SIMD/ALUSAT/RND32 selections, both numerical modes
 and whole-unit runs against instruction/cycle prefixes with snapshot replay.
-Both count forms check
-the shifter-condition branch interlock. Nonzero unused/DATAEX fields, other
-immediate shifter operations, parallel memory forms and full shifter qualification
-remain open. See `encoding.md` for standalone-prefix reference evidence.
+Both count forms check the shifter-condition branch interlock.
+
+Classic LSHIFT and ASHIFT, including their OR forms, lower the full signed
+register count and standalone signed-byte immediate. Installed fixtures in
+`test/isa/rotate.cpp` exercise the signed extrema, both edges of the word,
+arithmetic sign fill, source/destination aliases, old OR data, raw writeback,
+lane-local predicates, bank selection and shifter flags in both numerical
+modes. The native results are checked against independent bit routing and
+leading-sign counts at instruction and cycle boundaries. The simulator-backed
+ASHIFT overflow rules are recorded in
+[numeric-reference.md](numeric-reference.md#shifter-and-bit-fifo-details).
+Signed-byte immediate forms consume DATA alone. DATAEX extends the separate
+12-bit field and FIFO operands. Owned LSHIFT and ROT packets with nonzero
+DATAEX verify the distinction in the installed image.
+
+The same ISA fixture runs 608 independent paired expectations for single-bit
+modify/test, exponent and leading counts, and all six field operations through
+installed Strict and FastFP32 images. It covers unsigned off-scale bit
+positions, non-writing BTST, the input AV and sign for EXP (EX), and register
+and standalone immediate field operands. The field cases check the DATAEX
+extension, empty fields, exactly full and off-scale fields, sign extension and
+OR with the old destination. Both PE predicates, physical banks and full raw
+writeback are checked at instruction and cycle boundaries. Type 6 also lowers
+the immediate shifter with a simultaneous data-register transfer. See
+`encoding.md` for the two type-6 formats.
+
+Classic BITDEP, BITEXT, BITEXT (NU) and both BFFWRP directions run through
+installed images in both numerical modes. The paired fixtures cover register
+and standalone immediate operands, stale raw storage, zero and full lengths,
+pointer thresholds, bank selection and lane predicates. A five-instruction
+sequence checks raw FIFO state and write pointers at a bound and after replay
+on a second Core. Selected lanes with prohibited operands fault at the
+instruction with its raw encoding and the retired prefix preserved.
+Software and counted hardware loops check that a second-turn FIFO fault
+preserves the first turn's state and progress. Multi-turn grants use the
+per-instruction path for FIFO transfers that can refuse an operand.
+`test/core/memory.cpp` checks that such a refusal leaves both transfers of an
+unconditional type-1 packet untouched. The reference uses the documented
+left shift for extraction. Silicon behavior of the simulator's differing
+unoccupied bits remains unverified.
+
+Classic type 14 absolute data-register transfers cover both PM and DM, both
+data bank halves, explicit R and S registers, and paired normal-word offsets.
+Type 16 immediate stores cover short, normal, long and extended declared
+views, including zero extension, long-word replication, alternate DAG banks,
+signed post-modification and circular sticky/interrupt effects. Installed
+fixtures compare complete registers and padded storage in both numerical
+modes. The Exact callback fixture checks explicit-before-implicit stores,
+the retained first write on refusal, and retirement before yield with the
+single shared index update.
 
 Classic type 15 transfers use direct normal-word PM/DM layouts, pre-indexed
 32-bit displacements, physical DAG/data banks, explicit R/S registers, SIMD and
@@ -474,8 +628,28 @@ delay slot. The native suite checks active counted-loop handoff and rejection of
 an incompatible loop plan through a cached, consumer-linked artifact.
 It also checks consumer-linked read and write roles through a cached artifact,
 including owner binding, yield after retirement, access fault and replay.
-Forced long-word encodings remain open. See
-[memory.md](memory.md) for the exact storage contract.
+Types 14 and 15 now lower the data-register forced-long form. Normal-word
+fixtures check the same-PE neighbor, explicit R5 loads and S5 stores, both
+buses, both address forms, data/DAG banks, SIMD, broadcast and odd-address
+alignment latches. Short, long and extended native views retain their own
+transfer widths. A checked callback test retains the first write when the
+second callback refuses the transfer without retiring the guest instruction.
+The odd-address placement and short-word override differences between CCES
+and Programming Reference 2.4 remain unverified on silicon. See
+[memory.md](memory.md) for the storage contract.
+
+Classic type 7a register `MODIFY` supports the implicit source destination and
+an explicit destination in the same DAG. Computation evaluates each lane's
+predicate independently. Either active lane can trigger the single shared
+index update. Wrap uses the source B/L independently of CBUFEN and reports
+I7/I15 overflow from the source, including an enhanced destination. Installed
+tests cover both DAGs, physical quarters, signed modifiers, circular overflow,
+combined fixed ADD, both lane predicates, complete state under instruction and
+cycle bounds, and both numerical modes. A following dependent memory read
+uses the updated index without a DAG register-load stall. Explicit I/M/B/L
+loads before `MODIFY` retain the corresponding two-, one- and zero-cycle
+interlocks. See the simulator observations in
+[numeric-reference.md](numeric-reference.md#register-modify-and-dag-interlocks).
 
 Classic type 19 implements immediate MODIFY/BITREV, including distinct source
 and destination I registers. The source B/L define circular adjustment before
@@ -543,16 +717,11 @@ and replays the return. Cached bitcode also executes a call/return after loading
 and binding through consumer-linked IR. Cached memory IR is also loaded and
 bound with alternate DAG/data banks and broadcast.
 
-Linux x86-64: Clang/LLVM 19.1.7 Release; all 16 CTest checks pass, including an
-installed consumer executing native instructions. clang-format and clang-tidy
-are clean. macOS ARM64 remains untested. The benchmark layer includes K4:
-a table-driven eight-state machine with nested calls, register-count rotation,
-complete registers/table/stack output and exact progress in both identities.
-K5 checks a full 4096-word copy and running checksum repeated 512 times under
-both numerical identities, including guard bytes and precise progress.
-See the [current benchmark results](../test/bench/README.md) for inputs,
-independent references and unscaled Linux hardware counts. K1–K3, K6 and
-goal sanitizer qualification remain open.
+The Linux x86-64 Release regression for PR #35 passed 24 CTest checks with
+Clang/LLVM 19.1.7, including both ISA suites and an installed CMake consumer.
+The [benchmark report](../test/bench/README.md) records checked K1–K6 results
+and Linux hardware counts for its measured revision. Final macOS ARM64 and
+sanitizer qualification remain open.
 
 ## Single-function floating compute
 
@@ -637,15 +806,141 @@ and separate internal memory blocks. Silicon confirmation of the conflicting
 loads remains open. Both reference observations are recorded in
 [numeric-reference.md](numeric-reference.md#parallel-arithmetic-and-lane-expectations).
 
-General classic single-bus compute-and-memory forms (types 3a and 4a),
-forced long-word forms, the remaining DAG addressing variants and silicon
+Classic type 3a data-register transfers, signed six-bit type 4a transfers and
+type 6 transfers with immediate shift run with supported compute in installed
+images in both numerical modes. The fixtures check both buses, reads and
+writes, register and immediate pre-indexing and post-modification, circular
+wrap, SISD and SIMD predicates, separate data and DAG banks, broadcast and
+explicit S registers. Computation and stores use the old operands. Loads
+write back after compute and take priority when they share its destination.
+The memory tests also check an implicit-only short-word load, long-word loads
+and stores with one lane selected, the pre-index modifier interlock, selected
+I/O callbacks, ordered refusal and precise FIFO faults before a parallel store.
+The core follows the manual for type-6 lane selection and SISD broadcast.
+See [the simulator observations](numeric-reference.md#predicated-single-bus-transfers)
+for the cases where CCES diverges.
+
+Classic 3a, 14a and 15a transfer I, M, L and B through the selected physical
+bank. `test/isa/memory.cpp` checks both buses, absolute, immediate and
+register-modified addresses, SIMD predicates, short-word extension, raw
+extended transfers, and natural and forced long-word neighbors. The forced
+pair callback test checks that a second read fault leaves both DAG registers,
+the post-modifier and the computation uncommitted. Preparation rejects an
+indexed transfer to or from a register in its addressing DAG.
+`test/isa/dag.cpp` checks two/one/zero stalls on the explicit target and the
+forced neighbor across bounds and snapshot replay. Normal and natural
+long-word loads reserve the explicit register. Forced long-word encodings
+reserve both before evaluating the predicate. Simulator timing, including
+the additional PM access clock in the probe, is recorded separately in
+[the reference notes](numeric-reference.md#dag-registers-as-memory-operands).
+
+USTAT1–4 and PX1/PX2 support classic register and immediate moves and
+types 3a, 14a and 15a memory transfers. Combined PX supports its raw40
+register moves with R/S, moves with its own halves, the 64-bit self-move,
+the documented USTAT pair and DAG word transfers, immediate replication and
+full long-word and 48-bit memory transfers. Installed
+fixtures cover independent predicates, register aliases, old sources in parallel
+compute, all four physical DAG bank selectors, a dependent DAG2 jump across
+bounds and snapshot replay, both buses, and broadcast. Tests also check refused
+pair and triplet callbacks, overlapping ordinary and packed data views, and
+declared code replacement through a packed store. See
+[the register and memory observations](numeric-reference.md#user-status-and-bus-exchange-registers-as-memory-operands)
+for the simulator differences in absolute long-word stores and register moves.
+
+Type 5a reads LCNTR, MODE1, MODE2, MMASK, FLAGS, ASTATx/y, STKYx/y, IRPTL,
+IMASK, IMASKP and LIRPTL. Types 3a, 14a and 15a also accept them as store
+sources. Installed fixtures check raw 32-bit projections, lane and bank
+selection, old flags with parallel compute, memory footprints across widths,
+and IRPTL after a DAG overflow in the same native grant. LCNTR can also be
+written by type 5a, an immediate type 17a or a load in types 3a, 14a and 15a.
+Installed tests cover masked writes, a fault in a forced pair, and immediate
+use of the preload by a type 13a DO UNTIL LCE across public execution bounds.
+An in-loop write leaves the current frame's iteration count intact.
+ASTATx/y writes execute through types 3a, 5a, 14a, 15a and 17a and through
+BIT SET, CLR and TGL. Installed fixtures cover old operands in parallel
+compute, the independent SIMD predicates, narrow and wide memory loads, and
+the distinction between raw readback and predicate effect across a snapshot.
+STKYx/y support the same explicit forms. Their tests cover independent lane
+writes, read-only sequencer flags, priority over a parallel compute result,
+readback and `BIT TST` immediately after a write, and a refused second read
+of a forced long load.
+EMUCLK and EMUCLK2 are program-readable sources for type 5a and for stores
+in types 3a, 14a and 15a. Fixtures check both halves across rollover, SIMD,
+snapshot replay, a post-modifying store after a DAG interlock, and execute
+timing inside a short DO. See [emulation clock reads](numeric-reference.md#emulation-clock-reads).
+PC, PCSTK, PCSTKP, LADDR and CURLCNTR are read sources in the same classic
+forms. Installed fixtures cover the executing address in a delay slot, raw
+PC-stack tags, empty-stack values, a CALL and return across a snapshot,
+and the loop sequencer's early pop. Stack observers inside a hardware loop
+use the per-instruction path. See [sequencer register reads](numeric-reference.md#sequencer-register-reads).
+PCSTK accepts type 5a and 17a writes and types 3a, 14a and 15a loads
+in the qualified views. Native fixtures check the shared X predicate,
+the 26-bit raw value, empty and overflowed pointers, absolute long-word
+selection and snapshot replay after replacing the return address in either
+CALL delay slot. Writes to sequencer-owned top cells fail explicitly.
+See [PC stack top writes](numeric-reference.md#pc-stack-top-writes).
+PCSTKP accepts the same register and memory forms. Indexed long-word
+loads can update both ports. The core retains the pending five-bit write
+across public bounds and snapshots and uses the older return address
+for the qualified RTS sequences. Writes while a loop or interrupt owns
+stack frames still fail explicitly. The cold PM fetch stall can age the
+pending pointer sooner and remains open with instruction-cache timing.
+See [PC stack pointer writes](numeric-reference.md#pc-stack-pointer-writes).
+CURLCNTR accepts register and immediate writes and qualified types 3a, 14a
+and 15a loads. Installed fixtures cover long counted-loop replacement on
+both sides of the fetch sample, an inner pop exposing the outer frame,
+snapshot replay, the DAG stall at the sample, and PEx selection of the
+shared counter. Absolute long-word loads use the upper word and leave
+LADDR unchanged. Writes into buffered counted loops and cache-dependent
+PM timing at the sample fail explicitly. See
+[current loop counter writes](numeric-reference.md#current-loop-counter-writes).
+LADDR accepts the same register and memory forms on empty or manually
+occupied frames. Installed fixtures check PEx selection, both memory
+buses, and paired writes to LADDR and CURLCNTR in indexed wide loads.
+Plain register and immediate writes can also move the endpoint of an
+outermost counted DO longer than four words while preserving its type and
+condition. Installed fixtures cover shorter and longer bodies, both sides
+of the fetch sample, a missed endpoint, FADDR and snapshot replay. Active
+arithmetic, nested, buffered and memory-write forms remain open. See
+[loop address stack writes](numeric-reference.md#loop-address-stack-write-observations).
+A backward arithmetic DO sets up a deferred frame outside its end-fetch
+window. An untagged immediate write to the owned PCSTK entry changes only
+the start address. The fixture checks the original arithmetic loop type,
+snapshot continuation, rejection of a tagged rewrite and a precise stop
+at unsupported branches. A direct unconditional delayed JUMP can target
+the owned start of a deferred two-word arithmetic frame with IDLE in its
+first slot. A latched and enabled P1I releases IDLE and retains the second
+slot. The fixture checks frozen progress, masked wake failure, the
+second-slot IMASK write, redirect and snapshot replay. At the owned loop
+start, P1I recognition sees the mask from before the redirect refill
+settles the second-slot write. The interrupt pushes its tagged return
+above the live loop. The fixture executes RTI and checks that it restores
+the loop start, the original PC stack depth and the P1I service state.
+A prepared image can resume a deferred two-word type-0 frame at its owned
+start. Installation checks the live PC stack, LADDR and condition before
+entering the existing short arithmetic sequencer without retiring code.
+A replacement image with the same loop declaration can bind at the
+header while the frame or its buffered tail is live. The owner may select
+a late fetch after a parallel PM store at the endpoint. With this input
+the loop samples the flags produced by that packet. The owned fixture
+checks the condition mismatch, unchanged architectural state on binding,
+late sampling, and retirement of a replacement word during the drain.
+General deferred frame shapes and mixed nested reentry remain open.
+Other system-register writes and their pipeline effects, FADDR/DADDR
+reads and unresolved event semantics remain open. See
+[the simulator probes](numeric-reference.md#control-register-read-operands)
+and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
+[arithmetic status writes](numeric-reference.md#explicit-arithmetic-status-writes)
+and [sticky status writes](numeric-reference.md#explicit-sticky-status-writes).
+
+Remaining system UREG transfers, DAG addressing variants and silicon
 confirmation of contended register writeback are tracked in #26. Remaining
-compound control forms are tracked in #27.
+compound control forms and system-register effects are tracked in #27.
 
 ## S2 independent expectations (complete milestone, numerical gaps retained)
 
 `test/support/reference.py` supplies a separate exact integer/rational numeric
-model. `generate_expectations.py` checks 311 numeric/conversion/accumulator/shifter
+model. `generate_expectations.py` checks 318 numeric/conversion/accumulator/shifter
 anchors, 48,768 normal-range rounding positions and 27,648 limb-based multiplier
 cases and can emit deterministic machine-readable expectations without loading
 production code. Fixed ALU records include complete
@@ -656,7 +951,7 @@ checks and pre-round AUS. 12,800 signed-quotient comparisons cross-check both
 conversion instructions. Floating value-only records remain
 separate from new qualified complete ALU, compare, MANT/LOGB and multiply effects.
 The latter pass 35,088 independent full-result checks.
-Another 130,817 shifter, 15,449 bit FIFO and 65,536 short-float unpack cases use
+Another 135,002 shifter, 15,449 bit FIFO and 65,536 short-float unpack cases use
 independent bit routing, bit lists and rational value checks. Scalar shifter
 expectations preserve unrelated flags and sticky bits. FIFO records refuse
 undefined data/pointer results rather than supplying a guessed complete state.
@@ -695,4 +990,3 @@ and parallel memory ordering expectations are still required. See
 [numeric-reference.md](numeric-reference.md) for the exact scope, source sections
 and gaps. Oracle validation is not installed-image ISA execution coverage. No
 complete numerical or profile acceptance follows from these oracle checks.
-Native coverage is limited to the separate subset above; benchmarks remain open.
