@@ -209,7 +209,8 @@ void immediate_verify(sharc::Core &core, Registers registers, unsigned configura
 
 void parallel_immediate_rotation() {
   constexpr std::uint64_t instruction = 0x803e0002ff20; // R2 = ROT R0 BY -1, R0 = DM(I0,M0).
-  constexpr std::uint32_t address = 0x90000, storage = 12;
+  constexpr std::uint32_t address = 0x90000;
+  constexpr std::uint32_t storage = 12;
   constexpr std::uint64_t initial_source = 0x123456795a;
   constexpr std::uint64_t rotated = 0x891a2b3c00;
   constexpr std::uint64_t loaded = 0x1234567800;
