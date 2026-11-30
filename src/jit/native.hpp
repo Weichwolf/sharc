@@ -78,7 +78,12 @@ inline constexpr std::size_t previous_interrupt_mask_slot = loop_retarget_slot +
 inline constexpr std::size_t interrupt_mask_effect_slot = previous_interrupt_mask_slot + 1;
 inline constexpr std::size_t previous_interrupt_latch_slot = interrupt_mask_effect_slot + 1;
 inline constexpr std::size_t interrupt_latch_effect_slot = previous_interrupt_latch_slot + 1;
-inline constexpr std::size_t register_pointer_count = interrupt_latch_effect_slot + 1;
+inline constexpr std::size_t flag_latch_slot = interrupt_latch_effect_slot + 1;
+inline constexpr std::size_t previous_flag_output_slot = flag_latch_slot + 1;
+inline constexpr std::size_t flag_effect_slot = previous_flag_output_slot + 1;
+inline constexpr std::size_t register_pointer_count = flag_effect_slot + 1;
+inline constexpr std::uint32_t flag_level_mask = 0x55555555;
+inline constexpr std::uint32_t flag_direction_mask = ~flag_level_mask;
 inline constexpr std::uint8_t owner_yield_event = 1;
 inline constexpr std::uint8_t code_write_event = 2;
 
@@ -199,7 +204,8 @@ enum class NativeExit : std::uint8_t {
   unsupported_pc_stack_pointer_write,
   unsupported_loop_counter_write,
   unsupported_pm_loop_counter_write,
-  unsupported_loop_address_write
+  unsupported_loop_address_write,
+  unsupported_flag_write
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

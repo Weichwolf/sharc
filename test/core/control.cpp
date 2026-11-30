@@ -680,6 +680,86 @@ void idle_in_taken_delay_slots() {
   }
 }
 
+void flag_driver_latency() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t flag0_level = 1U;
+  constexpr std::uint32_t flag0_output = 1U << 1;
+  constexpr std::uint32_t flag15_level = 1U << 30;
+  constexpr std::uint32_t flag15_output = 1U << 31;
+  constexpr auto directions = flag0_output | flag15_output;
+  constexpr std::uint32_t btf = 1U << 18;
+  constexpr std::uint64_t set = 0x140500000000;
+  constexpr std::uint64_t clear = 0x142500000000;
+  constexpr std::uint64_t toggle = 0x144500000000;
+  constexpr std::uint64_t test = 0x148500000000;
+  const std::array words{std::uint64_t{0},
+                         std::uint64_t{0},
+                         set | directions,
+                         set | flag0_level,
+                         clear | flag15_level,
+                         toggle | flag15_output,
+                         test | flag15_level,
+                         std::uint64_t{0},
+                         set | flag15_level};
+  fixture::Program program(words);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    (void)core.install(native, fixture::Program::variant_id);
+    core.reset(base);
+    auto registers = core.registers();
+    registers.flags = flag15_level;
+    registers.flag_latches = flag15_level;
+    core.set_registers(registers);
+    check(core.flag_outputs() == 0 && fixture::completed(core.run(3), 3, 3) &&
+              core.flag_outputs() == 0 && core.registers().flags == (directions | flag15_level),
+          "batched prefix applied a FLAGS direction write too early");
+    const auto pending_direction = core.save();
+    check(fixture::completed(core.run_until(4), 1, 1) &&
+              core.flag_outputs() == (directions | flag15_level),
+          "adjacent FLAGS writes lost their driver order");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.flag_outputs() == (directions | flag15_level | flag0_level),
+          "consecutive level writes lost the first latch update");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.flag_outputs() == (directions | flag0_level),
+          "direction toggle took effect before the latch clear");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.flag_outputs() == (flag0_output | flag0_level) &&
+              (core.registers().pe[0].astat & btf) != 0 &&
+              core.registers().flags == (flag0_output | flag15_level),
+          "FLAGS test used the output latch instead of the input sample");
+    const auto settled = core.state();
+    core.restore(pending_direction);
+    registers = core.registers();
+    registers.flags &= ~flag15_level;
+    core.set_registers(registers);
+    check(core.flag_outputs() == 0, "input sample update prematurely published pending drivers");
+    core.restore(pending_direction);
+    check(fixture::completed(core.run(4), 4, 4) && core.state() == settled &&
+              core.flag_outputs() == (flag0_output | flag0_level),
+          "FLAGS snapshot replay changed the retired or effective state");
+    const auto refusal = core.run(2);
+    check(refusal.has_fault && refusal.fault.reason == sharc::FaultReason::unsupported_feature &&
+              refusal.fault.address == base + 8 && refusal.fault.instruction == words.back() &&
+              refusal.progress == sharc::Progress{.instructions = 1, .base_cycles = 1} &&
+              core.registers().flag_latches == flag0_level &&
+              core.flag_outputs() == (flag0_output | flag0_level),
+          "level write to an input failed to preserve the completed prefix");
+  }
+
+  const auto simultaneous =
+      fixture::refusal(fixture::image(sharc::InstructionSet::isa, set | flag0_level | flag0_output),
+                       "simultaneous FLAGS direction and level write was admitted");
+  check(simultaneous.reason == sharc::FaultReason::invalid_encoding,
+        "simultaneous FLAGS direction and level write lost its encoding refusal");
+  const auto level_toggle =
+      fixture::refusal(fixture::image(sharc::InstructionSet::isa, toggle | flag0_level),
+                       "unqualified FLAGS level toggle was admitted");
+  check(level_toggle.reason == sharc::FaultReason::unsupported_instruction,
+        "legal FLAGS level toggle was misclassified");
+}
+
 } // namespace
 
 int main() {
@@ -699,5 +779,6 @@ int main() {
     reset_during_delay_slots();
     idle_boundaries();
     idle_in_taken_delay_slots();
+    flag_driver_latency();
   });
 }

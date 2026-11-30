@@ -375,7 +375,7 @@ struct InterruptFrame {
   std::uint8_t source{}, pc_depth{};
 };
 
-struct InterruptRegisterEffect {
+struct RegisterEffect {
   std::uint64_t deadline{};
   std::uint32_t previous{};
 
@@ -383,6 +383,10 @@ struct InterruptRegisterEffect {
     return cycle < deadline ? previous : current;
   }
 };
+
+std::uint32_t flag_drivers(const Registers &registers) noexcept {
+  return (registers.flags & detail::flag_direction_mask) | registers.flag_latches;
+}
 } // namespace
 
 struct Core::Impl {
@@ -451,6 +455,9 @@ struct Core::Impl {
     pointers[detail::interrupt_mask_effect_slot] = &interrupt_mask_effect.deadline;
     pointers[detail::previous_interrupt_latch_slot] = &interrupt_latch_effect.previous;
     pointers[detail::interrupt_latch_effect_slot] = &interrupt_latch_effect.deadline;
+    pointers[detail::flag_latch_slot] = &state.registers.flag_latches;
+    pointers[detail::previous_flag_output_slot] = &flag_effect.previous;
+    pointers[detail::flag_effect_slot] = &flag_effect.deadline;
     pointers[detail::io_slot] = &memory.io;
     pointers[detail::owner_events_slot] = &owner_events;
     pointers[detail::code_owner_slot] = this;
@@ -591,6 +598,12 @@ struct Core::Impl {
         result.fault.instruction_bits = detail::full_instruction_bits;
         state.fault = result.fault;
         break;
+      case detail::NativeExit::unsupported_flag_write:
+        result = fail(FaultReason::unsupported_feature, "FLAGS level write requires an output pin");
+        result.fault.instruction = control[detail::fault_instruction];
+        result.fault.instruction_bits = detail::full_instruction_bits;
+        state.fault = result.fault;
+        break;
       case detail::NativeExit::undeclared:
         result = fail(FaultReason::undeclared_entry, "execution reached an undeclared instruction");
         break;
@@ -700,7 +713,7 @@ struct Core::Impl {
   std::uint64_t astat_effect{};
   std::uint64_t delayed_target{}; // Latched PC, next slot and optional loop fetch address.
   LoopPipeline loops;
-  InterruptRegisterEffect interrupt_mask_effect, interrupt_latch_effect;
+  RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect;
   std::shared_ptr<const NativeImage::Impl> installed;
   std::uint32_t variant{};
   std::optional<Resume> resume;
@@ -720,7 +733,7 @@ struct Snapshot::Impl {
   std::uint64_t astat_effect{};
   std::uint64_t delayed_target{};
   LoopPipeline loops;
-  InterruptRegisterEffect interrupt_mask_effect, interrupt_latch_effect;
+  RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect;
   std::vector<InterruptFrame> interrupt_frames;
 };
 
@@ -883,6 +896,13 @@ void Core::request_yield() noexcept {
   impl_->owner_events |= detail::owner_yield_event;
 }
 
+std::uint32_t Core::flag_outputs() const noexcept {
+  const auto &state = impl_->state;
+  const auto value =
+      impl_->flag_effect.value(state.progress.base_cycles, flag_drivers(state.registers));
+  return value & (detail::flag_direction_mask | (value >> 1));
+}
+
 bool Core::interrupt_latched(std::uint8_t source) const noexcept {
   if (source == reserved_interrupt_source || source >= detail::interrupt_source_count) {
     return false;
@@ -996,7 +1016,6 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   constexpr std::uint32_t sticky_reset = 0x05400000;
   constexpr std::uint32_t interrupt_mask_reset = 0x00000003;
   constexpr std::uint32_t interrupt_mode_mask_reset = 0x00200000;
-  constexpr std::uint32_t flag_level_mask = 0x55555555; // FLAGS pin levels are even bits.
   auto &state = impl_->state;
   auto &registers = state.registers;
   // The consumer supplies the restart address. Fetch and Decode start empty.
@@ -1010,12 +1029,14 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   registers.mode1 = 0;
   registers.mode2 = mode2_reset;
   registers.mmask = interrupt_mode_mask_reset;
-  registers.flags &= flag_level_mask;
+  registers.flags &= detail::flag_level_mask;
+  registers.flag_latches = 0;
   registers.irptl = registers.imaskp = registers.lirptl = 0;
   registers.imask = interrupt_mask_reset;
   registers.ustat = {};
   impl_->interrupt_mask_effect = {};
   impl_->interrupt_latch_effect = {};
+  impl_->flag_effect = {};
 
   state.instruction_set = instruction_set;
   state.execution = ExecutionState::stopped;
@@ -1068,8 +1089,8 @@ void Core::set_registers(const Registers &registers) {
       registers.daddr > detail::maximum_pc ||
       registers.pc_stack_pointer > overflowed_pc_stack_pointer ||
       registers.loop_address_depth > 6 || registers.loop_counter_depth > 6 ||
-      registers.status_depth > 15) {
-    throw std::invalid_argument("register address or stack pointer out of range");
+      registers.status_depth > 15 || (registers.flag_latches & detail::flag_direction_mask) != 0) {
+    throw std::invalid_argument("register address, stack pointer or FLAGS latch out of range");
   }
   for (const auto frame : registers.pc_stack) {
     if (frame >> pc_stack_bits != 0) {
@@ -1083,6 +1104,9 @@ void Core::set_registers(const Registers &registers) {
   }
   if (new_entry || registers.irptl != impl_->state.registers.irptl) {
     impl_->interrupt_latch_effect = {};
+  }
+  if (new_entry || flag_drivers(registers) != flag_drivers(impl_->state.registers)) {
+    impl_->flag_effect = {};
   }
   impl_->state.registers = registers;
 }
@@ -1106,6 +1130,7 @@ Snapshot Core::save() const {
                      .loops = impl_->loops,
                      .interrupt_mask_effect = impl_->interrupt_mask_effect,
                      .interrupt_latch_effect = impl_->interrupt_latch_effect,
+                     .flag_effect = impl_->flag_effect,
                      .interrupt_frames = impl_->interrupt_frames});
   return snapshot;
 }
@@ -1126,6 +1151,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->loops = restored.loops;
   impl_->interrupt_mask_effect = restored.interrupt_mask_effect;
   impl_->interrupt_latch_effect = restored.interrupt_latch_effect;
+  impl_->flag_effect = restored.flag_effect;
   impl_->interrupt_frames = std::move(restored.interrupt_frames);
   impl_->refresh_interrupt_frame();
 }

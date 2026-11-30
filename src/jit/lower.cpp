@@ -130,6 +130,7 @@ enum class ControlRegister : std::uint8_t {
 constexpr auto lcntr_register = static_cast<unsigned>(ControlRegister::lcntr);
 constexpr auto interrupt_latch_ureg = static_cast<unsigned>(ControlRegister::irptl);
 constexpr auto interrupt_mask_ureg = static_cast<unsigned>(ControlRegister::imask);
+constexpr auto flags_ureg = static_cast<unsigned>(ControlRegister::flags);
 constexpr unsigned ureg_mask = 127, byte_mask = 255;
 constexpr unsigned history_older_mask = 0xff00;
 constexpr unsigned history_loop_setup = 1U << 16;
@@ -420,16 +421,17 @@ bool writable_ureg(unsigned reg) {
 }
 
 std::optional<std::size_t> scalar_control_slot(unsigned reg) {
-  switch (static_cast<ControlRegister>(reg)) {
-    case ControlRegister::lcntr: return lcntr_slot;
-    case ControlRegister::mode1: return mode_slot;
-    case ControlRegister::mmask: return mode_mask_slot;
-    case ControlRegister::mode2: return mode2_slot;
-    case ControlRegister::flags: return flags_slot;
-    case ControlRegister::irptl: return interrupt_latch_slot;
-    case ControlRegister::imask: return interrupt_mask_slot;
-    case ControlRegister::imaskp: return interrupt_mask_pointer_slot;
-    case ControlRegister::lirptl: return extended_interrupt_slot;
+  using enum ControlRegister;
+  switch (reg) {
+    case std::to_underlying(lcntr): return lcntr_slot;
+    case std::to_underlying(mode1): return mode_slot;
+    case std::to_underlying(mmask): return mode_mask_slot;
+    case std::to_underlying(mode2): return mode2_slot;
+    case std::to_underlying(flags): return flags_slot;
+    case std::to_underlying(irptl): return interrupt_latch_slot;
+    case std::to_underlying(imask): return interrupt_mask_slot;
+    case std::to_underlying(imaskp): return interrupt_mask_pointer_slot;
+    case std::to_underlying(lirptl): return extended_interrupt_slot;
     default: return std::nullopt;
   }
 }
@@ -479,6 +481,11 @@ unsigned system_bit_register(const Instruction &op) {
   constexpr unsigned register_shift = 32;
   constexpr unsigned sreg_prefix = 0x70;
   return sreg_prefix | static_cast<unsigned>((op.word >> register_shift) & 15);
+}
+
+bool writes_flags(const Instruction &op) {
+  return op.type == system_bit_type && system_bit_register(op) == flags_ureg &&
+         !tests_system_bits(system_bit_operation(op));
 }
 
 unsigned dag_number(unsigned reg) {
@@ -951,6 +958,23 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
     reject(op, identity, FaultReason::invalid_encoding, "reserved system bit operation or SREG");
   }
   const auto reg = system_bit_register(op);
+  if (writes_flags(op)) {
+    const auto mask = static_cast<std::uint32_t>(op.word);
+    const auto levels = mask & flag_level_mask;
+    if ((mask & (levels << 1)) != 0) {
+      reject(op,
+             identity,
+             FaultReason::invalid_encoding,
+             "FLAGS direction and level write to the same pin");
+    }
+    if (operation == SystemBitOperation::toggle && levels != 0) {
+      reject(op,
+             identity,
+             FaultReason::unsupported_instruction,
+             "FLAGS level toggle timing is not lowered");
+    }
+    return;
+  }
   if (!user_status(reg) && !lane_status_register(reg) &&
       !(tests_system_bits(operation) && readable_control_register(reg))) {
     reject(op,
@@ -1602,7 +1626,7 @@ private:
                            llvm::Value *x,
                            llvm::Value *y,
                            unsigned opcode);
-  void instruction(Values &values, const Instruction &op, bool partial);
+  void instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   void memory_instruction(Values &values, const Instruction &op, bool partial);
   void parallel_memory_instruction(Values &values, const Instruction &op, bool partial);
   void modify_instruction(Values &values, const Instruction &op);
@@ -1915,6 +1939,8 @@ private:
   void write_system_register(unsigned reg, llvm::Value *raw, llvm::Value *selected);
   void write_px(llvm::Value *word, llvm::Value *enabled);
   void system_bit_instruction(Values &values, const Instruction &op);
+  void
+  write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   llvm::Value *read_register(const Values &values, const Instruction &op, unsigned reg);
   llvm::Value *read_stack_register(const Values &values, unsigned reg);
   llvm::Value *pc_stack_depth(const Values &values);
@@ -2010,7 +2036,7 @@ private:
   Node retarget_dispatch_;
   llvm::PHINode *retarget_start_{};
   std::set<std::uint32_t> delay_slots_;
-  std::set<std::uint32_t> interrupt_control_writes_;
+  std::set<std::uint32_t> timed_control_writes_;
   std::map<std::uint32_t, const Instruction *> delay_starts_, delay_ends_;
   std::map<std::uint32_t, LoopShape> loop_fetches_, loop_tests_, hardware_ends_;
   std::map<std::uint32_t, std::vector<OverlappingLoopFetch>> overlapping_fetches_;
@@ -2319,6 +2345,43 @@ void Lowering::write_system_register(unsigned reg, llvm::Value *raw, llvm::Value
   auto *low = builder_.CreateZExt(reg == px1_register ? first : second, builder_.getInt64Ty());
   auto *high = builder_.CreateZExt(reg == px1_register ? second : first, builder_.getInt64Ty());
   store(builder_.CreateOr(low, builder_.CreateShl(high, builder_.getInt64(word_bits))), px_slot);
+}
+
+void Lowering::write_flag_bits(const Values &values,
+                               const Instruction &op,
+                               bool partial,
+                               llvm::Value *stall) {
+  const auto mask = static_cast<std::uint32_t>(op.word);
+  const auto directions = mask & flag_direction_mask;
+  const auto levels = mask & flag_level_mask;
+  auto *flags = load(32, flags_slot);
+  if (levels != 0) {
+    auto *required = builder_.getInt32(levels << 1);
+    auto *output = builder_.CreateICmpEQ(builder_.CreateAnd(flags, required), required);
+    instruction_guard(values, op, output, partial, NativeExit::unsupported_flag_write);
+  }
+  auto *latches = load(32, flag_latch_slot);
+  auto *old =
+      builder_.CreateOr(builder_.CreateAnd(flags, builder_.getInt32(flag_direction_mask)), latches);
+  store(old, previous_flag_output_slot);
+  constexpr std::uint64_t effect_cycles = 2; // Retirement plus one processor clock.
+  auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
+  store(builder_.CreateAdd(now, builder_.CreateAdd(stall, builder_.getInt64(effect_cycles))),
+        flag_effect_slot);
+  switch (system_bit_operation(op)) {
+    case SystemBitOperation::set:
+      store(builder_.CreateOr(flags, builder_.getInt32(directions)), flags_slot);
+      store(builder_.CreateOr(latches, builder_.getInt32(levels)), flag_latch_slot);
+      break;
+    case SystemBitOperation::clear:
+      store(builder_.CreateAnd(flags, builder_.getInt32(~directions)), flags_slot);
+      store(builder_.CreateAnd(latches, builder_.getInt32(~levels)), flag_latch_slot);
+      break;
+    case SystemBitOperation::toggle:
+      store(builder_.CreateXor(flags, builder_.getInt32(directions)), flags_slot);
+      break;
+    default: std::unreachable();
+  }
 }
 
 void Lowering::system_bit_instruction(Values &values, const Instruction &op) {
@@ -3365,7 +3428,10 @@ void Lowering::immediate_instruction(Values &values, const Instruction &op, bool
   write_register(values, reg, raw, selected);
 }
 
-void Lowering::instruction(Values &values, const Instruction &op, bool partial) {
+void Lowering::instruction(Values &values,
+                           const Instruction &op,
+                           bool partial,
+                           llvm::Value *stall) {
   values[astat_written_value] = builder_.getFalse();
   loop_count_written_ = nullptr;
   if (loaded_register(op) == pcstk_register) { guard_pc_stack_write(values, op, partial); }
@@ -3404,7 +3470,11 @@ void Lowering::instruction(Values &values, const Instruction &op, bool partial) 
     return;
   }
   if (op.type == system_bit_type) {
-    system_bit_instruction(values, op);
+    if (writes_flags(op)) {
+      write_flag_bits(values, op, partial, stall);
+    } else {
+      system_bit_instruction(values, op);
+    }
     return;
   }
   if (modifies_index(op)) {
@@ -5420,7 +5490,7 @@ bool Lowering::sequencer_boundary(std::uint32_t pc) const {
          short_bodies_.contains(pc) || short_successors_.contains(pc) || aborts_.contains(pc) ||
          overlapping_fetches_.contains(pc) || jump_refills_.contains(pc) || not_lce_.contains(pc) ||
          clock_reads_.contains(pc) || loop_address_edits_.contains(pc) ||
-         interrupt_control_writes_.contains(pc);
+         timed_control_writes_.contains(pc);
 }
 
 void Lowering::plan_hardware_loops(const LoopMap &shapes) {
@@ -6691,7 +6761,7 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
           const auto fetch = loop_fetches_.find(op.address);
           const auto test = loop_tests_.find(op.address);
           return !branch(op) && !idle(op) && !loop_setup(op) && !delay_boundary(op.address) &&
-                 !interrupt_control_writes_.contains(op.address) &&
+                 !timed_control_writes_.contains(op.address) &&
                  (test == loop_tests_.end() || test->second.end == shape.end ||
                   overlapping_refill(shape, test->second) ||
                   overlapping_short_tail(shape, test->second)) &&
@@ -6777,7 +6847,7 @@ void Lowering::emit_hardware_turns(const Node &body,
     if (shape.arithmetic() && op.address == shape.condition_pc()) {
       done = branch_taken(condition(values, shape.term));
     }
-    instruction(values, op, false);
+    instruction(values, op, false, builder_.getInt64(0));
   }
   auto *left = builder_.CreateSub(values[loop_remaining_value], builder_.getInt64(1));
   values[loop_remaining_value] = left;
@@ -7298,7 +7368,7 @@ void Lowering::emit_instruction(std::size_t i,
   auto *old_status = values[status_value];
   if (branch(op)) { delayed_slot(values, op, false, old_status); }
   check_loop_end(values, op, false);
-  instruction(values, op, false);
+  instruction(values, op, false, pipeline.stall);
   // Admitted memory accesses have no resumable exit inside this block.
   if (dead_status) { values[status_value] = old_status; }
   if (!branch(op)) {
@@ -7333,7 +7403,7 @@ void Lowering::emit_instruction(std::size_t i,
   lanes = branch_lanes(values, op, true);
   pipeline = begin_pipeline(values, op, lanes, true);
   old_status = values[status_value];
-  instruction(values, op, true);
+  instruction(values, op, true, pipeline.stall);
   if (!branch(op)) {
     retire_pipeline(values, pipeline);
     delayed_slot(values, op, true, old_status);
@@ -7367,10 +7437,11 @@ void Lowering::build_instruction_nodes() {
   for (std::size_t i = 0; i < instructions_.size(); ++i) {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
+    if (writes_flags(op)) { timed_control_writes_.insert(op.address); }
     if (op.type == immediate_move_type) {
       const auto reg = loaded_register(op);
       if (reg == interrupt_mask_ureg || reg == interrupt_latch_ureg) {
-        interrupt_control_writes_.insert(op.address);
+        timed_control_writes_.insert(op.address);
         interrupt_latch_written_ |= reg == interrupt_latch_ureg;
       }
     }

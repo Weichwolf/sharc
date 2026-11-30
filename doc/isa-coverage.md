@@ -437,6 +437,12 @@ IMASK, IMASKP and LIRPTL. With SIMD on, unpaired sources supply the same word
 to both BTF evaluations. ASTAT and STKY supply their named and complementary
 words independently. Fixtures check complete state after each test, including
 when ASTAT supplies the old BTF. See [the simulator probes](numeric-reference.md#control-register-bit-tests).
+FLAGS accepts Type 18a SET and CLR for output selections and output levels,
+and TGL for output selections. Even readback bits are the owner's external
+samples. The output latch is independent and writes change effective drives
+one processor clock after retirement. A level write to an input faults before
+retirement. A single operation that selects both the direction and level of
+the same pin is invalid. Level toggle feedback timing remains open.
 Other SREG operands and their architectural effects are tracked in #27.
 
 DAG loads retain two recent physical-register dependency tags across owner

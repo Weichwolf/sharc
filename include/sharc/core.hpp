@@ -74,7 +74,9 @@ struct Registers {
   std::uint8_t status_depth{};
   std::uint32_t lcntr{};
   std::uint64_t px{}; // PX1 = low 32 bits; PX2 = high 32 bits.
-  std::uint32_t mode1{}, mode2{}, mmask{}, flags{};
+  std::uint32_t mode1{}, mode2{}, mmask{};
+  std::uint32_t flags{};        // Directions in odd bits, external pin samples in even bits.
+  std::uint32_t flag_latches{}; // Output latches in the even FLAGS bit positions.
   std::uint32_t irptl{}, imask{}, imaskp{}, lirptl{};
   std::array<std::uint32_t, 4> ustat{};
   std::uint32_t tperiod{}, tcount{};
@@ -268,6 +270,8 @@ public:
   [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
   [[nodiscard]] RunResult run_until(std::uint64_t base_cycle_deadline);
   void request_yield() noexcept;
+  // Effective FLAGS outputs. Odd bits enable the drivers, even bits are driven high.
+  [[nodiscard]] std::uint32_t flag_outputs() const noexcept;
   [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
   [[nodiscard]] bool interrupt_ready(const InterruptRequest &request) const noexcept;
   void interrupt(const InterruptRequest &request);
