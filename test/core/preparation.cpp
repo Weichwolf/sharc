@@ -52,6 +52,7 @@ struct Format {
 
 void verify_visa_format(const Format &item, const std::string &name) {
   constexpr unsigned short_width = 16;
+  constexpr unsigned register_move_type = 5;
   constexpr unsigned direct_type = 8;
   constexpr unsigned return_type = 11;
   constexpr unsigned counted_type = 12;
@@ -59,7 +60,9 @@ void verify_visa_format(const Format &item, const std::string &name) {
       fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits));
   const bool shared = item.type == direct_type || item.type == absolute_memory_type ||
                       item.type == immediate_move_type;
-  if (item.type == nop_type || (item.bits == full_width && shared) ||
+  const bool compact_move = item.bits == wide_width &&
+                            (item.type == immediate_move_type || item.type == register_move_type);
+  if (item.type == nop_type || (item.bits == full_width && shared) || compact_move ||
       (item.type == return_type && item.bits == short_width)) {
     check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
     return;

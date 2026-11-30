@@ -537,6 +537,15 @@ unsigned loaded_register(const Instruction &op) {
   return 0;
 }
 
+std::uint32_t immediate_register_value(const Instruction &op) {
+  if (op.bits == wide_instruction_bits) {
+    constexpr std::uint32_t sign = 0x8000;
+    const auto value = static_cast<std::uint16_t>(op.word >> short_instruction_bits);
+    return (value ^ sign) - sign;
+  }
+  return static_cast<std::uint32_t>(op.word);
+}
+
 bool writes_stack_pointer(const Instruction &op) {
   const auto reg = loaded_register(op);
   if (reg == pcstkp_register) { return true; }
@@ -978,7 +987,8 @@ void validate_memory_move(const Instruction &instruction, std::string_view ident
 
 void validate_immediate_move(const Instruction &instruction, std::string_view identity) {
   constexpr std::uint64_t reserved_immediate_bit = std::uint64_t{1} << 39;
-  if ((instruction.word & reserved_immediate_bit) != 0) {
+  if (instruction.bits == full_instruction_bits &&
+      (instruction.word & reserved_immediate_bit) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved ISA immediate-move bit");
   }
   const auto reg = loaded_register(instruction);
@@ -1100,7 +1110,10 @@ bool visa_compact_flow(const Instruction &op) {
          (op.word & compact_delay_or_lr) == 0;
 }
 
-bool visa_native_form(const Instruction &op) {
+bool visa_classic_lowering(const Instruction &op) {
+  if (op.bits == wide_instruction_bits) {
+    return op.type == immediate_move_type || op.type == register_move_type;
+  }
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == counted_loop_type) {
     constexpr unsigned parcels_per_word = full_instruction_bits / short_instruction_bits;
@@ -1189,7 +1202,7 @@ void validate(const Instruction &instruction, std::string_view identity) {
       if (branch(instruction)) { validate_condition(instruction, identity); }
       return;
     }
-    if (!visa_native_form(instruction)) {
+    if (!visa_classic_lowering(instruction)) {
       reject(instruction,
              identity,
              FaultReason::unsupported_instruction,
@@ -3508,12 +3521,11 @@ llvm::Value *Lowering::compute_condition(const Values &values, const Instruction
 
 void Lowering::immediate_instruction(Values &values, const Instruction &op, bool partial) {
   const auto reg = loaded_register(op);
-  const auto immediate = static_cast<std::uint32_t>(op.word);
   if (reg == interrupt_latch_ureg || reg == interrupt_mask_ureg) {
     write_interrupt_control(values, op, builder_.getInt64(0));
     return;
   }
-  const auto word = std::uint64_t{immediate};
+  const auto word = std::uint64_t{immediate_register_value(op)};
   if (reg == px_register) {
     constexpr unsigned word_bits = 32;
     store(builder_.getInt64((word << word_bits) | word), px_slot);
@@ -5339,7 +5351,8 @@ void Lowering::write_interrupt_control(Values &values, const Instruction &op, ll
   const auto reg = bit_write ? system_bit_register(op) : loaded_register(op);
   const bool latch = reg == interrupt_latch_ureg;
   auto *old = latch ? values[interrupt_latch_value] : load(32, interrupt_mask_slot);
-  auto *immediate = builder_.getInt32(static_cast<std::uint32_t>(op.word));
+  auto *immediate = builder_.getInt32(bit_write ? static_cast<std::uint32_t>(op.word)
+                                                : immediate_register_value(op));
   auto *requested =
       bit_write ? change_system_bits(old, immediate, system_bit_operation(op)) : immediate;
   auto *visible = builder_.CreateOr(builder_.CreateAnd(old, builder_.getInt32(preserved)),

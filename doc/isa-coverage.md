@@ -9,7 +9,7 @@ is claimed.
 | Area | Required evidence | Status |
 |---|---|---|
 | Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, 16-bit NOP and plain RTS, selected uncompressed forms and immediate single-body counted DO |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, 16-bit NOP and plain RTS, compact register moves, selected uncompressed forms and immediate single-body counted DO |
 | Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
@@ -61,7 +61,12 @@ and code alias refusal have independent expectations. The qualified loop uses
 an immediate count of at least two. Its body occupies three short words.
 
 Uncompressed VISA direct ordinary flow, absolute memory, immediate register
-moves, system bit operations and NOP reuse the classic lowering. Compact NOP
+moves, system bit operations and NOP reuse the classic lowering. Type 5b
+uses the classic conditional register transfer with the compressed no-compute
+tag. Type 17b extends its signed 16-bit immediate to the 32-bit register
+input, following the legacy `imm16visa` range in the SHARC+ programming
+reference. The compact register fixture verifies two-parcel PC advances,
+signed boundaries, a false predicate and a DAG modifier write. Compact NOP
 and plain RTS use their one-parcel length. The visible sequential pipeline
 addresses use nominal three-parcel fetch bursts and the admitted loop's short
 buffer state. Mixed-width IAB timing, delayed VISA flow, VISA interrupts and

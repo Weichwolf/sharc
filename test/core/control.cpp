@@ -1164,6 +1164,48 @@ void visa_control_flow() {
         "grouped VISA execution changed the mixed-width result");
 }
 
+void visa_compact_register_moves() {
+  constexpr std::uint32_t visa = 0x120200;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 12> moves{
+      0x0f82,
+      0x8000, // R2 = -32768.
+      0x0f84,
+      0x7fff, // R4 = 32767.
+      0x703f,
+      0x01bf, // R3 = R2.
+      0x7001,
+      0x023f, // IF EQ R4 = R2.
+      0x703f,
+      0x13bf, // M7 = R2.
+      0x0f80,
+      0xffff // R0 = -1.
+  };
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, moves);
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  core.reset(fixture::code_address);
+  (void)core.install(image, fixture::Program::variant_id);
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+        "failed to enter compact register moves");
+  for (unsigned i = 1; i <= 6; ++i) {
+    const auto result = core.run(1);
+    check(!result.has_fault && result.progress.instructions == 1 &&
+              core.registers().pc == visa + 2 * i,
+          "compact register move did not advance two parcels");
+  }
+  const auto registers = core.registers();
+  const auto &r = registers.pe[0].data[0];
+  constexpr std::uint64_t minus_one = 0xffffffff00;
+  constexpr std::uint64_t signed_minimum = 0xffff800000;
+  constexpr std::uint64_t signed_maximum = 0x00007fff00;
+  constexpr std::uint32_t modifier = 0xffff8000;
+  check(r[0] == minus_one && r[2] == signed_minimum && r[3] == signed_minimum &&
+            r[4] == signed_maximum && registers.dag[0][7].modifier == modifier,
+        "compact register moves changed sign extension, the condition, or the DAG modifier");
+}
+
 void visa_code_alias() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120180;
@@ -1222,6 +1264,7 @@ int main() {
     cache_invalidation();
     cache_rejects_program_follower();
     visa_control_flow();
+    visa_compact_register_moves();
     visa_code_alias();
   });
 }
