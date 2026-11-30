@@ -170,6 +170,7 @@ void write(sharc::Registers &state, unsigned reg, bool implicit, std::uint64_t r
   }
   if (!is_data(reg)) {
     dag(state, reg) = value;
+    if ((reg >> 4) == 4) { dag(state, 0x10 | (reg & 15)) = value; }
     return;
   }
   const auto lane = unsigned{reg >= shadow_first} ^ unsigned { implicit };
@@ -1685,15 +1686,17 @@ struct DependencyCase {
 };
 
 std::uint32_t dependency_value(DependencyCase input) {
-  if ((input.destination >> 4) != 1) { return 0; }
+  const auto group = input.destination >> 4;
+  if (group != 1 && group != 4) { return 0; }
   return input.memory ? dependency_ram : base + 5;
 }
 
 std::vector<sharc::Registers> dependency_states(DependencyCase input) {
   const auto value = dependency_value(input);
   auto expected = initial(0);
-  expected.dag[0][0].index = dependency_ram;
-  expected.dag[0][8].index = base + 5;
+  const bool base_write = (input.destination >> 4) == 4;
+  expected.dag[0][0].index = base_write && input.memory ? dependency_ram + 1 : dependency_ram;
+  expected.dag[0][8].index = base_write && !input.memory ? base + 4 : base + 5;
   expected.dag[0][8].modifier = 0;
   expected.pe[0].data[0][0] = (std::uint64_t{value} << 8) | extension;
   if (input.combined_px) {
@@ -1704,7 +1707,7 @@ std::vector<sharc::Registers> dependency_states(DependencyCase input) {
   expected.pe[0].data[0][2] = 0;
   expected.pe[0].data[0][3] = 0;
   std::vector states{expected};
-  if (input.selected) { dag(expected, input.destination) = value; }
+  if (input.selected) { write(expected, input.destination, false, std::uint64_t{value} << 8); }
   if (input.parallel) {
     expected.pe[0].data[0][1] = 0;
     expected.pe[0].astat = 1;
