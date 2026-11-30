@@ -449,6 +449,9 @@ mode after one additional processor clock. The Decode hold applies to the
 next instruction even when the write leaves the value unchanged. Installed
 fixtures check successive writes, a nesting toggle, interrupt entry during
 a pending effect, and snapshot replay. Other MODE1 writes remain open.
+The owner can latch a maskable primary or extended interrupt independently of
+its mask and vector admission. A new primary event survives a pending software
+latch write, and the active interrupt suppresses events for its own source.
 Other SREG operands and their architectural effects are tracked in #27.
 
 DAG loads retain two recent physical-register dependency tags across owner

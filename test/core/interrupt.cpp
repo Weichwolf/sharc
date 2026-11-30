@@ -157,8 +157,18 @@ void irq_latch_write(sharc::ExecutionMode mode) {
   check(fixture::completed(core.run(1), 1, 1) && !core.interrupt_latched(irq2.source),
         "IRPTL clear failed to age through the next clock");
   core.restore(pending_clear);
+  core.latch_interrupt(irq2.source);
+  core.latch_interrupt(p6.source);
+  check(core.registers().irptl == (initial_latch | irq2_mask) &&
+            core.interrupt_latched(p6.source) && !core.interrupt_ready(p6) &&
+            fixture::completed(core.run(1), 1, 1) && core.interrupt_latched(irq2.source),
+        "new owner event was masked or lost when the older software clear matured");
+  core.restore(pending_clear);
   check(core.interrupt_latched(irq2.source), "snapshot lost the effective software request");
   core.interrupt(irq2);
+  core.latch_interrupt(irq2.source);
+  check(core.registers().irptl == initial_latch,
+        "owner event re-latched a source already in service");
   check(fixture::completed(core.run(1), 1, 1) && core.registers().irptl == initial_latch &&
             !core.interrupt_latched(irq2.source),
         "IRPTL re-latched a source already in service");

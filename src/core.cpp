@@ -921,6 +921,25 @@ bool Core::interrupt_latched(std::uint8_t source) const noexcept {
   return !line.in_service(registers) && line.latched(registers, irptl);
 }
 
+void Core::latch_interrupt(std::uint8_t source) {
+  impl_->stopped_owner();
+  constexpr unsigned first_maskable = 2;
+  if (source < first_maskable || source == reserved_interrupt_source ||
+      source >= detail::interrupt_source_count) {
+    throw std::invalid_argument("SHARC interrupt is not a maskable source");
+  }
+  auto &registers = impl_->state.registers;
+  const auto line = interrupt_line(source);
+  if (line.in_service(registers)) { return; }
+  if (line.extended) {
+    registers.lirptl |= line.latch;
+  } else {
+    registers.irptl |= line.latch;
+    // The owner event follows the retiring software write in both views.
+    impl_->interrupt_latch_effect.previous |= line.latch;
+  }
+}
+
 bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
   constexpr unsigned first_maskable = 2;
   const auto &state = impl_->state;
