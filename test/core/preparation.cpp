@@ -3,6 +3,7 @@
 #include "../support/isa.hpp"
 #include "sharc/core.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <initializer_list>
@@ -303,6 +304,37 @@ void callback_bindings() {
         "duplicate I/O role accepted");
 }
 
+void absolute_data_accesses() {
+  constexpr std::uint64_t dm_read = 0x100100000321;
+  constexpr std::uint64_t compact_move = 0x0f8200010000;
+  constexpr std::uint64_t dm_write = 0x110200000654;
+  constexpr std::uint64_t pm_read = 0x120300000765;
+  constexpr std::uint64_t indexed_dm = 0xa00000000432;
+  auto code = fixture::image(InstructionSet::visa, dm_read);
+  auto &spans = code.variants.front().spans;
+  fixture::append(spans.front(), compact_move, fixture::Width::wide_word);
+  fixture::append(spans.front(), dm_write, fixture::Width::full_word);
+  fixture::append(spans.front(), pm_read, fixture::Width::full_word);
+  constexpr std::uint32_t classic_pc = 0x200;
+  spans.push_back({.address = classic_pc, .instruction_set = InstructionSet::isa, .parcels = {}});
+  fixture::append(spans.back(), indexed_dm, fixture::Width::full_word);
+  const sharc::CompileOptions options{.callbacks = {}, .mode1_context = 0};
+  const auto native = Core::compile(code, options);
+  constexpr std::uint32_t load_address = 0x0321;
+  constexpr std::uint32_t store_address = 0x0654;
+  constexpr std::uint32_t store_pc = 0x0105;
+  constexpr std::array expected{sharc::AbsoluteDataAccess{.variant = fixture::Program::variant_id,
+                                                          .pc = fixture::code_address,
+                                                          .address = load_address,
+                                                          .write = false},
+                                sharc::AbsoluteDataAccess{.variant = fixture::Program::variant_id,
+                                                          .pc = store_pc,
+                                                          .address = store_address,
+                                                          .write = true}};
+  check(std::ranges::equal(expected, native.absolute_data_accesses()),
+        "prepared operands lost the DM address, direction or VISA PC");
+}
+
 void identities() {
   constexpr std::uint64_t floating_add = 0x013e00081123;
   auto image = fixture::image(InstructionSet::isa, floating_add);
@@ -390,6 +422,7 @@ int main() {
     declarations();
     transitions();
     callback_bindings();
+    absolute_data_accesses();
     identities();
     mode1_context();
   });

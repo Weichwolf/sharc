@@ -230,6 +230,12 @@ struct PreparationReport {
   std::size_t native_bytes{};
 };
 
+struct AbsoluteDataAccess {
+  std::uint32_t variant{}, pc{}, address{};
+  bool write{};
+  bool operator==(const AbsoluteDataAccess &) const = default;
+};
+
 class SemanticImage {
 public:
   SemanticImage() = default;
@@ -248,6 +254,9 @@ class NativeImage {
 public:
   NativeImage() = default;
   [[nodiscard]] PreparationReport report() const;
+  // Static absolute DM word operands. The owner decides which addresses are devices.
+  // Indexed, PM and forced long-word forms are outside this list.
+  [[nodiscard]] std::span<const AbsoluteDataAccess> absolute_data_accesses() const noexcept;
 
 private:
   struct Impl;

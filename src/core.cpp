@@ -85,6 +85,20 @@ std::vector<FaultAccess> fault_accesses(std::span<const detail::Instruction> dec
   }
   return accesses;
 }
+
+std::vector<AbsoluteDataAccess> absolute_dm_operands(std::span<const detail::Instruction> decoded) {
+  std::vector<AbsoluteDataAccess> accesses;
+  for (const auto &op : decoded) {
+    if (op.type != detail::absolute_memory_type) { continue; }
+    const auto move = detail::memory_move(op);
+    if (move.space != MemorySpace::data || move.force_long) { continue; }
+    accesses.push_back({.variant = op.variant,
+                        .pc = op.address,
+                        .address = move.address_operand,
+                        .write = move.write});
+  }
+  return accesses;
+}
 } // namespace
 
 struct NativeImage::Impl {
@@ -95,6 +109,7 @@ struct NativeImage::Impl {
   std::vector<NativeSymbols::TextRange> text_ranges;
   std::vector<NativeSymbols::Site> sites;
   std::vector<FaultAccess> accesses;
+  std::vector<AbsoluteDataAccess> absolute_data;
 };
 
 std::span<const std::byte> SemanticImage::bitcode() const noexcept {
@@ -118,6 +133,11 @@ std::vector<std::byte> SemanticImage::artifact() const {
 PreparationReport NativeImage::report() const {
   if (!impl_) { unavailable("empty native image"); }
   return impl_->report;
+}
+
+std::span<const AbsoluteDataAccess> NativeImage::absolute_data_accesses() const noexcept {
+  if (!impl_) { return {}; }
+  return impl_->absolute_data;
 }
 
 namespace {
@@ -861,9 +881,9 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   bound->text_ranges.assign(symbols.fault_map.text_ranges.begin(),
                             symbols.fault_map.text_ranges.end());
   bound->sites.assign(symbols.fault_map.sites.begin(), symbols.fault_map.sites.end());
-  const auto decoded = bound->sites.empty() ? std::vector<detail::Instruction>{}
-                                            : detail::decode(bound->image->code, image.identity());
+  const auto decoded = detail::decode(bound->image->code, image.identity());
   validate_fault_map(*bound->image, bound->text_ranges, bound->sites, decoded);
+  bound->absolute_data = absolute_dm_operands(decoded);
   if (bound->image->options.memory_mode == CompileOptions::MemoryMode::direct) {
     if (bound->text_ranges.empty() || bound->sites.empty()) {
       detail::refuse(FaultReason::invalid_image,

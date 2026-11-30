@@ -297,6 +297,11 @@ has no register writeback, index update or retirement. Callback code may call
 `request_yield()` to return at the next complete instruction boundary, including
 the resolved destination after a delay slot. Execution re-entry is rejected.
 
+`NativeImage::absolute_data_accesses()` lists the variant, guest PC, word
+address and direction of prepared absolute DM operands. The consumer can
+match these against its device map before scheduling a transfer. Indexed, PM
+and forced long-word operands are outside this list.
+
 `CompileOptions::callbacks` can bind `read` and `write` to definitions
 provided by the consumer's LLVM link. The semantic artifact declares each used
 symbol with this C calling convention:
