@@ -854,8 +854,12 @@ A backward arithmetic DO sets up a deferred frame outside its end-fetch
 window. An untagged immediate write to the owned PCSTK entry changes only
 the start address. The fixture checks the original arithmetic loop type,
 snapshot continuation, rejection of a tagged rewrite and a precise stop
-at a branch while the frame is deferred. Reentry and interrupt service
-with that frame are still open.
+at unsupported branches. A direct unconditional delayed JUMP can target
+the owned start of a deferred two-word arithmetic frame with IDLE in its
+first slot. A latched and enabled P1I releases IDLE and retains the second
+slot. The fixture checks frozen progress, masked wake failure, the
+second-slot IMASK write, redirect and snapshot replay. Interrupt service
+and execution of the deferred frame remain open.
 Other system-register writes and their pipeline effects, FADDR/DADDR
 reads and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)

@@ -286,6 +286,8 @@ public:
   [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
   // Sample a maskable interrupt event at an owner boundary.
   void latch_interrupt(std::uint8_t source);
+  // Release a held first delay slot on the selected, enabled P1I event.
+  [[nodiscard]] bool wake_delayed_idle(std::uint8_t source);
   [[nodiscard]] bool interrupt_ready(const InterruptRequest &request) const noexcept;
   void interrupt(const InterruptRequest &request);
   // Reset at the consumer's restart address, keeping the installed image and elapsed progress.

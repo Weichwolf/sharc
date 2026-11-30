@@ -968,6 +968,38 @@ void Core::latch_interrupt(std::uint8_t source) {
   }
 }
 
+bool Core::wake_delayed_idle(std::uint8_t source) {
+  impl_->stopped_owner();
+  constexpr std::uint8_t p1i = 12;
+  auto &state = impl_->state;
+  auto &registers = state.registers;
+  constexpr auto phase_mask = detail::before_first_delay_slot | detail::before_second_delay_slot |
+                              detail::delayed_fetch_live;
+  const auto pending = impl_->delayed_target;
+  auto &resume = impl_->resume;
+  if (source != p1i || state.execution != ExecutionState::sleeping ||
+      (pending & phase_mask) != detail::before_first_delay_slot || !impl_->installed || !resume ||
+      !impl_->continuing() || !impl_->interrupt_frames.empty() || !interrupt_latched(source)) {
+    return false;
+  }
+  const auto now = state.progress.base_cycles;
+  const auto mask = impl_->interrupt_mask_effect.value(now, registers.imask);
+  const auto mode = impl_->interrupt_mode_effect.value(now, registers.mode1);
+  if ((mode & interrupt_enable) == 0 || !interrupt_line(source).enabled(registers, mask)) {
+    return false;
+  }
+  // IDLE has retired. Wake advances to the retained second slot; service
+  // waits for that instruction and the branch redirect.
+  const auto target = static_cast<std::uint32_t>(pending) & detail::maximum_pc;
+  impl_->delayed_target = target | detail::before_second_delay_slot;
+  registers.pc = (registers.pc + 1) & detail::maximum_pc;
+  resume->address = registers.pc;
+  registers.daddr = target;
+  registers.faddr = (target + detail::loop_decode_distance) & detail::maximum_pc;
+  state.execution = ExecutionState::stopped;
+  return true;
+}
+
 bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
   constexpr unsigned first_maskable = 2;
   const auto &state = impl_->state;

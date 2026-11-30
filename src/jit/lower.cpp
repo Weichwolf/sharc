@@ -1807,6 +1807,7 @@ private:
                            llvm::Value *count,
                            const LoopShape &shape);
   void loop_push(Values &values, const Instruction &op, bool partial);
+  [[nodiscard]] bool delayed_idle_jump(const Instruction &op) const;
   void guard_deferred_loop(const Values &values, const Instruction &op, bool partial);
   void suspend_short_parent(Values &values,
                             const Instruction &op,
@@ -5745,6 +5746,15 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   loop_status(values, next_depth);
 }
 
+bool Lowering::delayed_idle_jump(const Instruction &op) const {
+  if (op.type != direct_branch_type || !delayed(op) || !jump_instruction(op) || loop_abort(op) ||
+      branch_condition(op) != true_condition) {
+    return false;
+  }
+  const auto slot = addresses_.find(next_pc(op));
+  return slot != addresses_.end() && idle(instructions_[slot->second]);
+}
+
 void Lowering::guard_deferred_loop(const Values &values, const Instruction &op, bool partial) {
   if (!deferred_loops_) { return; }
   auto *depth = builder_.CreateZExt(load(8, loop_address_depth_slot), builder_.getInt32Ty());
@@ -5752,7 +5762,23 @@ void Lowering::guard_deferred_loop(const Values &values, const Instruction &op, 
   auto *deferred = builder_.CreateIsNotNull(
       builder_.CreateAnd(metadata, builder_.getInt32(loop_frame_deferred)));
   llvm::Value *unsafe = builder_.getTrue();
-  if (!branch(op) && !loop_setup(op)) {
+  if (delayed_idle_jump(op)) {
+    const auto target = branch_target(op);
+    auto *pc_depth = values[pc_stack_depth_value];
+    auto *start = stack_top(pc_depth, stack_slot, builder_.getInt32(0));
+    auto *address = stack_top(depth, loop_address_slot, builder_.getInt32(0));
+    auto *owns_top = builder_.CreateICmpEQ(
+        builder_.CreateAdd(builder_.CreateAnd(metadata, builder_.getInt32(loop_pc_index_mask)),
+                           builder_.getInt32(1)),
+        pc_depth);
+    auto *at_start = builder_.CreateICmpEQ(start, builder_.getInt32(target));
+    constexpr std::uint32_t loop_type_mask = 7U << loop_type_shift;
+    auto *end_and_type =
+        builder_.CreateAnd(address, builder_.getInt32(maximum_pc | loop_type_mask));
+    auto *arithmetic_pair = builder_.CreateICmpEQ(end_and_type, builder_.getInt32(target + 1));
+    unsafe = builder_.CreateNot(
+        builder_.CreateAnd(owns_top, builder_.CreateAnd(at_start, arithmetic_pair)));
+  } else if (!branch(op) && !loop_setup(op)) {
     auto *address = stack_top(depth, loop_address_slot, builder_.getInt32(0));
     auto *distance = builder_.CreateAnd(builder_.CreateSub(address, builder_.getInt32(op.address)),
                                         builder_.getInt32(maximum_pc));

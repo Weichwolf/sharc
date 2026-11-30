@@ -879,6 +879,63 @@ void deferred_arithmetic_do_setup() {
         "tagged PCSTK immediate changed a deferred DO frame");
 }
 
+void deferred_delay_wake() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto end = base - 8;
+  constexpr auto target = end - 1;
+  constexpr auto displacement = (end - base) & 0xffffffU;
+  constexpr std::uint64_t do_eq = 0x0e0000000000;
+  constexpr std::uint64_t jump_db = 0x063e04000000;
+  constexpr unsigned pcstk = 0x64;
+  constexpr unsigned imask = 0x7b;
+  constexpr std::uint8_t p1i = 12;
+  constexpr std::uint32_t enable = 1U << p1i;
+  constexpr std::uint32_t mask_reset = 3;
+  const std::array words{do_eq | displacement,
+                         fixture::immediate(pcstk, target),
+                         jump_db | target,
+                         idle,
+                         fixture::immediate(imask, 0)};
+  fixture::Program program(words);
+  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  sharc::Core core(program.memory());
+  core.reset(base);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  auto initial = core.registers();
+  initial.mode1 = enable;
+  initial.imask |= enable;
+  core.set_registers(initial);
+
+  const auto blocked = core.run(9);
+  check(fixture::completed(blocked, 4, 4) && blocked.execution == sharc::ExecutionState::sleeping &&
+            core.registers().pc == base + 3 && core.registers().pc_stack[0] == target,
+        "deferred branch lost its frame or retired past first-slot IDLE");
+  const auto sleeping = core.save();
+  check(!core.wake_delayed_idle(p1i), "IDLE woke without an event");
+  core.latch_interrupt(p1i);
+  auto masked = core.registers();
+  masked.imask = mask_reset;
+  core.set_registers(masked);
+  check(!core.wake_delayed_idle(p1i) && core.registers() == masked,
+        "masked P1I changed the sleeping frame");
+  core.restore(sleeping);
+  core.latch_interrupt(p1i);
+  const auto before = core.state().progress;
+  check(core.wake_delayed_idle(p1i) && core.state().progress == before &&
+            core.registers().pc == base + 4 && core.registers().imask == (enable | mask_reset) &&
+            core.interrupt_latched(p1i),
+        "P1I wake consumed the interrupt or skipped the captured final slot");
+  const auto awake = core.save();
+  check(fixture::completed(core.run(1), 1, 2) && core.registers().pc == target &&
+            core.registers().imask == mask_reset && core.registers().loop_address_stack[0] == end &&
+            core.registers().pc_stack_pointer == 1 && core.interrupt_latched(p1i),
+        "the captured IMASK slot failed to complete the original delayed jump");
+  const auto redirected = core.state();
+  core.restore(awake);
+  check(fixture::completed(core.run(1), 1, 2) && core.state() == redirected,
+        "snapshot replay moved the wake or second-slot boundary");
+}
+
 constexpr std::uint32_t cache_pm_word = 0x94000;
 constexpr std::uint64_t pm_load = 0x120000000000 | cache_pm_word;
 constexpr std::uint64_t cache_flush = 0x170200000000;
@@ -968,6 +1025,7 @@ int main() {
     flag_driver_latency();
     delayed_call_in_four_word_do();
     deferred_arithmetic_do_setup();
+    deferred_delay_wake();
     cache_invalidation();
     cache_rejects_program_follower();
   });
