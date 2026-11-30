@@ -484,7 +484,7 @@ void stalled_stack_refusal() {
     ram[byte] = static_cast<std::byte>(value >> (byte * 8));
   }
   const std::array words{
-      fixture::immediate(b0_code, 0), load_r1_i0, call | (base + 3), std::uint64_t{0}};
+      fixture::immediate(b0_code, ram_address), load_r1_i0, call | (base + 3), std::uint64_t{0}};
   fixture::Program program(words);
   auto region = fixture::normal_region(ram_address, 1, ram_id);
   region.writable = false;
@@ -499,13 +499,14 @@ void stalled_stack_refusal() {
       expected.pc = base;
       expected.pc_stack_pointer = sharc::Registers::pc_stack_capacity;
       expected.pe[0].stky = stack_full;
-      expected.dag[0][0] = {.index = ram_address, .modifier = 0, .length = 0, .base = 1};
+      expected.dag[0][0] = {.index = ram_address + 1, .modifier = 0, .length = 0, .base = 1};
       fixture::install(core, native, expected);
       (void)resumed.install(native, fixture::Program::variant_id);
       if (split) { check(!core.run(1).has_fault, "DAG-load refusal prefix failed"); }
       resumed.restore(core.save());
       const auto result = resumed.run(4);
-      expected.dag[0][0].base = 0;
+      expected.dag[0][0].base = ram_address;
+      expected.dag[0][0].index = ram_address;
       expected.pe[0].data[0][1] = std::uint64_t{value} << 8;
       fixture::boundary(expected, {.pc = expected.pc + 2, .clock = 4});
       check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&

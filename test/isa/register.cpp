@@ -170,6 +170,7 @@ void write(sharc::Registers &state, unsigned reg, bool implicit, std::uint64_t r
   }
   if (!is_data(reg)) {
     dag(state, reg) = value;
+    if ((reg >> 4) == 4) { dag(state, 0x10 | (reg & 15)) = value; }
     return;
   }
   const auto lane = unsigned{reg >= shadow_first} ^ unsigned { implicit };

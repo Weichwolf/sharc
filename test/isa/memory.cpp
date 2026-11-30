@@ -825,9 +825,13 @@ void expect_dag_load(sharc::Registers &state, const RegisterMemoryCase &item, un
     constexpr std::uint32_t short_unsigned = 0x9a80;
     loaded = (state.mode1 & (1U << short_sign_bit)) != 0 ? short_signed : short_unsigned;
   }
-  dag_operand(state, bank, item.reg) = loaded;
+  const auto write = [&](unsigned reg, std::uint32_t word) {
+    dag_operand(state, bank, reg) = word;
+    if ((reg >> 4) == 4) { state.dag[bank][reg & 15].index = word; }
+  };
+  write(item.reg, loaded);
   if (item.force || item.view == sharc::MemoryView::long_word) {
-    dag_operand(state, bank, item.reg ^ 1) = dag_high_word;
+    write(item.reg ^ 1, dag_high_word);
   }
 }
 

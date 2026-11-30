@@ -377,6 +377,11 @@ bool dag_register(unsigned reg) {
   return reg >= 0x10 && reg < shadow_register_first;
 }
 
+bool dag_base_register(unsigned reg) {
+  constexpr unsigned base_register_first = 0x40;
+  return reg >= base_register_first && reg < shadow_register_first;
+}
+
 bool px_half(unsigned reg) {
   return reg == px1_register || reg == px2_register;
 }
@@ -2092,6 +2097,7 @@ private:
   void load_memory_indices(const MemoryMove &move);
   void load_modified_index(const Instruction &op);
   void load_dag(unsigned reg);
+  void plan_dag_write(unsigned reg);
   llvm::Value *read_system_register(unsigned reg);
   void write_system_register(unsigned reg, llvm::Value *raw, llvm::Value *selected);
   void write_px(llvm::Value *word, llvm::Value *enabled);
@@ -2859,8 +2865,13 @@ void Lowering::write_register(Values &values,
         builder_.CreateLShr(builder_.CreateExtractElement(raw, builder_.getInt32(0)),
                             builder_.getInt64(raw_extension_bits)),
         builder_.getInt32Ty());
-    values[slot] = builder_.CreateSelect(
-        builder_.CreateExtractElement(selected, builder_.getInt32(0)), word, values[slot]);
+    auto *enabled = builder_.CreateExtractElement(selected, builder_.getInt32(0));
+    values[slot] = builder_.CreateSelect(enabled, word, values[slot]);
+    if (dag_base_register(reg)) {
+      // Loading Bx also initializes Ix in the same physical bank (PRM 6-21).
+      const auto index = index_value + (reg & 15);
+      values[index] = builder_.CreateSelect(enabled, word, values[index]);
+    }
     return;
   }
   if (reg >= system_register_first) {
@@ -7478,6 +7489,17 @@ void Lowering::load_dag(unsigned reg) {
   dag_[reg] = load(32, dag_slot(bank, reg & 15, reg / 16));
 }
 
+void Lowering::plan_dag_write(unsigned reg) {
+  const auto slot = dag_number(reg);
+  load_dag(slot);
+  dag_written_.insert(slot);
+  if (dag_base_register(reg)) {
+    const auto index = reg & 15;
+    load_dag(index);
+    dag_written_.insert(index);
+  }
+}
+
 void Lowering::load_modified_index(const Instruction &op) {
   const auto modify = index_modify(op);
   dag_written_.insert(modify.destination);
@@ -7492,10 +7514,9 @@ void Lowering::load_modified_index(const Instruction &op) {
 void Lowering::load_indices() {
   for (const auto &op : instructions_) {
     const auto destination = loaded_register(op);
-    if (dag_register(destination)) { dag_written_.insert(dag_number(destination)); }
-    for (const auto reg : {source_register(op), destination}) {
-      if (dag_register(reg)) { load_dag(dag_number(reg)); }
-    }
+    if (dag_register(destination)) { plan_dag_write(destination); }
+    const auto source = source_register(op);
+    if (dag_register(source)) { load_dag(dag_number(source)); }
     if (indirect_branch(op)) {
       load_dag(branch_index(op));
       load_dag(16 + branch_modifier(op));
@@ -7509,9 +7530,11 @@ void Lowering::load_memory_indices(const MemoryMove &move) {
   interrupt_latch_written_ |= move.force_long;
   if (dag_register(move.reg)) {
     for (const auto reg : {move.reg, move.reg ^ 1}) {
-      const auto slot = dag_number(reg);
-      load_dag(slot);
-      if (!move.write) { dag_written_.insert(slot); }
+      if (move.write) {
+        load_dag(dag_number(reg));
+      } else {
+        plan_dag_write(reg);
+      }
     }
   }
   if (move.addressing == MemoryAddressing::absolute) { return; }

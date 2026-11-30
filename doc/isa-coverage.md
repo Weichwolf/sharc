@@ -490,7 +490,9 @@ on 4-102–4-103. The type-5 example on 9-24 describes an AND predicate. The
 functional simulator confirms independent lane admission for the raw data move
 paired with a floating butterfly below. Full Strict qualification of other
 type-5 combinations remains open. Immediate type 17 also writes S0–S15 and all
-DAG fields. Raw transfers retain their extension bytes in FastFP32.
+DAG fields. An admitted Bx write also initializes Ix in the same physical DAG
+bank, as described in PRM 2.4, page 6-21. Register and memory transfers use
+the same writeback. Raw transfers retain their extension bytes in FastFP32.
 
 Classic type 18a implements BIT SET, CLR, TGL, TST and XOR for USTAT1–4.
 SISD changes the named register or PEx BTF. SIMD uses the named register
