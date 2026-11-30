@@ -620,6 +620,7 @@ struct LoopShape {
   bool has_reentry{};
   bool has_tail_abort{};
   bool suspends_enclosing_tail{};
+  bool delayed_call{};
 
   bool operator==(const LoopShape &) const = default;
 
@@ -693,9 +694,14 @@ std::uint64_t loop_return_payload(std::uint32_t call_pc, const LoopShape &shape)
 }
 
 const LoopShape *loop_return_at(std::uint32_t pc, const LoopMap &calls) {
+  const auto delayed_site = calls.find((pc - (delay_slot_count + 1)) & maximum_pc);
+  if (delayed_site != calls.end() && delayed_site->second.delayed_call) {
+    return &delayed_site->second;
+  }
   const auto call_pc = (pc - 1) & maximum_pc;
   const auto site = calls.find(call_pc);
-  if (site != calls.end() && loop_return_payload(call_pc, site->second) != 0) {
+  if (site != calls.end() && !site->second.delayed_call &&
+      loop_return_payload(call_pc, site->second) != 0) {
     return &site->second;
   }
   // A taken short endpoint CALL returns to the live buffer's header.
@@ -1928,6 +1934,7 @@ private:
                                   std::uint32_t pc,
                                   llvm::Value *payload);
   llvm::Value *pop(Values &values, const Instruction &op, bool partial);
+  llvm::Value *plain_short_return(llvm::Value *payload);
   llvm::Value *check_loop_return(const Values &values,
                                  const Instruction &op,
                                  llvm::Value *popped_depth,
@@ -2053,6 +2060,7 @@ private:
   llvm::PHINode *retarget_start_{};
   std::set<std::uint32_t> delay_slots_;
   std::set<std::uint32_t> timed_control_writes_;
+  std::set<std::uint32_t> delayed_short_returns_;
   std::map<std::uint32_t, const Instruction *> delay_starts_, delay_ends_;
   std::map<std::uint32_t, LoopShape> loop_fetches_, loop_tests_, hardware_ends_;
   std::map<std::uint32_t, std::vector<OverlappingLoopFetch>> overlapping_fetches_;
@@ -4764,6 +4772,13 @@ Lowering::suspend_short_call(Values &values, const Instruction &op, const LoopSh
   }
   auto *zero = builder_.getInt64(0);
   auto *left = short_words_after(remaining, shape);
+  if (shape.delayed_call) {
+    // The two sequential slots are executed before entering the callee.
+    left = builder_.CreateSub(left, builder_.getInt64(delay_slot_count));
+    auto *fill = builder_.CreateAnd(active, short_flag(descriptor, short_startup));
+    values[extra_cycles_value] = builder_.CreateAdd(
+        values[extra_cycles_value], builder_.CreateZExt(fill, builder_.getInt64Ty()));
+  }
   auto *packed = left;
   if (!shape.counted()) {
     // A present short payload with zero words encodes an unbounded pass.
@@ -4803,7 +4818,7 @@ Lowering::suspend_short_call(Values &values, const Instruction &op, const LoopSh
   write_short(short_remaining, builder_.CreateSelect(active, zero, remaining));
   write_short(short_addresses, builder_.CreateSelect(active, zero, short_word(short_addresses)));
   llvm::Value *tags = builder_.getInt32(pc_call_tag);
-  if (shape.arithmetic() || (shape.counted() && shape.length == 3) ||
+  if (shape.delayed_call || shape.arithmetic() || (shape.counted() && shape.length == 3) ||
       overlapping_short_call(shape)) {
     auto *exit = short_flag(descriptor, short_call_exit);
     tags =
@@ -4919,6 +4934,7 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
   }
   auto *payload =
       reentry_calls_.empty() ? nullptr : check_loop_return(values, op, popped_depth, partial);
+  if (payload != nullptr) { allowed = builder_.CreateOr(allowed, plain_short_return(payload)); }
   instruction_guard(values, op, allowed, partial);
   if (payload != nullptr && (reentry || has_plain_loop_returns_)) {
     store(builder_.CreateAnd(payload, builder_.getInt64(~loop_call_live)), return_loop_tail_slot);
@@ -4927,6 +4943,17 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
   values[pc_stack_depth_value] = popped_depth;
   stack_status(values);
   return builder_.CreateAnd(top, builder_.getInt32(maximum_pc));
+}
+
+llvm::Value *Lowering::plain_short_return(llvm::Value *payload) {
+  if (delayed_short_returns_.empty()) { return builder_.getFalse(); }
+  auto *pc = builder_.CreateAnd(payload, builder_.getInt64(maximum_pc | return_short_loop));
+  llvm::Value *matches = builder_.getFalse();
+  for (const auto target : delayed_short_returns_) {
+    matches = builder_.CreateOr(
+        matches, builder_.CreateICmpEQ(pc, builder_.getInt64(target | return_short_loop)));
+  }
+  return matches;
 }
 
 llvm::Value *Lowering::check_loop_return(const Values &values,
@@ -4945,6 +4972,7 @@ llvm::Value *Lowering::check_loop_return(const Values &values,
       ordinary = builder_.CreateOr(
           ordinary, builder_.CreateICmpEQ(fetch, builder_.getInt64(return_loop_fetch)));
     }
+    ordinary = builder_.CreateOr(ordinary, plain_short_return(pending));
     instruction_guard(values, op, ordinary, partial, NativeExit::unsupported_loop_reentry);
   }
   return pending;
@@ -5337,8 +5365,6 @@ void Lowering::complete(Values values,
     finish_instruction(values, op, next, partial);
     return;
   }
-  auto *cycles =
-      builder_.CreateAdd(builder_.CreateAdd(count, values[extra_cycles_value]), pipeline.stall);
   auto *taken = branch_taken(lanes);
   auto *branch = llvm::BasicBlock::Create(module_.getContext(), "jump", function_);
   auto *fallthrough = llvm::BasicBlock::Create(module_.getContext(), "fallthrough", function_);
@@ -5353,6 +5379,8 @@ void Lowering::complete(Values values,
   auto *target = op.type == return_branch_type ? pop(branch_values, op, partial) : nullptr;
   retire_short_observation(op.address);
   if (indirect_branch(op)) { target = jump_target(values, op); }
+  auto *cycles = builder_.CreateAdd(builder_.CreateAdd(count, branch_values[extra_cycles_value]),
+                                    pipeline.stall);
   retire_pipeline(branch_values, pipeline);
   if (delayed(op)) {
     if (target == nullptr) { target = builder_.getInt32(branch_target(op)); }
@@ -6127,6 +6155,11 @@ llvm::Value *Lowering::short_loop_refill(const LoopShape &shape, llvm::Value *do
   return builder_.CreateAdd(refill, builder_.CreateZExt(startup, builder_.getInt64Ty()));
 }
 
+bool short_counted_call_sample(const Instruction &op, const LoopShape &shape, bool delayed_call) {
+  return shape.counted() && ((shape.length == 3 && next_pc(op) == shape.end) ||
+                             (delayed_call && op.address == shape.end));
+}
+
 void Lowering::short_loop_retirement(Values values,
                                      const Instruction &op,
                                      const LoopShape &shape,
@@ -6149,9 +6182,10 @@ void Lowering::short_loop_retirement(Values values,
   } else if (arithmetic_sample) {
     left = short_loop_test(values, shape, {.left = left, .old_status = old_status});
   }
-  const bool counted_tag = shape.counted() && shape.length == 3 && next_pc(op) == shape.end;
   const auto following = op.address == shape.end ? shape.start : next_pc(op);
-  if ((counted_tag || arithmetic_sample) && reentry_calls_.contains(following)) {
+  const auto call_site = reentry_calls_.find(following);
+  if (call_site != reentry_calls_.end() &&
+      (arithmetic_sample || short_counted_call_sample(op, shape, call_site->second.delayed_call))) {
     next_descriptor = short_exit_descriptor(next_descriptor, values, depth);
   }
   auto *done = builder_.CreateICmpEQ(left, builder_.getInt64(0));
@@ -7487,9 +7521,15 @@ void Lowering::build_instruction_nodes() {
 void Lowering::emit() {
   runtime_io_ = std::ranges::any_of(variant_.layout.regions, callback_region);
   plan_code_writes();
-  has_plain_loop_returns_ = std::ranges::any_of(reentry_calls_, [](const auto &site) {
-    return (loop_return_payload(site.first, site.second) & return_loop_fetch) != 0;
-  });
+  for (const auto &[pc, shape] : reentry_calls_) {
+    if (shape.delayed_call) {
+      delayed_short_returns_.insert((pc + delay_slot_count + 1) & maximum_pc);
+    }
+  }
+  has_plain_loop_returns_ =
+      !delayed_short_returns_.empty() || std::ranges::any_of(reentry_calls_, [](const auto &site) {
+        return (loop_return_payload(site.first, site.second) & return_loop_fetch) != 0;
+      });
   has_loop_sample_returns_ =
       has_plain_loop_returns_ || std::ranges::any_of(reentry_calls_, [](const auto &site) {
         return (loop_return_payload(site.first, site.second) & return_loop_condition) != 0;
@@ -7773,12 +7813,17 @@ void validate_loop_call(LoopPlan &plan,
                         const Instruction &op,
                         std::string_view identity) {
   const bool short_site = shape.length >= 2;
-  if ((shape.short_body() && !short_site) || !call_branch_instruction(op) || delayed(op)) {
+  const bool delayed_header = delayed(op) && shape.counted() &&
+                              shape.length == loop_fetch_distance && op.address == shape.start;
+  if ((shape.short_body() && !short_site) || !call_branch_instruction(op) ||
+      (delayed(op) && !delayed_header)) {
     reject(op, identity, FaultReason::unsupported_instruction, "branch near the DO endpoint");
   }
   shape.has_reentry = true;
-  const auto [site, inserted] = plan.reentry_calls.try_emplace(op.address, shape);
-  if (!inserted && shape.length < site->second.length) { site->second = shape; }
+  auto site_shape = shape;
+  site_shape.delayed_call = delayed_header;
+  const auto [site, inserted] = plan.reentry_calls.try_emplace(op.address, site_shape);
+  if (!inserted && shape.length < site->second.length) { site->second = site_shape; }
 }
 
 void plan_enclosing_call_returns(LoopPlan &plan) {

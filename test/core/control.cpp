@@ -760,6 +760,69 @@ void flag_driver_latency() {
         "legal FLAGS level toggle was misclassified");
 }
 
+void delayed_call_in_four_word_do() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto caller = base + 1;
+  constexpr auto endpoint = base + 4;
+  constexpr auto subroutine = base + 8;
+  constexpr std::uint64_t count_in_r9 = 0x0d0900000004;
+  constexpr std::uint64_t call_db = 0x06be04000000;
+  constexpr std::uint64_t rts = 0x0a3e00000000;
+  constexpr std::uint32_t ordinary_call = 1U << 24;
+  constexpr std::uint32_t termination_tag = 1U << 25;
+  constexpr std::uint64_t raw_one = 1U << 8;
+  const std::array words{count_in_r9,
+                         call_db | subroutine,
+                         fixture::add(5, 5, 1),
+                         fixture::add(6, 6, 1),
+                         fixture::add(0, 0, 1),
+                         idle,
+                         std::uint64_t{0},
+                         std::uint64_t{0},
+                         fixture::add(3, 3, 1),
+                         rts};
+  fixture::Program program(words);
+  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  for (const unsigned count : {1U, 2U}) {
+    sharc::Core core(program.memory());
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.pe[0].data[0][1] = raw_one;
+    initial.pe[0].data[0][9] = count * raw_one;
+    fixture::install(core, native, initial);
+    const auto start = core.save();
+    check(fixture::completed(core.run(2), 2, 3) && core.registers().pc == caller + 1 &&
+              core.registers().pc_stack_pointer == count &&
+              core.registers().pc_stack[count - 1] == (ordinary_call | endpoint),
+          "delayed CALL failed to retain its return address and initial fetch count");
+    const auto first_slot = core.save();
+    check(fixture::completed(core.run(4), 4, 8) && core.registers().pc == endpoint,
+          "plain RTS failed to resume the fourth DO word after both delay slots");
+    const auto resumed = core.state();
+    core.restore(first_slot);
+    check(fixture::completed(core.run_until(11), 4, 8) && core.state() == resumed,
+          "delay-slot snapshot changed the buffered DO suffix");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pc == (count == 1 ? endpoint + 1 : caller),
+          "resumed endpoint consumed the wrong number of iterations");
+    if (count == 2) {
+      check(fixture::completed(core.run(1), 1, 1) &&
+                core.registers().pc_stack[0] == (ordinary_call | termination_tag | endpoint),
+            "delayed CALL lost the steady-turn termination tag");
+      check(fixture::completed(core.run(5), 5, 9), "final steady CALL or return failed");
+    }
+    const auto end = core.state();
+    const auto &data = end.registers.pe[0].data[0];
+    check(end.registers.pc == endpoint + 1 && end.registers.pc_stack_pointer == 0 &&
+              end.registers.loop_address_depth == 0 && data[0] == count * raw_one &&
+              data[3] == data[0] && data[5] == data[0] && data[6] == data[0],
+          "DO lost a callee, delay slot or final body effect");
+    core.restore(start);
+    check(!core.run(end.progress.instructions).has_fault && core.state() == end,
+          "batched delayed CALL differs from bounded steps and replay");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -780,5 +843,6 @@ int main() {
     idle_boundaries();
     idle_in_taken_delay_slots();
     flag_driver_latency();
+    delayed_call_in_four_word_do();
   });
 }

@@ -273,6 +273,11 @@ and a callee that runs a short DO of its own. Four-word fixtures also
 cover the full-count encoding, IF NOT LCE on the resumed suffix and a
 precise fault for an ordinary RTS on the suspended buffer. The combined
 timing awaits hardware comparison.
+A delayed CALL at the header of a counted four-word DO executes both
+sequential slots and saves the remaining body word across a plain RTS.
+The installed-image fixture checks the startup cycle, the steady final
+turn's return-frame tag, and replay from the first delay slot. The
+count-one startup stack arbitration still needs hardware comparison.
 Immediate CALLs in two- and three-word arithmetic and FOREVER bodies
 retain either the active loop or its buffered exit across `RTS (LR)` and
 `RTS (DB, LR)`. A CALL at the two-word endpoint or the three-word header
