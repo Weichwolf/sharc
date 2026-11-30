@@ -1109,8 +1109,7 @@ bool visa_compact_flow(const Instruction &op) {
   if (op.bits != short_instruction_bits) { return false; }
   if (op.type == nop_type) { return op.word == (std::uint64_t{1} << 32); }
   constexpr auto compact_delay_or_lr = (std::uint64_t{1} << 38) | (std::uint64_t{1} << 32);
-  return op.type == return_branch_type && !interrupt_return(op) &&
-         (op.word & compact_delay_or_lr) == 0;
+  return op.type == return_branch_type && (op.word & compact_delay_or_lr) == 0;
 }
 
 bool visa_classic_lowering(const Instruction &op) {
@@ -1119,6 +1118,7 @@ bool visa_classic_lowering(const Instruction &op) {
     return op.type == immediate_move_type || op.type == register_move_type;
   }
   if (op.bits != full_instruction_bits) { return false; }
+  if (op.type == return_branch_type) { return !delayed(op) && (op.word & loop_reentry) == 0; }
   if (op.type == counted_loop_type) {
     constexpr unsigned parcels_per_word = full_instruction_bits / short_instruction_bits;
     const auto count = static_cast<std::uint16_t>(op.word >> immediate_count_shift);
@@ -4703,6 +4703,10 @@ void Lowering::instruction_guard(const Values &values,
                                     function_->getArg(unit_controls),
                                     builder_.getInt64(fault_instruction));
     builder_.CreateStore(builder_.getInt64(op.word), word);
+    auto *bits = builder_.CreateGEP(builder_.getInt64Ty(),
+                                    function_->getArg(unit_controls),
+                                    builder_.getInt64(fault_instruction_bits));
+    builder_.CreateStore(builder_.getInt64(op.bits), bits);
   }
   exit(prefix, builder_.getInt32(op.address), reason);
   builder_.SetInsertPoint(admitted);

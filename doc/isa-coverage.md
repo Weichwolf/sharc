@@ -9,7 +9,7 @@ is claimed.
 | Area | Required evidence | Status |
 |---|---|---|
 | Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP and plain RTS, selected uncompressed forms and immediate single-body counted DO |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP and immediate RTS/RTI, selected uncompressed forms and immediate single-body counted DO |
 | Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
@@ -67,10 +67,14 @@ tag. Type 17b extends its signed 16-bit immediate to the 32-bit register
 input, following the legacy `imm16visa` range in the SHARC+ programming
 reference. The compact register fixture verifies two-parcel PC advances,
 signed boundaries, a false predicate and a DAG modifier write. Compact NOP
-and plain RTS use their one-parcel length. The visible sequential pipeline
-addresses use nominal three-parcel fetch bursts and the admitted loop's short
-buffer state. Mixed-width IAB timing, delayed VISA flow, VISA interrupts and
-remaining compact and hardware-loop forms are open.
+and immediate RTS/RTI use their one-parcel length. Interrupts at an unlooped
+VISA boundary enter the declared native vector. The installed P6 fixture
+jumps from that vector to a compact handler and checks the tagged short-word
+frame, false predicate, precise compact fault and restored continuation.
+The visible sequential pipeline addresses use nominal three-parcel fetch
+bursts and the admitted loop's short buffer state. Mixed-width IAB timing,
+delayed VISA flow, VISA loop interrupt entry and remaining compact and
+hardware-loop forms are open.
 
 VISA Type 2a retains its encoded predicate. Type 2b and Type 2c use the
 unconditional compute path with two- and one-parcel PC steps respectively

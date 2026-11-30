@@ -1253,6 +1253,72 @@ void visa_compact_compute() {
   }
 }
 
+void visa_interrupt_return() {
+  constexpr std::uint32_t foreground = 0x120114;
+  constexpr std::uint32_t handler = 0x120241;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr sharc::InterruptRequest irq{.source = 17, .vector = fixture::code_address + 0x20};
+  constexpr std::uint32_t interrupt_enable = 1U << 12;
+  constexpr std::uint32_t p6_enable = 1U << 10;
+  constexpr std::uint32_t p6_active = 1U << 20;
+  constexpr std::uint32_t irq_tag = 1U << 25;
+  constexpr unsigned int short_bits = 16;
+  constexpr std::uint64_t compact_rti = 0x0bbe00000000;
+  constexpr std::array<std::uint16_t, 3> foreground_words{0x0001, 0x0f81, 0x1234};
+  constexpr std::array<std::uint16_t, 2> handler_words{0x0b80, 0x0bbe};
+
+  fixture::Program program(std::array{jump | foreground});
+  program.add_span(irq.vector, std::array{jump | handler});
+  add_visa_code(program, foreground, foreground_words);
+  add_visa_code(program, handler, handler_words);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(handler + 1);
+  variant.interrupt_vectors.push_back(irq);
+
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  core.reset(fixture::code_address);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  registers.lirptl = p6_enable;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(2), 2, 5) && core.registers().pc == foreground + 1 &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "startup did not reach the interrupted short-word instruction");
+  core.latch_interrupt(irq.source);
+  check(core.interrupt_ready(irq), "a declared native vector refused a short-word continuation");
+  core.interrupt(irq);
+  check(core.registers().pc == irq.vector && core.registers().pc_stack_pointer == 1 &&
+            core.registers().pc_stack[0] == ((foreground + 1) | irq_tag) &&
+            core.registers().lirptl == (p6_enable | p6_active) &&
+            core.state().instruction_set == sharc::InstructionSet::isa,
+        "P6 did not preserve the interrupted short-word PC on native vector entry");
+  check(fixture::completed(core.run(2), 2, 5) && core.registers().pc == handler + 1 &&
+            core.registers().pc_stack_pointer == 1 &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "false compact RTI did not fall through one parcel with the service frame intact");
+  const auto paused = core.save();
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == foreground + 1 &&
+            core.registers().pc_stack_pointer == 0 && core.registers().lirptl == p6_enable &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "taken compact RTI did not restore the original VISA address and finish P6");
+  const auto returned = core.state();
+  core.restore(paused);
+  check(fixture::completed(core.run(1), 1, 4) && core.state() == returned,
+        "replayed compact RTI changed the restored continuation");
+  constexpr std::uint64_t resumed_result = 0x123400;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == foreground + 3 &&
+            core.registers().pe[0].data[0][1] == resumed_result,
+        "the resumed compact immediate did not retire at its saved address");
+  core.reset(handler + 1, sharc::InstructionSet::visa);
+  const auto fault = core.run(1);
+  check(fault.has_fault && fault.progress.instructions == 0 && fault.fault.address == handler + 1 &&
+            fault.fault.instruction == compact_rti && fault.fault.instruction_bits == short_bits &&
+            core.registers().pc_stack_pointer == 0,
+        "unframed compact RTI lost its fault encoding or consumed a stack cell");
+}
+
 void visa_code_alias() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120180;
@@ -1313,6 +1379,7 @@ int main() {
     visa_control_flow();
     visa_compact_register_moves();
     visa_compact_compute();
+    visa_interrupt_return();
     visa_code_alias();
   });
 }

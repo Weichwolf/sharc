@@ -651,7 +651,8 @@ struct Core::Impl {
         result = fail(FaultReason::unsupported_feature,
                       "RTI has no matching stack frame or uses DB with automatic status restore");
         result.fault.instruction = control[detail::fault_instruction];
-        result.fault.instruction_bits = detail::full_instruction_bits;
+        result.fault.instruction_bits =
+            static_cast<std::uint8_t>(control[detail::fault_instruction_bits]);
         state.fault = result.fault;
         break;
       case detail::NativeExit::invalid_fifo:
@@ -1113,9 +1114,10 @@ bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
   const auto sample = p1i_at_deferred_start && now != 0 ? now - 1 : now;
   const auto imask = impl_->interrupt_mask_effect.value(sample, registers.imask);
   const auto mode1 = impl_->interrupt_mode_effect.value(sample, registers.mode1);
-  if (impl_->executing || !impl_->installed || state.has_fault ||
-      state.instruction_set != InstructionSet::isa || (registers.mode2 & timer_enable) != 0 ||
-      impl_->delayed_target != 0 ||
+  const bool live_visa_loop = state.instruction_set == InstructionSet::visa &&
+                              (registers.loop_address_depth != 0 || impl_->loops.active());
+  if (impl_->executing || !impl_->installed || state.has_fault || live_visa_loop ||
+      (registers.mode2 & timer_enable) != 0 || impl_->delayed_target != 0 ||
       impl_->loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
       state.progress.base_cycles < impl_->loops.interrupt_deadline || impl_->transfer ||
       request.source < first_maskable || request.source == reserved_interrupt_source ||
@@ -1125,7 +1127,8 @@ bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
       (saves_interrupt_status(request.source) &&
        registers.status_depth >= registers.status_stack.size()) ||
       !interrupt_line(request.source).enabled(registers, imask) ||
-      !impl_->declared_interrupt(request) || !impl_->entry_allowed()) {
+      !impl_->declared_interrupt(request) ||
+      impl_->instruction_set_at(request.vector) != InstructionSet::isa || !impl_->entry_allowed()) {
     return false;
   }
   if (!impl_->interrupt_frames.empty() &&
@@ -1186,6 +1189,7 @@ void Core::interrupt(const InterruptRequest &request) {
   }
   interrupt_line(request.source).set_service(registers, true);
   clear_in_service_latches(registers);
+  state.instruction_set = InstructionSet::isa;
   registers.pc = request.vector;
   registers.daddr = (request.vector + detail::loop_decode_distance) & detail::maximum_pc;
   registers.faddr = (request.vector + detail::loop_fetch_distance) & detail::maximum_pc;

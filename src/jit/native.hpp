@@ -181,6 +181,7 @@ enum ControlSlot : std::uint8_t {
   memory_address,
   memory_space,
   fault_instruction,
+  fault_instruction_bits,
   resume_entry,
   io_word,
   cache_flush_latency,
