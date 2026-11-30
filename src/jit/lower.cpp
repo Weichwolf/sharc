@@ -601,6 +601,9 @@ bool indirect_branch(const Instruction &op) {
 }
 
 unsigned branch_condition(const Instruction &op) {
+  if (op.type == conditional_compute_type && op.bits != full_instruction_bits) {
+    return true_condition;
+  }
   return static_cast<unsigned>((op.word >> condition_shift) & true_condition);
 }
 
@@ -1111,6 +1114,7 @@ bool visa_compact_flow(const Instruction &op) {
 }
 
 bool visa_classic_lowering(const Instruction &op) {
+  if (op.type == conditional_compute_type) { return true; }
   if (op.bits == wide_instruction_bits) {
     return op.type == immediate_move_type || op.type == register_move_type;
   }
@@ -1179,15 +1183,17 @@ void validate_classic_fields(const Instruction &instruction, std::string_view id
     return;
   }
   if (instruction.type == conditional_compute_type) {
-    constexpr auto allowed =
-        (std::uint64_t{1} << 40) | (std::uint64_t{true_condition} << condition_shift) | 0x7fffff;
-    if ((instruction.word & ~allowed) != 0) {
-      reject(instruction,
-             identity,
-             FaultReason::invalid_encoding,
-             "reserved conditional-compute bits");
+    if (instruction.bits == full_instruction_bits) {
+      constexpr auto allowed =
+          (std::uint64_t{1} << 40) | (std::uint64_t{true_condition} << condition_shift) | 0x7fffff;
+      if ((instruction.word & ~allowed) != 0) {
+        reject(instruction,
+               identity,
+               FaultReason::invalid_encoding,
+               "reserved conditional-compute bits");
+      }
+      validate_condition(instruction, identity);
     }
-    validate_condition(instruction, identity);
     if (supported_compute(instruction.compute)) { return; }
   }
   reject(instruction,
@@ -7525,7 +7531,7 @@ std::vector<bool> Lowering::dead_alu_status() const {
       overwritten = false;
     }
     if (op.type == conditional_compute_type && op.compute.kind == ComputeKind::alu &&
-        ((op.word >> condition_shift) & true_condition) == true_condition) {
+        branch_condition(op) == true_condition) {
       const auto opcode = op.compute.opcode;
       // Compare history outlives the ordinary ALU flags.
       dead[i] = overwritten && opcode != alu::compare && opcode != alu::compare_unsigned &&

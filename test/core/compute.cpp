@@ -90,7 +90,8 @@ void computations() {
   for (unsigned opcode = 0; opcode < 16; ++opcode) {
     const auto parcel =
         static_cast<std::uint16_t>(compact_prefix | (opcode << 8) | compact_operands);
-    verify(fixture::image(sharc::InstructionSet::visa, {parcel}), true, "compact compute form");
+    const auto image = fixture::image(sharc::InstructionSet::visa, {parcel});
+    fixture::check(!sharc::Core::lower(image).exports().empty(), "compact compute form refused");
   }
 }
 

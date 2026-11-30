@@ -52,6 +52,7 @@ struct Format {
 
 void verify_visa_format(const Format &item, const std::string &name) {
   constexpr unsigned short_width = 16;
+  constexpr unsigned compute_type = 2;
   constexpr unsigned register_move_type = 5;
   constexpr unsigned direct_type = 8;
   constexpr unsigned return_type = 11;
@@ -62,8 +63,8 @@ void verify_visa_format(const Format &item, const std::string &name) {
                       item.type == immediate_move_type;
   const bool compact_move = item.bits == wide_width &&
                             (item.type == immediate_move_type || item.type == register_move_type);
-  if (item.type == nop_type || (item.bits == full_width && shared) || compact_move ||
-      (item.type == return_type && item.bits == short_width)) {
+  if (item.type == nop_type || item.type == compute_type || (item.bits == full_width && shared) ||
+      compact_move || (item.type == return_type && item.bits == short_width)) {
     check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
     return;
   }
@@ -205,7 +206,7 @@ void boundaries() {
                                add_operands});
   for (const auto entry : {0x100U, next_classic_pc, next_visa_pc}) {
     image.variants.front().entries = {entry};
-    check(refusal(image).reason == FaultReason::unsupported_instruction, "valid VISA PC refused");
+    check(!Core::lower(image).exports().empty(), "valid VISA PC refused");
   }
   for (const auto entry : {0x102U, 0x104U, 0x105U, 0x106U}) {
     image.variants.front().entries = {entry};

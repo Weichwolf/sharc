@@ -2,6 +2,7 @@
 #include "../support/check.hpp"
 #include "../support/isa.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -1206,6 +1207,52 @@ void visa_compact_register_moves() {
         "compact register moves changed sign extension, the condition, or the DAG modifier");
 }
 
+void visa_compact_compute() {
+  constexpr std::uint32_t visa = 0x120220;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::array<std::uint16_t, 5> words{
+      0x0184,
+      0x0012, // R0 = R1 AND R2 (TYPE 2b).
+      0xcc12, // R1 = R1 AND R2.
+      0xcd13, // R1 = R1 OR R3.
+      0xc411  // R1 = NOT R1.
+  };
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, words);
+  const auto image = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+  constexpr std::array<std::uint64_t, 4> x{0, 0xffffaaaa00, 0x1234567800, 0x8000000100};
+  constexpr std::array<std::uint64_t, 4> y{0, 0xff0000ff00, 0x1000f0f000, 0x0000000200};
+  constexpr std::uint64_t and_x = 0x1234022800;
+  constexpr std::uint64_t and_y = 0x100000f000;
+  constexpr std::uint64_t final_x = 0x6dcbfdd600;
+  constexpr std::uint64_t final_y = 0xefffff0d00;
+  for (const auto mode : {0U, simd}) {
+    core.reset(fixture::code_address);
+    auto registers = core.registers();
+    registers.mode1 = mode;
+    std::ranges::copy(x, registers.pe[0].data[0].begin());
+    std::ranges::copy(y, registers.pe[1].data[0].begin());
+    core.set_registers(registers);
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+          "failed to enter compact compute");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 2 &&
+              core.registers().pe[0].data[0][0] == and_x,
+          "Type 2b treated packed compute bits as a predicate");
+    constexpr unsigned count = 3;
+    check(fixture::completed(core.run(count), count, count) &&
+              core.registers().pc == visa + words.size(),
+          "Type 2c compute did not advance one parcel per instruction");
+    const auto after = core.registers();
+    check(after.pe[0].data[0][1] == final_x &&
+              after.pe[1].data[0][0] == (mode == simd ? and_y : y[0]) &&
+              after.pe[1].data[0][1] == (mode == simd ? final_y : y[1]),
+          "compact compute lost unconditional execution or lane selection");
+  }
+}
+
 void visa_code_alias() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120180;
@@ -1265,6 +1312,7 @@ int main() {
     cache_rejects_program_follower();
     visa_control_flow();
     visa_compact_register_moves();
+    visa_compact_compute();
     visa_code_alias();
   });
 }

@@ -9,7 +9,7 @@ is claimed.
 | Area | Required evidence | Status |
 |---|---|---|
 | Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, 16-bit NOP and plain RTS, compact register moves, selected uncompressed forms and immediate single-body counted DO |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP and plain RTS, selected uncompressed forms and immediate single-body counted DO |
 | Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
@@ -71,6 +71,12 @@ and plain RTS use their one-parcel length. The visible sequential pipeline
 addresses use nominal three-parcel fetch bursts and the admitted loop's short
 buffer state. Mixed-width IAB timing, delayed VISA flow, VISA interrupts and
 remaining compact and hardware-loop forms are open.
+
+VISA Type 2a retains its encoded predicate. Type 2b and Type 2c use the
+unconditional compute path with two- and one-parcel PC steps respectively
+(Programming Reference rev. 2.4, 9-10, 10-6 and 12-12). All sixteen Type 2c
+operations prepare. The installed-image fixture verifies compact bitwise
+results and lane selection in both SISD and SIMD.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode
