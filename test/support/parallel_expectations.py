@@ -152,9 +152,12 @@ def installed_header():
                     saturate=bool(mode1 & 0x2000), truncate=bool(mode1 & 0x8000),
                     astat=astat[lane], stky=stky[lane])
                 pe = "x" if lane == 0 else "y"
+                writes = effect.raw
+                if alu == "dual" and outputs[1] == outputs[2]:
+                    writes = (*writes[:2], None)
                 proposals.extend(RegisterWrite(producer + pe, lane, reg, raw)
                                  for producer, reg, raw in zip(("multiplier_", "alu_", "alu_"),
-                                                              outputs, effect.raw)
+                                                              outputs, writes)
                                  if raw is not None)
                 effects.append((effect.accumulator, effect.astat, effect.stky))
             else:
@@ -193,6 +196,9 @@ def installed_header():
     emit("add beats multiply on the same register", 4, "mul", "register", "add", (8, 8), 0x200000)
     emit("subtract beats multiply with lane-local EQ", 0, "mul", "register", "dual", (4, 0, 4),
          0x200480, True)
+    emit("sum beats difference with lane-local EQ", 0, "mul", "register", "dual", (8, 0, 0),
+         0x200480, True)
+    emit("sum beats both other fixed writes", 0, "mul", "register", "dual", (8, 8, 8), 0x202000)
     emit("SISD MAC uses the swapped physical bank", 8, "mac", "mr", "add", (0, 8), 4)
 
     return """
@@ -211,15 +217,57 @@ inline constexpr std::array multifunction_cases{
 """ + ",\n".join(rows) + "\n};\n"
 
 
+def fixed_dual_header():
+    """Export numeric dual-ALU effects without encoding or lane-admission logic."""
+    operands = ((1, 1), (0x7fffffff, 1), (0x80000000, 0xffffffff),
+                (0x7fffffff, 0xffffffff), (0x80000000, 1), (0x80000000, 0x80000000),
+                (0, 0), (0xffffffff, 1), (0, 0x80000000), (0xffffffff, 0))
+
+    def lane(pair, number, saturate):
+        x, y = pair
+        inputs = ((x << 8) | (0x13 + number), (y << 8) | (0xc2 - number))
+        astat = (0xa50003fe, 0x5a4307fe)[number]
+        stky = (0x40, 0x80)[number]
+        result = dual_alu("fixed", *inputs, astat=astat, stky=stky, saturate=saturate)
+
+        def pair_literal(values):
+            return "{" + ", ".join(hex(item) for item in values) + "}"
+
+        return (f"FixedDualLane{{{pair_literal(inputs)}, {pair_literal(result.raw)}, "
+                f"{astat:#x}, {stky:#x}, {result.astat:#x}, {result.stky:#x}}}")
+
+    def case(first, second, saturate):
+        lanes = ", ".join(lane(pair, number, saturate)
+                          for number, pair in enumerate((first, second)))
+        return f"FixedDualCase{{{str(saturate).lower()}, {{{lanes}}}}}"
+
+    cases = [case(first, tuple(reversed(operands[(i + 3) % len(operands)])), sat)
+             for (i, first), sat in cartesian_product(enumerate(operands), (False, True))]
+    declaration = """
+struct FixedDualLane {
+  std::array<std::uint64_t, 2> inputs, outputs;
+  std::uint32_t old_astat, old_stky, astat, stky;
+};
+struct FixedDualCase {
+  bool saturate;
+  std::array<FixedDualLane, 2> lanes;
+};
+inline constexpr std::array fixed_dual_cases{
+"""
+    return (declaration + ",\n".join(cases) + "\n};\ninline constexpr auto fixed_dual_packet = "
+            + case(operands[1], (0xffffffff, 1), False) + ";\n")
+
+
 def floating_header():
     """Complete results of the published floating compute fields at raw register boundaries."""
-    shapes = [(0x0f808c, "dual-only", (0, 8))]
+    shapes = [(0x0f808c, "dual-only", (0, 8)), (0x0f888c, "dual-only", (8, 8))]
     shapes += [(0x400800 | (opcode << 16), operation, (0, 8))
                for opcode, operation in enumerate(("add", "sub", "float", "fix", "avg",
                                                    "abs", "max", "min"), 0x18)]
     shapes += [(0x740800, "dual", (0, 8, 4)), (0x588800, "add", (8, 8)),
                (0x748800, "dual", (8, 8, 4)), (0x744800, "dual", (4, 8, 4)),
-               (0x700800, "dual", (0, 8, 0))]
+               (0x700800, "dual", (0, 8, 0)),
+               (0x780800, "dual", (0, 8, 8)), (0x788800, "dual", (8, 8, 8))]
     ordinary = (0x3f80000180, 0x3fc0000000, 0x3f80000000, 0x3380000000)
     special = (0x0080000000, 0x3f7fffffff, 0x7f7fffffff, 0x7f7fffffff)
     conversions = {"float": (0x0100000357, 0x0000000200),
@@ -263,6 +311,8 @@ def floating_header():
                     result.update(zip(outputs, effect.raw, strict=True))
                     if alu == "dual" and outputs[0] == outputs[2]:
                         result[outputs[0]] = effect.raw[0]
+                    if alu in ("dual", "dual-only") and outputs[-2] == outputs[-1]:
+                        result[outputs[-2]] = effect.raw[-2]
                     after_status, after_sticky = effect.astat, effect.stky
                 else:
                     after_status, after_sticky = status, sticky

@@ -10,6 +10,12 @@
 
 namespace {
 constexpr unsigned full_width = 48, wide_width = 32;
+constexpr unsigned register_offset_type = 3;
+constexpr unsigned immediate_offset_type = 4;
+constexpr unsigned immediate_shift_type = 6;
+constexpr unsigned register_modify_type = 7;
+constexpr unsigned absolute_memory_type = 14;
+constexpr unsigned immediate_store_type = 16;
 constexpr unsigned immediate_move_type = 17, index_modify_type = 19, nop_type = 21, idle_type = 22;
 constexpr std::uint64_t classic_branch = 0xc00000001123;
 constexpr std::uint16_t compact_immediate_head = 0x0f81;
@@ -45,6 +51,7 @@ void formats() {
   };
 
   // Synthetic field combinations cover every documented top-level format.
+  constexpr std::uint64_t standalone_shift = 0x020000001123;
   constexpr std::array cases{Format{.word = 0x200000001123, .type = 1, .bits = 48},
                              Format{.word = 0x2000003f0000, .type = 1, .bits = 32},
                              Format{.word = 0x013e00001123, .type = 2, .bits = 48},
@@ -58,7 +65,7 @@ void formats() {
                              Format{.word = 0x700000001123, .type = 5, .bits = 48},
                              Format{.word = 0x7000003f0000, .type = 5, .bits = 32},
                              Format{.word = 0x800000001123, .type = 6, .bits = 48},
-                             Format{.word = 0x020000001123, .type = 6, .bits = 48},
+                             Format{.word = standalone_shift, .type = 6, .bits = 48},
                              Format{.word = 0x040000001123, .type = 7, .bits = 48},
                              Format{.word = 0x0400003f0000, .type = 7, .bits = 32},
                              Format{.word = 0x063e00000100, .type = 8, .bits = 48},
@@ -97,8 +104,12 @@ void formats() {
     check(fault.detail.starts_with(name), "wrong instruction class");
     if (item.bits == full_width) {
       const auto image = fixture::image(InstructionSet::isa, item.word);
-      if (item.type == 1 || item.type == 2 || item.type == 5 || item.type == 8 || item.type == 9 ||
-          item.type == 15 || item.type == immediate_move_type || item.type == index_modify_type ||
+      if (item.type == 1 || item.type == 2 || item.type == register_offset_type ||
+          item.type == immediate_offset_type || item.type == 5 ||
+          item.type == immediate_shift_type || item.type == 8 || item.type == 9 ||
+          item.type == register_modify_type || item.type == absolute_memory_type ||
+          item.type == 15 || item.type == immediate_store_type ||
+          item.type == immediate_move_type || item.type == index_modify_type ||
           item.type == nop_type || item.type == idle_type) {
         const auto semantic = Core::lower(image);
         check(!semantic.bitcode().empty() && !semantic.exports().empty(),
@@ -124,6 +135,42 @@ void formats() {
   fault = refusal(
       fixture::image(InstructionSet::isa, {compact_immediate_head, immediate_high, immediate_low}));
   check(fault.instruction_bits == full_width, "VISA marker must not shorten ISA");
+}
+
+void register_modify_encoding() {
+  constexpr std::uint64_t modify_with_add = 0x0441f2001412;
+  constexpr std::array<std::uint64_t, 2> padding{1ULL << 23, 1ULL << 39};
+  for (const auto bit : padding) {
+    const auto word = modify_with_add | bit;
+    const auto fault = refusal(fixture::image(InstructionSet::isa, word));
+    check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
+              fault.address == fixture::code_address && fault.instruction_bits == full_width,
+          "reserved register MODIFY bit lost its encoding fault");
+  }
+}
+
+void dag_transfer_encoding() {
+  constexpr std::array same_address_dag{0x52c008800000ULL,  // IF EQ I1 = DM(I1,M3).
+                                        0xb33900000002ULL}; // PM(2,I9) = L9.
+  for (const auto word : same_address_dag) {
+    const auto fault = refusal(fixture::image(InstructionSet::isa, word));
+    check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
+              fault.address == fixture::code_address && fault.instruction_bits == full_width,
+          "an indexed transfer involving its address DAG must fail preparation");
+  }
+}
+
+void immediate_store_encoding() {
+  constexpr std::uint64_t store = 0x92c0765432ab;
+  constexpr unsigned first_reserved = 32;
+  constexpr unsigned reserved_count = 5;
+  for (unsigned bit = first_reserved; bit < first_reserved + reserved_count; ++bit) {
+    const auto word = store | (std::uint64_t{1} << bit);
+    const auto fault = refusal(fixture::image(InstructionSet::isa, word));
+    check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
+              fault.address == fixture::code_address && fault.instruction_bits == full_width,
+          "reserved immediate-store bit lost its encoding fault");
+  }
 }
 
 void boundaries() {
@@ -261,9 +308,9 @@ void identities() {
   const auto seed = Core::lower(seed_image);
   check(seed.identity() == Core::load(seed_image, {}, seed.artifact()).identity(),
         "floating seed table failed artifact load");
-  constexpr std::uint64_t logical_shift = 0x013e00200123;
+  constexpr std::uint64_t compiler_jump = 0x180400000123;
   fixture::throws<sharc::PreparationError>(
-      [&] { (void)Core::compile(fixture::image(InstructionSet::isa, logical_shift)); },
+      [&] { (void)Core::compile(fixture::image(InstructionSet::isa, compiler_jump)); },
       "compile bypassed unsupported lowering");
   fixture::throws<sharc::PreparationError>([&] { (void)Core::load(image, {}, {}); },
                                            "empty artifact accepted");
@@ -273,6 +320,9 @@ void identities() {
 int main() {
   return fixture::run_test([] {
     formats();
+    register_modify_encoding();
+    dag_transfer_encoding();
+    immediate_store_encoding();
     boundaries();
     declarations();
     transitions();

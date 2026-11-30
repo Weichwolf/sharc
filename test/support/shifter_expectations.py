@@ -16,6 +16,11 @@ SHIFTS = [
     ("left zero still sets SV", "lshift", 0, 1, IntegerResult(0, 0x1800, 0)),
     ("logical right", "lshift", 0x8000000000, -1, IntegerResult(0x4000000000, 0, 0)),
     ("arithmetic right", "ashift", 0x8000000000, -1, IntegerResult(0xC000000000, 0, 0)),
+    ("arithmetic left reaches the negative rail", "ashift", 0xFFFFFFFF00, 31,
+     IntegerResult(0x8000000000, 0, 0)),
+    ("arithmetic left changes the sign", "ashift", 0x4000000000, 1,
+     IntegerResult(0x8000000000, 0x800, 0)),
+    ("arithmetic zero beyond the word", "ashift", 0, 32, IntegerResult(0, 0x1000, 0)),
     ("off-scale arithmetic right", "ashift", 0x8000000000, -0x80000000,
      IntegerResult(0xFFFFFFFF00, 0, 0)),
     ("off-scale logical right", "lshift", 0xFFFFFFFF00, -0x80000000, IntegerResult(0, 0x1000, 0)),
@@ -28,10 +33,11 @@ SHIFTS = [
     ("toggle bit", "btgl", 0x0000000100, 0, IntegerResult(0, 0x1000, 0)),
     ("off-scale set preserves data", "bset", 0x0000000100, 32, IntegerResult(0x0000000100, 0x800, 0)),
     ("negative clear position preserves data", "bclr", 0x0000000100, -1,
-     IntegerResult(0x0000000100, 0, 0)),
+     IntegerResult(0x0000000100, 0x800, 0)),
     ("test one writes no data", "btst", 0x0000000100, 0, IntegerResult(None, 0, 0)),
     ("test zero writes no data", "btst", 0, 31, IntegerResult(None, 0x1000, 0)),
     ("off-scale bit test", "btst", 0xFFFFFFFF00, 32, IntegerResult(None, 0x1800, 0)),
+    ("negative register bit test", "btst", 0xFFFFFFFF00, -1, IntegerResult(None, 0x1800, 0)),
 ]
 
 FIELDS = [
@@ -50,6 +56,10 @@ FIELDS = [
     ("crossing extract does not sign extend", "extract", 0xC000000000, 30, 4,
      {"sign_extend": True}, IntegerResult(0x0000000300, 0x800, 0)),
     ("zero-length field", "extract", 0xFFFFFFFF00, 31, 0, {}, IntegerResult(0, 0x1000, 0)),
+    ("signed empty extract", "extract", 0xFFFFFFFFFF, 32, 0, {"sign_extend": True},
+     IntegerResult(0, 0x1000, 0)),
+    ("signed empty deposit OR", "deposit_or", 0xFFFFFFFFFF, 63, 0,
+     {"sign_extend": True, "old_destination": 0x00000005FF}, IntegerResult(0x0000000500, 0x800, 0)),
     ("off-scale zero-length deposit", "deposit", 0xFFFFFFFF00, 63, 0, {},
      IntegerResult(0, 0x1800, 0)),
     ("length beyond word", "extract", 0x8000000000, 0, 63, {"sign_extend": True},
@@ -72,8 +82,10 @@ LEADING = [
 FIFOS = [
     ("append", "deposit", 0xA000000000000000, 4, {"raw": 0x0000000B00, "length": 4},
      FifoResult(0xAB00000000000000, 8, None, 0, 0)),
-    ("append ORs old tail", "deposit", 0xFFFFFFFFFFFFFFFF, 0, {"raw": 0, "length": 1},
-     FifoResult(0xFFFFFFFFFFFFFFFF, 1, None, 0, 0)),
+    ("append ignores unoccupied bits", "deposit", 0xFFFFFFFFFFFFFFFF, 0, {"raw": 0, "length": 1},
+     FifoResult(0, 1, None, 0, 0)),
+    ("empty append clears the unoccupied tail", "deposit", 0x812345679ABCDEF0, 7, {"length": 0},
+     FifoResult(0x8000000000000000, 7, None, 0, 0)),
     ("extract and align", "extract", 0xAB00000000000000, 8, {"length": 4},
      FifoResult(0xB000000000000000, 4, 0x0000000A00, 0, 0)),
     ("query preserves FIFO and SF", "extract", 0xAB00000000000000, 40,
@@ -125,6 +137,138 @@ def anchors():
     return records
 
 
+def installed_header():
+    """Emit separate operand and result records for native shifter operations."""
+    register_form, immediate_form = 0x010000200000, 0x020000000000
+    destination, source, count_register = 11, 3, 9
+    rows = []
+
+    fields = ("deposit", "deposit_or", "extract")
+
+    def emit(word, operation, sources, amounts, *, leading_operation=False, av=False, extend=False):
+        lanes = []
+        for lane, (x, amount) in enumerate(zip(sources, amounts, strict=True)):
+            raw = (x << 8) | (0x39 + lane)
+            count = ((amount & 0xffffffff) << 8) | (0x91 + lane)
+            old_destination = (0x00000000df, 0x81234567ef)[lane]
+            astat = (0xa5003ffc, 0x5a004ffc)[lane] | (2 if bool(lane) != av else 0)
+            stky = (0x20000004, 0x00000100)[lane]
+            if leading_operation:
+                effect = leading(operation, raw, astat=astat, stky=stky)
+            elif operation in fields:
+                effect = field(operation, raw, amount & 63, (amount >> 6) & 63, sign_extend=extend,
+                               old_destination=old_destination, astat=astat, stky=stky)
+            else:
+                effect = shift(operation, raw, amount, astat=astat, stky=stky)
+            lanes.append("{" + ", ".join(hex(value) for value in
+                         (raw, count, old_destination, 0 if effect.raw is None else effect.raw,
+                          astat, effect.astat, effect.stky)) + "}")
+        writes = str(operation != "btst").lower()
+        rows.append(f"{{{word:#x}, {writes}, {{{{" + ", ".join(lanes) + "}}}")
+
+    positions = (-0x80000000, -257, -1, 0, 1, 7, 15, 30, 31, 32, 33, 255, 256, 0x7fffffff)
+    immediate_positions = (0, 1, 7, 15, 30, 31)
+    sources = ((0, 0xffffffff), (0x80000001, 0x00008000))
+    for opcode, operation in ((0xc0, "bset"), (0xc4, "bclr"), (0xc8, "btgl"), (0xcc, "btst")):
+        target = 0 if operation == "btst" else destination
+        word = register_form | (opcode << 12) | (target << 8) | (source << 4) | count_register
+        for index, amount in enumerate(positions):
+            for pair in sources:
+                emit(word, operation, pair, (amount, positions[(index + 5) % len(positions)]))
+        immediate = immediate_positions if operation == "btst" else (*immediate_positions, 32, 127, 128, 255)
+        for amount in immediate:
+            word = immediate_form | (opcode << 14) | (amount << 8) | (target << 4) | source
+            for pair in sources:
+                emit(word, operation, pair, (amount, amount))
+
+    values = (0, 1, 0x3fffffff, 0x40000000, 0x7fffffff, 0x80000000, 0xc0000000, 0xffffffff)
+    for opcode, operation in ((0x80, "exp"), (0x84, "exp_extended"), (0x88, "leftz"), (0x8c, "lefto")):
+        word = register_form | (opcode << 12) | (destination << 8) | (source << 4)
+        for value, av in cartesian_product(values, (False, True)):
+            emit(word, operation, (value, value ^ 0xffffffff), (0, 0), leading_operation=True, av=av)
+
+    bounds = ((0, 0), (32, 0), (63, 0), (0, 1), (4, 4), (31, 1), (32, 1), (0, 15),
+              (2, 16), (28, 4), (30, 4), (0, 31), (0, 32), (0, 63), (63, 63))
+    amounts = tuple((length << 6) | position for position, length in bounds)
+    ignored = 0xa531e000
+    for base, operation in ((0x40, "extract"), (0x44, "deposit"), (0x64, "deposit_or")):
+        for extend in (False, True):
+            opcode = base | (8 if extend else 0)
+            word = register_form | (opcode << 12) | (destination << 8) | (source << 4) | count_register
+            for index, amount in enumerate(amounts):
+                for pair in sources:
+                    other = amounts[(index + 4) % len(amounts)]
+                    emit(word, operation, pair, (ignored | amount, ignored | other), extend=extend)
+                dataex = (amount >> 8) << 27
+                immediate = immediate_form | (opcode << 14) | dataex | ((amount & 255) << 8)
+                for pair in sources:
+                    emit(immediate | (destination << 4) | source, operation, pair,
+                         (amount, amount), extend=extend)
+
+    return """
+struct ShifterLane {
+  std::uint64_t source, count, old_destination, result;
+  std::uint32_t old_astat, astat, stky;
+};
+struct ShifterCase {
+  std::uint64_t word;
+  bool writes;
+  std::array<ShifterLane, 2> lanes;
+};
+inline constexpr std::array<ShifterCase, """ + str(len(rows)) + "> shifter_cases{{\n" + ",\n".join(rows) + "\n}};\n"
+
+
+def fifo_header():
+    """Expected lane state for the authored classic FIFO encodings."""
+    register_form, immediate_form = 0x010000200000, 0x020000000000
+    rows = []
+
+    def emit(word, operation, arguments, pointers, no_update=False):
+        lanes = []
+        for lane, (argument, pointer) in enumerate(zip(arguments, pointers, strict=True)):
+            fifo = (0x812345679abcdef0, 0x13579bdf2468ace1)[lane]
+            source = (0xfedcba9857, 0x01234567a9)[lane]
+            operand = ((0xa5a5e000 | argument) << 8) | (0x91 + lane)
+            status = (0xa5003ffe, 0x5a007ffe)[lane]
+            raw = operand if operation == "write_pointer" else source
+            effect = bit_fifo(operation, fifo, pointer, raw=raw, length=argument,
+                              no_update=no_update, astat=status)
+            fields = (fifo, source, operand, effect.fifo, effect.raw or 0,
+                      status, effect.astat, pointer, effect.pointer)
+            lanes.append("{" + ", ".join(map(hex, fields)) + "}")
+        writes = str(operation in ("extract", "read_pointer")).lower()
+        rows.append(f"{{{word:#x}, {writes}, {{{{" + ", ".join(lanes) + "}}}")
+
+    for pointer in (0, 1, 31, 32, 64, 65, 127):
+        emit(register_form | 0x070b00, "read_pointer", (0, 0), (pointer, 127 - pointer))
+        emit(register_form | 0x07c009, "write_pointer", (pointer, 127 - pointer), (23, 65))
+        emit(immediate_form | 0x1f0000 | (pointer << 8), "write_pointer", (pointer,) * 2, (23, 65))
+
+    for opcode, operation, no_update in ((0x74, "deposit", False), (0x50, "extract", False),
+                                         (0x58, "extract", True)):
+        deposit = operation == "deposit"
+        registers = 0x39 if deposit else 0xb09
+        register = register_form | (opcode << 12) | registers
+        for size in (0, 1, 7, 15, 16, 23, 31, 32):
+            pointers = (7, 64 - size) if deposit else (size, 64)
+            emit(register, operation, (size, size), pointers, no_update)
+            immediate = immediate_form | (opcode << 14) | (size << 8) | (3 if deposit else 0xb0)
+            emit(immediate, operation, (size, size), pointers, no_update)
+
+    return """
+struct FifoLane {
+  std::uint64_t fifo, source, operand, next_fifo, result;
+  std::uint32_t old_astat, astat;
+  std::uint8_t pointer, next_pointer;
+};
+struct FifoCase {
+  std::uint64_t word;
+  bool writes;
+  std::array<FifoLane, 2> lanes;
+};
+inline constexpr std::array<FifoCase, """ + str(len(rows)) + "> fifo_cases{{\n" + ",\n".join(rows) + "\n}};\n"
+
+
 def bit_lattice():
     """Route individual bits instead of using whole-word shifts/masks."""
     count = 0
@@ -132,10 +276,10 @@ def bit_lattice():
     for word in words:
         bits = [int(char) for char in f"{word:032b}"[::-1]]
         for amount in (*range(-128, 128), -0x80000000, 0x7FFFFFFF):
-            for operation in ("lshift", "ashift", "rot", "bclr", "bset", "btgl", "btst"):
-                if operation == "btst" and amount < 0:
-                    continue
-                if operation in ("lshift", "ashift", "rot"):
+            for operation in ("lshift", "lshift_or", "ashift", "ashift_or", "rot", "bclr", "bset", "btgl", "btst"):
+                old_destination = 0
+                if operation in ("lshift", "lshift_or", "ashift", "ashift_or", "rot"):
+                    arithmetic = operation.startswith("ashift")
                     output = []
                     for target in range(32):
                         source = target - amount
@@ -143,23 +287,30 @@ def bit_lattice():
                             output.append(bits[source % 32])
                         else:
                             output.append(bits[source] if 0 <= source < 32 else
-                                          bits[31] if source >= 32 and operation == "ashift" else 0)
+                                          bits[31] if source >= 32 and arithmetic else 0)
                     sv = operation != "rot" and amount > 0
+                    if arithmetic and amount > 0:
+                        sv = ((any(bits) or operation == "ashift_or") if amount >= 32 else
+                              any(bit != bits[31] for bit in bits[31 - amount:]))
+                    if operation.endswith("_or"):
+                        old_bits = [int(index % 3 == 0) for index in range(32)]
+                        output = [bit | old for bit, old in zip(output, old_bits, strict=True)]
+                        old_destination = 255 + sum(bit * 2**(index + 8)
+                                                    for index, bit in enumerate(old_bits))
                 else:
                     output = bits.copy() if operation != "btst" else [0] * 32
                     if 0 <= amount < 32:
                         output[amount] = {"bclr": 0, "bset": 1, "btgl": 1 - bits[amount],
                                           "btst": bits[amount]}[operation]
-                    sv = amount > 31
+                    sv = not 0 <= amount < 32
                 value = sum(bit * 2**index for index, bit in enumerate(output))
                 flags = 0xFFFFC7FF | (int(sv) << 11) | (int(not any(output)) << 12)
                 expected = IntegerResult(None if operation == "btst" else value * 256, flags, 0x55)
-                require(shift(operation, word * 256 + 255, amount, astat=0xFFFFFFFF, stky=0x55),
+                require(shift(operation, word * 256 + 255, amount, old_destination=old_destination,
+                              astat=0xFFFFFFFF, stky=0x55),
                         expected, (operation, word, amount))
                 count += 1
         for position, length, sign_extend in cartesian_product(range(64), range(64), (False, True)):
-            if sign_extend and length == 0:
-                continue
             for operation in ("deposit", "deposit_or", "extract"):
                 output = []
                 for target in range(32):
@@ -168,7 +319,7 @@ def bit_lattice():
                               target < length and source < 32)
                     bit = bits[source] if active else 0
                     above = target >= (position + length if operation != "extract" else length)
-                    if sign_extend and position + length <= 32 and above:
+                    if sign_extend and length and position + length <= 32 and above:
                         bit = bits[length - 1 if operation != "extract" else position + length - 1]
                     if operation == "deposit_or":
                         bit |= (target % 3 == 0)
@@ -199,6 +350,7 @@ def fifo_lattice():
                 output = bits.copy()
                 updated, result = pointer, None
                 if operation == "deposit":
+                    output[pointer:] = [0] * (64 - pointer)
                     incoming = [int(char) for char in f"{0xB2468DF0:032b}"][-length:] if length else []
                     for index, bit in enumerate(incoming, start=pointer):
                         output[index] |= bit
@@ -293,8 +445,6 @@ def unpack_lattice():
 
 def explicit_gaps():
     for call in (
-        lambda: shift("btst", 0, -1),
-        lambda: field("deposit", 0, 0, 0, sign_extend=True),
         lambda: bit_fifo("deposit", 0, 64, length=1),
         lambda: bit_fifo("extract", 0, 0, length=1),
         lambda: bit_fifo("deposit", 0, 0, length=33),

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -23,6 +24,7 @@ namespace {
 using fixture::check;
 constexpr std::uint32_t ram_address = 0x90000, ram_id = 11;
 constexpr std::uint64_t load_r0 = 0xa00000000000, store_r0 = 0xa10000000000;
+constexpr std::uint64_t forced_long = 1ULL << 39;
 constexpr unsigned instruction_bits = 48;
 constexpr std::array<std::byte, 8> initial_ram{std::byte{0x11},
                                                std::byte{0x22},
@@ -435,11 +437,12 @@ constexpr std::uint32_t simd_bit = 1U << 21, cbufen = 1U << 24;
 constexpr std::size_t word_bytes = 4;
 constexpr unsigned word_shift = 8;
 
-void short_word_alias() {
+void short_word_alias(bool force) {
   constexpr auto normal_address = ram_address + 16;
   constexpr std::uint64_t load_pm_r2 = 0xb00200000000;
   constexpr std::uint64_t negative_offset = 0xffffffff;
-  const std::array words{load_r0, store_r0 | negative_offset, load_pm_r2};
+  const auto qualifier = force ? forced_long : 0;
+  const std::array words{load_r0 | qualifier, store_r0 | negative_offset | qualifier, load_pm_r2};
   fixture::Program program(words);
   auto &regions = program.code.variants.front().layout.regions;
   regions.push_back({.view = sharc::MemoryView::short_word,
@@ -483,14 +486,19 @@ void short_word_alias() {
   }
 }
 
-void wide_words() {
+void wide_words(bool force) {
   constexpr auto extended_address = ram_address + 16;
   constexpr std::uint64_t store_s5_i1 = 0xa35500000000;
   constexpr std::uint64_t load_r5_i1 = 0xa20500000000;
   constexpr std::uint64_t store_s6_i2 = 0xa55600000000;
   constexpr std::uint64_t load_r7_i2 = 0xa40700000000;
   constexpr std::uint64_t mixed_packet = 0x22c89a800000; // R4=DM(I1,M3), R5=PM(I10,M11).
-  const std::array words{store_s5_i1, load_r5_i1, store_s6_i2, load_r7_i2, mixed_packet};
+  const auto qualifier = force ? forced_long : 0;
+  const std::array words{store_s5_i1 | qualifier,
+                         load_r5_i1 | qualifier,
+                         store_s6_i2 | qualifier,
+                         load_r7_i2 | qualifier,
+                         mixed_packet};
   fixture::Program program(words);
   auto &regions = program.code.variants.front().layout.regions;
   constexpr unsigned extended_offset = 11;
@@ -736,6 +744,413 @@ void delayed_io() {
         "delayed I/O yield lost the prepared destination continuation");
 }
 
+void immediate_store_io(sharc::ExecutionMode mode) {
+  constexpr std::uint32_t payload = 0x765432ab;
+  constexpr std::uint64_t opcode = 0x92c000000000; // DM(I1,M3) = immediate.
+  constexpr auto store = opcode | payload;
+  constexpr unsigned refusal = 2;
+  constexpr unsigned stop_after = 2;
+  constexpr unsigned postmodify = 2;
+  const std::array words{store, std::uint64_t{0}};
+  Program program(words);
+  program.code.code.variants.front().layout.regions.back().initialized = false;
+  const auto native = fixture::compile(program.code.code, mode);
+  auto before = initial();
+  before.mode1 = simd_bit;
+  before.dag[0][1].index = ram_address;
+  before.dag[0][3].modifier = postmodify;
+  for (const bool reject : {false, true}) {
+    Peripheral device{.yield_on = reject ? 0U : 1U, .fault_on = reject ? refusal : 0U};
+    auto memory = program.code.memory();
+    memory.io = device.binding();
+    sharc::Core core(memory, mode);
+    device.core = &core;
+    fixture::install(core, native, before);
+    const auto result = core.run(stop_after);
+    constexpr auto dm = sharc::MemorySpace::data;
+    check(device.calls == refusal && device.words[0] == payload &&
+              device.trace[0] ==
+                  Peripheral::Access{
+                      .space = dm, .address = ram_address, .word = payload, .writing = true} &&
+              device.trace[1] ==
+                  Peripheral::Access{
+                      .space = dm, .address = ram_address + 1, .word = payload, .writing = true},
+          "immediate store changed payload or explicit-before-implicit callback order");
+    if (reject) {
+      check(result.has_fault && result.fault.reason == sharc::FaultReason::access_fault &&
+                result.fault.instruction == store && result.progress == sharc::Progress{} &&
+                device.words[1] == 0 && core.registers() == before,
+            "refused implicit store committed DAG state or retired the packet");
+    } else {
+      auto expected = before;
+      expected.dag[0][1].index += postmodify;
+      fixture::boundary(expected, {.pc = expected.pc + 1, .clock = 1});
+      check(result.execution == sharc::ExecutionState::yielded &&
+                fixture::completed(result, 1, 1) && device.words[1] == payload &&
+                core.registers() == expected,
+            "immediate store yielded before both writes and the shared DAG update");
+    }
+  }
+}
+
+void forced_store_io(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t store_s5 = 0x115500000000 | forced_long | ram_address;
+  constexpr std::array<std::uint64_t, 2> payload{0x12345678, 0xaabbccdd};
+  const std::array words{store_s5, std::uint64_t{0}};
+  Program program(words);
+  program.code.code.variants.front().layout.regions.back().initialized = false;
+  const auto native = fixture::compile(program.code.code, mode);
+  Peripheral device{.fault_on = 2};
+  auto memory = program.code.memory();
+  memory.io = device.binding();
+  sharc::Core core(memory, mode);
+  device.core = &core;
+  auto before = initial();
+  before.mode1 = simd_bit;
+  before.pe[1].data[0][5] = (payload[0] << word_shift) | 1;
+  before.pe[1].data[0][4] = (payload[1] << word_shift) | 2;
+  fixture::install(core, native, before);
+  const auto result = core.run(2);
+  constexpr auto dm = sharc::MemorySpace::data;
+  const std::array expected{
+      Peripheral::Access{.space = dm, .address = ram_address, .word = payload[0], .writing = true},
+      Peripheral::Access{
+          .space = dm, .address = ram_address + 1, .word = payload[1], .writing = true}};
+  check(result.has_fault && result.fault.reason == sharc::FaultReason::access_fault &&
+            result.fault.instruction == store_s5 && result.progress == sharc::Progress{} &&
+            result.fault.detail.contains(std::to_string(ram_address + 1)) &&
+            device.calls == expected.size() && device.trace[0] == expected[0] &&
+            device.trace[1] == expected[1] && device.words[0] == payload[0] &&
+            device.words[1] == 0 && core.registers() == before,
+        "forced long callback refusal lost ordered same-PE payloads or precise progress");
+}
+
+void predicated_store_io(sharc::ExecutionMode mode, unsigned mask) {
+  constexpr std::uint64_t store = 0x52c082001612; // IF EQ R6=R1+R2, DM(I1,M3)=R4.
+  constexpr std::array<std::uint64_t, 2> payload{0x12345678, 0xaabbccdd};
+  constexpr unsigned both = 3;
+  constexpr unsigned postmodify = 2;
+  const std::array words{store};
+  Program program(words);
+  auto &target = program.code.code.variants.front().layout.regions.back();
+  target.first = (mask & 1) != 0 ? ram_address : ram_address + 1;
+  target.count = static_cast<std::uint64_t>(std::popcount(mask));
+  target.initialized = false;
+  const auto native = fixture::compile(program.code.code, mode);
+  Peripheral device{.fault_on = mask == both ? 2U : 0U};
+  auto memory = program.code.memory();
+  memory.io = device.binding();
+  sharc::Core core(memory, mode);
+  device.core = &core;
+  auto before = initial();
+  before.mode1 = simd_bit;
+  before.dag[0][1].index = ram_address;
+  before.dag[0][3].modifier = postmodify;
+  for (unsigned lane = 0; lane < before.pe.size(); ++lane) {
+    auto &pe = before.pe[lane];
+    pe.astat = (mask >> lane) & 1;
+    pe.data[0][1] = 1U << word_shift;
+    pe.data[0][2] = 2U << word_shift;
+    pe.data[0][4] = (payload[lane] << word_shift) | 1;
+  }
+  fixture::install(core, native, before);
+  const auto result = core.run(1);
+  auto expected = before;
+  if (mask != both) {
+    if (mask != 0) {
+      const auto lane = mask == 1 ? 0U : 1U;
+      expected.pe[lane].data[0][6] = 3U << word_shift;
+      expected.pe[lane].astat = 0;
+      expected.dag[0][1].index += postmodify;
+    }
+    fixture::boundary(expected, {.pc = expected.pc + 1, .clock = 1});
+    check(fixture::completed(result, 1, 1),
+          "disabled predicated access faulted or skipped retirement");
+  } else {
+    check(result.has_fault && result.fault.reason == sharc::FaultReason::access_fault &&
+              result.fault.instruction == store && result.progress == sharc::Progress{} &&
+              result.fault.detail.contains(std::to_string(ram_address + 1)) && device.words[1] == 0,
+          "predicated implicit refusal lost its instruction or earlier store");
+  }
+  check(core.registers() == expected && device.calls == target.count,
+        "predicated store changed masked state or communicated a masked lane");
+  unsigned call{};
+  for (unsigned lane = 0; lane < payload.size(); ++lane) {
+    if ((mask & (1U << lane)) == 0) { continue; }
+    const auto stored = mask == both && lane != 0 ? 0 : payload[lane];
+    check(device.trace[call++] == Peripheral::Access{.space = sharc::MemorySpace::data,
+                                                     .address = ram_address + lane,
+                                                     .word = payload[lane],
+                                                     .writing = true} &&
+              device.words[lane] == stored,
+          "predicated store lost the selected old operand or callback order");
+  }
+}
+
+void predicated_fifo_refusal(sharc::ExecutionMode mode) {
+  // IF EQ R6 = BITEXT 1, DM(I1,M3) = R4.
+  constexpr std::uint64_t store = 0x82c082140160;
+  const std::array words{store};
+  Program program(words);
+  const auto native = fixture::compile(program.code.code, mode);
+  sharc::Core core(program.memory(), mode);
+  auto before = initial();
+  before.mode1 = simd_bit;
+  before.dag[0][1].index = ram_address;
+  before.dag[0][3].modifier = 2;
+  before.pe[1].astat = 1;
+  before.pe[1].data[0][4] = 1U << word_shift;
+  fixture::install(core, native, before);
+  const auto result = core.run(1);
+  check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
+            result.fault.instruction == store && result.fault.detail.contains("bit FIFO") &&
+            result.progress == sharc::Progress{} && core.registers() == before &&
+            program.ram == initial_ram,
+        "invalid type-6 FIFO operation committed the selected store or index update");
+}
+
+void predicated_modifier_interlock(sharc::ExecutionMode mode) {
+  constexpr unsigned m3 = 0x23;
+  constexpr std::uint64_t load = 0x42c002000000; // IF EQ R4 = DM(M3,I1).
+  constexpr std::uint64_t loaded_word = 0x8877665500;
+  const std::array words{fixture::immediate(m3, 1), load};
+  Program program(words);
+  const auto native = fixture::compile(program.code.code, mode);
+  sharc::Core core(program.memory(), mode);
+  auto expected = initial();
+  expected.dag[0][1].index = ram_address;
+  expected.pe[0].astat = 1;
+  fixture::install(core, native, expected);
+  const auto result = core.run(2);
+  expected.dag[0][3].modifier = 1;
+  expected.pe[0].data[0][4] = loaded_word;
+  fixture::boundary(expected, {.pc = expected.pc + 2, .clock = 4});
+  check(fixture::completed(result, 2, 4) && core.registers() == expected,
+        "pre-modified access missed its M-register interlock or used the old address");
+}
+
+void predicated_forced_pair(sharc::ExecutionMode mode) {
+  // IF EQ R6 = R1 + R2, R5 = DM(I1,M3)(LW).
+  constexpr std::uint64_t load = 0x52c042801612;
+  constexpr std::uint64_t low = 0x4433221100;
+  constexpr std::uint64_t high = 0x8877665500;
+  const std::array words{load};
+  Program program(words);
+  const auto native = fixture::compile(program.code.code, mode);
+  sharc::Core core(program.memory(), mode);
+  auto expected = initial();
+  expected.mode1 = simd_bit;
+  expected.pe[0].astat = 1;
+  expected.dag[0][1].index = ram_address;
+  expected.dag[0][3].modifier = 2;
+  expected.pe[0].data[0][1] = 1U << word_shift;
+  expected.pe[0].data[0][2] = 2U << word_shift;
+  fixture::install(core, native, expected);
+  expected.pe[0].data[0][5] = low;
+  expected.pe[0].data[0][4] = high;
+  expected.pe[0].data[0][6] = 3U << word_shift;
+  expected.pe[0].astat = 0;
+  expected.dag[0][1].index += 2;
+  fixture::boundary(expected, {.pc = expected.pc + 1, .clock = 1});
+  check(fixture::completed(core.run(1), 1, 1) && core.registers() == expected,
+        "selected forced-long packet lost its same-PE pair or retired the masked lane");
+}
+
+void predicated_wide_implicit(sharc::ExecutionMode mode, bool force, bool write) {
+  // IF EQ R6 = R1 + R2, R5 = DM(I1,M3), or the corresponding store.
+  constexpr std::uint64_t load = 0x52c002801612;
+  constexpr std::uint64_t lw_bit = 1ULL << 30;
+  constexpr std::uint64_t store_bit = 1ULL << 31;
+  constexpr std::uint64_t low = 0x4433221100;
+  constexpr std::uint64_t high = 0x8877665500;
+  const std::array words{load | (force ? lw_bit : 0) | (write ? store_bit : 0)};
+  Program program(words);
+  auto &layout = program.code.code.variants[0].layout.regions.back();
+  if (!force) {
+    layout.view = sharc::MemoryView::long_word;
+    layout.count = 1;
+    layout.byte_stride = initial_ram.size();
+  }
+  layout.readable = write;
+  const auto native = fixture::compile(program.code.code, mode);
+  sharc::Core core(program.memory(), mode);
+  auto expected = initial();
+  expected.mode1 = simd_bit;
+  expected.pe[1].astat = 1;
+  expected.pe[1].data[0][1] = 3U << word_shift;
+  expected.pe[1].data[0][2] = 4U << word_shift;
+  expected.pe[0].data[0][5] = high;
+  expected.pe[0].data[0][4] = low;
+  expected.dag[0][1].index = ram_address;
+  expected.dag[0][3].modifier = 2;
+  fixture::install(core, native, expected);
+  expected.pe[1].data[0][6] = 7U << word_shift;
+  expected.pe[1].astat = 0;
+  expected.dag[0][1].index += 2;
+  fixture::boundary(expected, {.pc = expected.pc + 1, .clock = 1});
+  auto expected_ram = initial_ram;
+  if (write) { std::ranges::rotate(expected_ram, expected_ram.begin() + 4); }
+  check(fixture::completed(core.run(1), 1, 1) && core.registers() == expected &&
+            program.ram == expected_ram,
+        "PEy-only long-word packet lost its explicit store or changed a masked load");
+}
+
+enum class ForcedLoadDestination : std::uint8_t { dag, loop_preload, sticky };
+
+void forced_register_load_refusal(sharc::ExecutionMode mode, ForcedLoadDestination destination) {
+  // IF EQ R6=R1+R2, I13, LCNTR or STKYx = DM(I1,M3)(LW).
+  constexpr std::uint64_t load_i13 = 0x52c04e801612;
+  constexpr std::uint64_t load_lcntr = 0x52c074001612;
+  constexpr std::uint64_t load_stky = 0x52c07c001612;
+  const std::array loads{load_i13, load_lcntr, load_stky};
+  const auto load = loads[static_cast<std::size_t>(destination)];
+  constexpr std::array<std::uint64_t, 2> payloads{0x13579bdf, 0x2468ace0};
+  const std::array words{load};
+  Program program(words);
+  program.code.code.variants.front().layout.regions.back().initialized = false;
+  const auto native = fixture::compile(program.code.code, mode);
+  Peripheral device{.words = payloads, .fault_on = 2};
+  auto memory = program.code.memory();
+  memory.io = device.binding();
+  sharc::Core core(memory, mode);
+  device.core = &core;
+  auto before = initial();
+  before.mode1 = simd_bit;
+  before.lcntr = 2;
+  before.pe[0].astat = unsigned{destination != ForcedLoadDestination::dag};
+  before.pe[1].astat = 1;
+  before.pe[1].data[0][1] = 4U << word_shift;
+  before.pe[1].data[0][2] = 8U << word_shift;
+  before.dag[0][1].index = ram_address;
+  before.dag[0][3].modifier = 2;
+  before.dag[0][12].index = ram_address + 7;
+  before.dag[0][13].index = ram_address + 8;
+  fixture::install(core, native, before);
+  const auto result = core.run(1);
+  check(result.has_fault && result.fault.reason == sharc::FaultReason::access_fault &&
+            result.fault.instruction == load && result.progress == sharc::Progress{} &&
+            result.fault.detail.contains(std::to_string(ram_address + 1)) && device.calls == 2 &&
+            device.trace[0].address == ram_address && device.trace[1].address == ram_address + 1 &&
+            core.registers() == before,
+        "forced UREG load changed state or lost the ordered callback fault");
+
+  if (destination == ForcedLoadDestination::loop_preload) {
+    sharc::Core masked(memory, mode);
+    device.core = &masked;
+    device.calls = 0;
+    before.pe[0].astat = 0;
+    fixture::install(masked, native, before);
+    auto expected = before;
+    expected.pe[1].data[0][6] = 12U << word_shift;
+    expected.pe[1].astat = 0;
+    expected.dag[0][1].index += 2;
+    fixture::boundary(expected, {.pc = expected.pc + 1, .clock = 1});
+    check(fixture::completed(masked.run(1), 1, 1) && device.calls == 0 &&
+              masked.registers() == expected,
+          "PEy-only LCNTR load accessed memory or suppressed the shared DAG update");
+  }
+}
+
+void refused_combined_px(sharc::ExecutionMode mode, bool force) {
+  constexpr std::uint64_t load = 0x106b00000000 | ram_address; // PX = DM(address).
+  const std::array words{load | (force ? forced_long : 0)};
+  Program program(words);
+  program.code.code.variants.front().layout.regions.back().initialized = false;
+  const auto native = fixture::compile(program.code.code, mode);
+  constexpr std::array<std::uint64_t, 2> payload{0x943a8021, 0xae135fd7};
+  Peripheral device{.words = payload, .fault_on = 2};
+  auto memory = program.code.memory();
+  memory.io = device.binding();
+  sharc::Core core(memory, mode);
+  device.core = &core;
+  auto before = initial();
+  constexpr std::uint64_t px_seed = 0xe765dd80e3f0aa14;
+  before.px = px_seed;
+  fixture::install(core, native, before);
+  const auto result = core.run(1);
+  const auto reason =
+      force ? sharc::FaultReason::access_fault : sharc::FaultReason::unsupported_feature;
+  check(result.has_fault && result.fault.reason == reason && result.fault.instruction == words[0] &&
+            result.progress == sharc::Progress{} && core.registers() == before &&
+            device.calls == (force ? 2U : 0U) &&
+            (force || result.fault.detail.contains("combined PX requires")),
+        "unsupported width or second callback changed combined PX prematurely");
+}
+
+struct PxShortIo {
+  std::array<std::uint64_t, 3> cells{0x65018dbb, 0x728eac24, 0x03bb3636};
+  unsigned calls{};
+
+  bool access(sharc::MemorySpace space,
+              sharc::MemoryView view,
+              std::uint32_t address,
+              std::uint64_t &word,
+              bool write) noexcept {
+    const auto cell = calls++;
+    if (space != sharc::MemorySpace::data || view != sharc::MemoryView::short_word ||
+        address != ram_address + cell || cell >= cells.size() - 1) {
+      return false;
+    }
+    if (write) {
+      cells[cell] = word;
+    } else {
+      word = cells[cell];
+    }
+    return true;
+  }
+};
+
+void short_px_third_callback_refusal(sharc::ExecutionMode mode, bool write) {
+  constexpr std::uint64_t load = 0x52c035801612; // IF EQ R6=R1+R2, PX=DM(I1,M3).
+  constexpr std::uint64_t write_bit = 1ULL << 31;
+  const std::array words{load | (write ? write_bit : 0)};
+  Program program(words);
+  auto &region = program.code.code.variants.front().layout.regions.back();
+  region.view = sharc::MemoryView::short_word;
+  region.count = 3;
+  region.initialized = false;
+  const auto native = fixture::compile(program.code.code, mode);
+  PxShortIo io;
+  auto memory = program.code.memory();
+  memory.io = {
+      .owner = &io,
+      .read =
+          [](void *owner,
+             sharc::MemorySpace space,
+             sharc::MemoryView view,
+             std::uint32_t address,
+             std::uint64_t &word) noexcept {
+            return static_cast<PxShortIo *>(owner)->access(space, view, address, word, false);
+          },
+      .write =
+          [](void *owner,
+             sharc::MemorySpace space,
+             sharc::MemoryView view,
+             std::uint32_t address,
+             const std::uint64_t value) noexcept {
+            auto word = value;
+            return static_cast<PxShortIo *>(owner)->access(space, view, address, word, true);
+          }};
+  sharc::Core core(memory, mode);
+  auto before = initial();
+  before.mode1 = simd_bit;
+  before.pe[write ? 1U : 0U].astat = 1;
+  before.dag[0][1].index = ram_address;
+  before.dag[0][3].modifier = 4;
+  constexpr std::uint64_t px_seed = 0xe765dd80e3f0aa14;
+  before.px = px_seed;
+  fixture::install(core, native, before);
+  const auto old_cells = io.cells;
+  const auto result = core.run(1);
+  constexpr std::array<std::uint64_t, 3> stored{0xe3f0, 0xdd80, 0x03bb3636};
+  check(result.has_fault && result.fault.reason == sharc::FaultReason::access_fault &&
+            result.fault.instruction == words[0] && result.progress == sharc::Progress{} &&
+            result.fault.detail.contains(std::to_string(ram_address + 2)) &&
+            io.calls == io.cells.size() && io.cells == (write ? stored : old_cells) &&
+            core.registers() == before,
+        "third PX short-word callback fault lost prior stores or changed processor state");
+}
+
 constexpr std::uint64_t fixed_parallel_add = 0x34c89a001401;
 constexpr std::uint64_t floating_parallel_add = 0x34c89a081401;
 
@@ -935,6 +1350,37 @@ void parallel_refusal(sharc::ExecutionMode mode, std::uint64_t packet) {
             result.progress == sharc::Progress{.instructions = 1, .base_cycles = 1} &&
             core.registers() == expected && ram == initial_ram,
         "refused PM lane changed a parallel DM store, compute or DAG update");
+}
+
+void parallel_fifo_refusal(sharc::ExecutionMode mode) {
+  // BITDEP R3 BY R9 with a DM store and PM load of R4.
+  constexpr std::uint64_t packet = 0x34c89a274039;
+  constexpr unsigned prefix_data = 5;
+  constexpr unsigned length = 32;
+  constexpr unsigned nearly_full = 63;
+  constexpr std::uint64_t stored = 0x1234567800;
+  const std::array words{fixture::immediate(2, prefix_data), packet};
+  ParallelProgram program(words, ram_address, 2);
+  auto ram = initial_ram;
+  const auto native = fixture::compile(program.code.code, mode);
+  sharc::Core core(program.code.memory(ram_id, ram), mode);
+  auto expected = initial();
+  expected.mode1 = simd_bit;
+  expected.dag[0][2].index = ram_address;
+  expected.dag[0][10].index = ram_address;
+  expected.pe[0].data[0][4] = stored;
+  expected.pe[1].data[0][4] = stored;
+  expected.pe[1].data[0][9] = length << word_shift;
+  expected.pe[1].bit_fifo_write_pointer = nearly_full;
+  fixture::install(core, native, expected);
+  const auto result = core.run(words.size());
+  for (auto &pe : expected.pe) { pe.data[0][2] = prefix_data << word_shift; }
+  fixture::boundary(expected, {.pc = expected.pc + 1, .clock = 1});
+  check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
+            result.fault.instruction == packet && result.fault.detail.contains("bit FIFO") &&
+            result.progress == sharc::Progress{.instructions = 1, .base_cycles = 1} &&
+            core.registers() == expected && ram == initial_ram,
+        "FIFO refusal in PEy committed an earlier effect of the parallel packet");
 }
 
 void parallel_circular(std::uint32_t dm_base, std::uint32_t pm_base) {
@@ -1189,6 +1635,43 @@ void rewrite_and_resume() {
   }
 }
 
+void packed_px_code_alias() {
+  constexpr std::uint64_t store = 0x116b00000000 | ram_address; // DM(address)=PX.
+  constexpr std::uint64_t px_padding = 0xabcd;
+  constexpr unsigned px_shift = 16;
+  CodeWriter writer(store);
+  auto &program = writer.program;
+  auto &ordinary = program.code.variants.front().layout.regions.back();
+  ordinary.byte_offset = 0;
+  auto packed = ordinary;
+  packed.view = sharc::MemoryView::packed_48;
+  packed.byte_offset = CodeWriter::offset;
+  packed.byte_stride = fixture::Program::word_bytes;
+  program.code.variants.front().layout.regions.push_back(packed);
+  writer.allow();
+  const auto native = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  auto before = initial();
+  before.px = (fixture::immediate(1, CodeWriter::before) << px_shift) | px_padding;
+  fixture::install(core, native, before);
+  const auto original = program.bytes;
+  check(fixture::completed(core.run(2), 2, 2) && program.bytes == original,
+        "unchanged packed PX store used the ordinary alias for code admission");
+
+  before.px = (fixture::immediate(1, CodeWriter::after) << px_shift) | px_padding;
+  core.set_registers(before);
+  const auto result = core.run(2);
+  check(result.execution == sharc::ExecutionState::code_transfer && !result.has_fault &&
+            result.progress.instructions == 1 && core.registers().pc == CodeWriter::next &&
+            fixture::get_word(program.bytes.data()) == static_cast<std::uint32_t>(store) &&
+            fixture::get_word(program.bytes.data() + CodeWriter::offset) == CodeWriter::after,
+        "packed PX store executed the old successor or wrote through the ordinary alias");
+  (void)core.install(native, CodeWriter::replacement_variant);
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][1] == (CodeWriter::after << word_shift),
+        "packed PX store could not resume the declared replacement image");
+}
+
 void rewrite_without_target() {
   CodeWriter writer(store_r0);
   writer.allow(CodeWriter::next + 1);
@@ -1370,8 +1853,10 @@ int main() {
     layout_validation();
     ordinary_region_alias();
     incomplete_simd_store();
-    short_word_alias();
-    wide_words();
+    for (const bool force : {false, true}) {
+      short_word_alias(force);
+      wide_words(force);
+    }
     extended_io();
     runtime_io();
     delayed_io();
@@ -1380,8 +1865,25 @@ int main() {
     floating_parallel_writeback();
     parallel_refusal(sharc::ExecutionMode::strict, fixed_parallel_add);
     for (const auto mode : fixture::numeric_modes) {
+      immediate_store_io(mode);
+      forced_store_io(mode);
+      for (unsigned mask = 0; mask < 4; ++mask) { predicated_store_io(mode, mask); }
+      predicated_fifo_refusal(mode);
+      predicated_modifier_interlock(mode);
+      predicated_forced_pair(mode);
+      for (const auto destination : {ForcedLoadDestination::dag,
+                                     ForcedLoadDestination::loop_preload,
+                                     ForcedLoadDestination::sticky}) {
+        forced_register_load_refusal(mode, destination);
+      }
+      for (const bool write : {false, true}) { short_px_third_callback_refusal(mode, write); }
+      for (const bool force : {false, true}) {
+        refused_combined_px(mode, force);
+        for (const bool write : {false, true}) { predicated_wide_implicit(mode, force, write); }
+      }
       parallel_io(mode, floating_parallel_add);
       parallel_refusal(mode, floating_parallel_add);
+      parallel_fifo_refusal(mode);
     }
     parallel_circular(ram_address, ram_address);
     parallel_circular(std::numeric_limits<std::uint32_t>::max() - 3, 0);
@@ -1393,6 +1895,7 @@ int main() {
     rewrite_without_target();
     code_padding_store();
     rewrite_before_io_fault();
+    packed_px_code_alias();
     rewrite_inside_delay(true);
     rewrite_inside_delay(false);
     refused_code_store(CodeStorage::callback);
