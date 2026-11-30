@@ -17,6 +17,7 @@ constexpr unsigned register_modify_type = 7;
 constexpr unsigned absolute_memory_type = 14;
 constexpr unsigned immediate_store_type = 16;
 constexpr unsigned immediate_move_type = 17, index_modify_type = 19, nop_type = 21, idle_type = 22;
+constexpr unsigned flush_cache_type = 20;
 constexpr std::uint64_t classic_branch = 0xc00000001123;
 constexpr std::uint16_t compact_immediate_head = 0x0f81;
 constexpr std::uint16_t immediate_high = 0x1234, immediate_low = 0xabcd;
@@ -110,7 +111,7 @@ void formats() {
           item.type == register_modify_type || item.type == absolute_memory_type ||
           item.type == 15 || item.type == immediate_store_type ||
           item.type == immediate_move_type || item.type == index_modify_type ||
-          item.type == nop_type || item.type == idle_type) {
+          item.type == flush_cache_type || item.type == nop_type || item.type == idle_type) {
         const auto semantic = Core::lower(image);
         check(!semantic.bitcode().empty() && !semantic.exports().empty(),
               "supported classic form has no semantic image");
