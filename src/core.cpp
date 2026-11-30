@@ -295,6 +295,7 @@ constexpr std::uint32_t timer_enable = 1U << 5;
 constexpr unsigned vector_refill_cycles = 4;
 constexpr unsigned lirptl_enable_shift = 10;
 constexpr unsigned lirptl_pointer_shift = 20;
+constexpr unsigned reserved_interrupt_source = 7;
 
 struct InterruptLine {
   std::uint32_t latch, enable, active;
@@ -302,6 +303,10 @@ struct InterruptLine {
 
   [[nodiscard]] bool enabled(const Registers &registers, std::uint32_t imask) const noexcept {
     return ((extended ? registers.lirptl : imask) & enable) != 0;
+  }
+
+  [[nodiscard]] bool latched(const Registers &registers, std::uint32_t irptl) const noexcept {
+    return ((extended ? registers.lirptl : irptl) & latch) != 0;
   }
 
   [[nodiscard]] bool in_service(const Registers &registers) const noexcept {
@@ -360,9 +365,13 @@ struct InterruptFrame {
   std::uint8_t source{}, pc_depth{};
 };
 
-struct InterruptMaskEffect {
+struct InterruptRegisterEffect {
   std::uint64_t deadline{};
   std::uint32_t previous{};
+
+  [[nodiscard]] std::uint32_t value(std::uint64_t cycle, std::uint32_t current) const noexcept {
+    return cycle < deadline ? previous : current;
+  }
 };
 } // namespace
 
@@ -417,6 +426,9 @@ struct Core::Impl {
     pointers[detail::interrupt_mask_slot] = &state.registers.imask;
     pointers[detail::previous_interrupt_mask_slot] = &interrupt_mask_effect.previous;
     pointers[detail::interrupt_mask_effect_slot] = &interrupt_mask_effect.deadline;
+    pointers[detail::previous_interrupt_latch_slot] = &interrupt_latch_effect.previous;
+    pointers[detail::interrupt_latch_effect_slot] = &interrupt_latch_effect.deadline;
+    pointers[detail::interrupt_mask_pointer_slot] = &state.registers.imaskp;
     pointers[detail::io_slot] = &memory.io;
     pointers[detail::owner_events_slot] = &owner_events;
     pointers[detail::code_owner_slot] = this;
@@ -616,7 +628,7 @@ struct Core::Impl {
   std::uint32_t pipeline_history{};
   std::uint64_t delayed_target{}; // Latched PC, next slot and optional loop fetch address.
   LoopPipeline loops;
-  InterruptMaskEffect interrupt_mask_effect;
+  InterruptRegisterEffect interrupt_mask_effect, interrupt_latch_effect;
   std::shared_ptr<const NativeImage::Impl> installed;
   std::uint32_t variant{};
   std::optional<Resume> resume;
@@ -635,7 +647,7 @@ struct Snapshot::Impl {
   std::uint32_t pipeline_history{};
   std::uint64_t delayed_target{};
   LoopPipeline loops;
-  InterruptMaskEffect interrupt_mask_effect;
+  InterruptRegisterEffect interrupt_mask_effect, interrupt_latch_effect;
   std::vector<InterruptFrame> interrupt_frames;
 };
 
@@ -798,19 +810,29 @@ void Core::request_yield() noexcept {
   impl_->owner_events |= detail::owner_yield_event;
 }
 
-bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
-  constexpr unsigned first_maskable = 2;
-  constexpr unsigned reserved = 7;
+bool Core::interrupt_latched(std::uint8_t source) const noexcept {
+  if (source == reserved_interrupt_source || source >= detail::interrupt_source_count) {
+    return false;
+  }
   const auto &state = impl_->state;
   const auto &registers = state.registers;
-  const auto &mask_effect = impl_->interrupt_mask_effect;
+  const auto line = interrupt_line(source);
+  const auto irptl =
+      impl_->interrupt_latch_effect.value(state.progress.base_cycles, registers.irptl);
+  return !line.in_service(registers) && line.latched(registers, irptl);
+}
+
+bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
+  constexpr unsigned first_maskable = 2;
+  const auto &state = impl_->state;
+  const auto &registers = state.registers;
   const auto imask =
-      state.progress.base_cycles < mask_effect.deadline ? mask_effect.previous : registers.imask;
+      impl_->interrupt_mask_effect.value(state.progress.base_cycles, registers.imask);
   if (impl_->executing || !impl_->installed || state.has_fault ||
       state.instruction_set != InstructionSet::isa || (registers.mode2 & timer_enable) != 0 ||
       impl_->delayed_target != 0 || impl_->loops.blocks_interrupt_at_setup(registers) ||
       state.progress.base_cycles < impl_->loops.interrupt_deadline || impl_->transfer ||
-      request.source < first_maskable || request.source == reserved ||
+      request.source < first_maskable || request.source == reserved_interrupt_source ||
       request.source >= detail::interrupt_source_count ||
       (registers.mode1 & interrupt_enable) == 0 ||
       registers.pc_stack_pointer >= Registers::pc_stack_capacity ||
@@ -913,6 +935,7 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   registers.imask = interrupt_mask_reset;
   registers.ustat = {};
   impl_->interrupt_mask_effect = {};
+  impl_->interrupt_latch_effect = {};
 
   state.instruction_set = instruction_set;
   state.execution = ExecutionState::stopped;
@@ -978,6 +1001,9 @@ void Core::set_registers(const Registers &registers) {
   if (new_entry || registers.imask != impl_->state.registers.imask) {
     impl_->interrupt_mask_effect = {};
   }
+  if (new_entry || registers.irptl != impl_->state.registers.irptl) {
+    impl_->interrupt_latch_effect = {};
+  }
   impl_->state.registers = registers;
 }
 
@@ -998,6 +1024,7 @@ Snapshot Core::save() const {
                      .delayed_target = impl_->delayed_target,
                      .loops = impl_->loops,
                      .interrupt_mask_effect = impl_->interrupt_mask_effect,
+                     .interrupt_latch_effect = impl_->interrupt_latch_effect,
                      .interrupt_frames = impl_->interrupt_frames});
   return snapshot;
 }
@@ -1016,6 +1043,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->delayed_target = restored.delayed_target;
   impl_->loops = restored.loops;
   impl_->interrupt_mask_effect = restored.interrupt_mask_effect;
+  impl_->interrupt_latch_effect = restored.interrupt_latch_effect;
   impl_->interrupt_frames = std::move(restored.interrupt_frames);
   impl_->refresh_interrupt_frame();
 }

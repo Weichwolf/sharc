@@ -64,7 +64,10 @@ inline constexpr std::size_t code_check_slot = code_owner_slot + 1;
 inline constexpr std::size_t interrupt_mask_slot = code_check_slot + 1;
 inline constexpr std::size_t previous_interrupt_mask_slot = interrupt_mask_slot + 1;
 inline constexpr std::size_t interrupt_mask_effect_slot = previous_interrupt_mask_slot + 1;
-inline constexpr std::size_t register_pointer_count = interrupt_mask_effect_slot + 1;
+inline constexpr std::size_t previous_interrupt_latch_slot = interrupt_mask_effect_slot + 1;
+inline constexpr std::size_t interrupt_latch_effect_slot = previous_interrupt_latch_slot + 1;
+inline constexpr std::size_t interrupt_mask_pointer_slot = interrupt_latch_effect_slot + 1;
+inline constexpr std::size_t register_pointer_count = interrupt_mask_pointer_slot + 1;
 inline constexpr std::uint8_t owner_yield_event = 1;
 inline constexpr std::uint8_t code_write_event = 2;
 

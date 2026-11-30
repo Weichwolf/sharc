@@ -268,6 +268,7 @@ public:
   [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
   [[nodiscard]] RunResult run_until(std::uint64_t base_cycle_deadline);
   void request_yield() noexcept;
+  [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
   [[nodiscard]] bool interrupt_ready(const InterruptRequest &request) const noexcept;
   void interrupt(const InterruptRequest &request);
   // Reset at the consumer's restart address, keeping the installed image and elapsed progress.

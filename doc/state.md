@@ -78,6 +78,12 @@ interrupt eligibility uses the previous mask until one further core clock has
 elapsed. The pending effect survives a snapshot and is cleared by reset or
 explicit replacement of IMASK through `set_registers`.
 
+An immediate IRPTL write has the same readback and effect timing. The owner can
+use `interrupt_latched(source)` to arbitrate core latch requests alongside its
+device events. This query reports the effective latch at the current boundary.
+The owner checks eligibility separately before vector entry. The in-service
+latch suppression also applies to writes from guest software.
+
 IRQ2 through IRQ0 and the two timer priorities also push both ASTAT registers
 and MODE1, then clear the MODE1 bits selected by MMASK. Classic RTI restores
 that frame and clears the source's latch and active bit. RTI (DB) is admitted

@@ -61,7 +61,7 @@ constexpr unsigned minimum = 0x61, maximum = 0x62, clip = 0x63, dual_add_subtrac
 
 constexpr unsigned shadow_register_first = 0x50;
 constexpr unsigned system_register_first = 0x60;
-constexpr unsigned interrupt_mask_ureg = 0x7b;
+constexpr unsigned interrupt_latch_ureg = 0x7a, interrupt_mask_ureg = 0x7b;
 constexpr unsigned ureg_mask = 127, byte_mask = 255;
 constexpr unsigned history_older_mask = 0xff00;
 constexpr unsigned history_loop_setup = 1U << 16;
@@ -655,7 +655,10 @@ void validate_immediate_move(const Instruction &instruction, std::string_view id
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved ISA immediate-move bit");
   }
   const auto reg = loaded_register(instruction);
-  if (data_register(reg) || dag_register(reg) || reg == interrupt_mask_ureg) { return; }
+  if (data_register(reg) || dag_register(reg) || reg == interrupt_latch_ureg ||
+      reg == interrupt_mask_ureg) {
+    return;
+  }
   reject(instruction,
          identity,
          FaultReason::unsupported_instruction,
@@ -1449,7 +1452,7 @@ private:
   void load_dag(unsigned reg);
   llvm::Value *read_register(const Values &values, unsigned reg);
   void write_register(Values &values, unsigned reg, llvm::Value *raw, llvm::Value *selected);
-  void write_interrupt_mask(const Values &values, std::uint32_t immediate);
+  void write_interrupt_control(Values &values, unsigned reg, std::uint32_t immediate);
   llvm::Value *current_cycle(const Values &values);
   void register_instruction(Values &values, const Instruction &op, const Values &before);
   llvm::Value *pipeline_stall(const Values &values, const Instruction &op);
@@ -1494,7 +1497,8 @@ private:
   llvm::Function *function_{};
   std::map<std::uint32_t, std::size_t> addresses_;
   std::set<std::uint32_t> delay_slots_;
-  std::set<std::uint32_t> interrupt_mask_writes_;
+  std::set<std::uint32_t> interrupt_control_writes_;
+  bool interrupt_latch_written_{};
   std::map<std::uint32_t, const Instruction *> delay_starts_, delay_ends_;
   std::map<std::uint32_t, LoopShape> loop_fetches_, loop_tests_, hardware_ends_;
   std::map<std::uint32_t, std::vector<OverlappingLoopFetch>> overlapping_fetches_;
@@ -2193,8 +2197,8 @@ void Lowering::instruction(Values &values, const Instruction &op, bool partial) 
   if (op.type == immediate_move_type) {
     const auto reg = loaded_register(op);
     const auto immediate = static_cast<std::uint32_t>(op.word);
-    if (reg == interrupt_mask_ureg) {
-      write_interrupt_mask(values, immediate);
+    if (reg == interrupt_latch_ureg || reg == interrupt_mask_ureg) {
+      write_interrupt_control(values, reg, immediate);
       return;
     }
     auto *raw = vector(64, std::uint64_t{immediate} << raw_extension_bits);
@@ -3373,16 +3377,23 @@ llvm::Value *Lowering::current_cycle(const Values &values) {
                             builder_.CreateAdd(spent, values[cycle_overrun_value]));
 }
 
-void Lowering::write_interrupt_mask(const Values &values, std::uint32_t immediate) {
+void Lowering::write_interrupt_control(Values &values, unsigned reg, std::uint32_t immediate) {
   constexpr std::uint32_t preserved = (1U << 7) | 3U;
   constexpr std::uint64_t effect_cycles = 2; // Retirement plus one processor clock.
-  auto *old = load(32, interrupt_mask_slot);
-  store(old, previous_interrupt_mask_slot);
-  store(builder_.CreateOr(builder_.CreateAnd(old, builder_.getInt32(preserved)),
-                          builder_.getInt32(immediate & ~preserved)),
-        interrupt_mask_slot);
-  store(builder_.CreateAdd(current_cycle(values), builder_.getInt64(effect_cycles)),
-        interrupt_mask_effect_slot);
+  const bool latch = reg == interrupt_latch_ureg;
+  auto *old = latch ? values[interrupt_latch_value] : load(32, interrupt_mask_slot);
+  auto *visible = builder_.CreateOr(builder_.CreateAnd(old, builder_.getInt32(preserved)),
+                                    builder_.getInt32(immediate & ~preserved));
+  store(old, latch ? previous_interrupt_latch_slot : previous_interrupt_mask_slot);
+  auto *deadline = builder_.CreateAdd(current_cycle(values), builder_.getInt64(effect_cycles));
+  store(deadline, latch ? interrupt_latch_effect_slot : interrupt_mask_effect_slot);
+  if (latch) {
+    auto *in_service =
+        builder_.CreateAnd(load(32, interrupt_mask_pointer_slot), builder_.getInt32(~preserved));
+    values[interrupt_latch_value] = builder_.CreateAnd(visible, builder_.CreateNot(in_service));
+  } else {
+    store(visible, interrupt_mask_slot);
+  }
 }
 
 void Lowering::block_interrupt_after_loop_sample(const Values &values, llvm::Value *clocks) {
@@ -3660,7 +3671,7 @@ bool Lowering::sequencer_boundary(std::uint32_t pc) const {
          loop_tests_.contains(pc) || hardware_ends_.contains(pc) || hardware_grants_.contains(pc) ||
          short_bodies_.contains(pc) || short_successors_.contains(pc) || aborts_.contains(pc) ||
          overlapping_fetches_.contains(pc) || jump_refills_.contains(pc) || not_lce_.contains(pc) ||
-         interrupt_mask_writes_.contains(pc);
+         interrupt_control_writes_.contains(pc);
 }
 
 void Lowering::plan_hardware_loops(const LoopMap &shapes) {
@@ -4785,7 +4796,7 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
           const auto fetch = loop_fetches_.find(op.address);
           const auto test = loop_tests_.find(op.address);
           return !branch(op) && !idle(op) && !loop_setup(op) && !delay_boundary(op.address) &&
-                 !interrupt_mask_writes_.contains(op.address) &&
+                 !interrupt_control_writes_.contains(op.address) &&
                  (test == loop_tests_.end() || test->second.end == shape.end ||
                   overlapping_refill(shape, test->second) ||
                   overlapping_short_tail(shape, test->second)) &&
@@ -5005,7 +5016,7 @@ void Lowering::emit_exit() {
     store(builder_.CreateTrunc(values[pc_stack_depth_value], builder_.getInt8Ty()),
           stack_depth_slot);
   }
-  if (stack_written_ || dag_status_written_) {
+  if (stack_written_ || dag_status_written_ || interrupt_latch_written_) {
     store(values[interrupt_latch_value], interrupt_latch_slot);
   }
   std::vector<llvm::Value *> args{
@@ -5463,8 +5474,12 @@ void Lowering::emit() {
   for (std::size_t i = 0; i < instructions_.size(); ++i) {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
-    if (op.type == immediate_move_type && loaded_register(op) == interrupt_mask_ureg) {
-      interrupt_mask_writes_.insert(op.address);
+    if (op.type == immediate_move_type) {
+      const auto reg = loaded_register(op);
+      if (reg == interrupt_mask_ureg || reg == interrupt_latch_ureg) {
+        interrupt_control_writes_.insert(op.address);
+        interrupt_latch_written_ |= reg == interrupt_latch_ureg;
+      }
     }
     admission_.push_back(node("admit." + std::to_string(i)));
     fast_entry_.push_back(node("grant.body." + std::to_string(i)));
@@ -5514,7 +5529,7 @@ void Lowering::emit() {
     initial[pc_stack_depth_value] =
         builder_.CreateZExt(load(8, stack_depth_slot), builder_.getInt32Ty());
   }
-  if (stack_written_ || dag_status_written_) {
+  if (stack_written_ || dag_status_written_ || interrupt_latch_written_) {
     initial[interrupt_latch_value] = load(32, interrupt_latch_slot);
   }
   auto *pc = function_->getArg(unit_pc);

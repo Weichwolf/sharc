@@ -70,6 +70,46 @@ void irq_mask_write(sharc::ExecutionMode mode) {
         "snapshot lost the pending IMASK clear");
 }
 
+void irq_latch_write(sharc::ExecutionMode mode) {
+  constexpr unsigned irptl = 0x7a;
+  constexpr std::uint32_t initial_latch = 1;
+  constexpr std::uint32_t ignored_bits = (1U << 7) | 2U;
+  const std::array main{fixture::immediate(irptl, irq2_mask | ignored_bits),
+                        fixture::immediate(irptl, 0),
+                        std::uint64_t{0},
+                        idle};
+  const std::array handler{fixture::immediate(irptl, irq2_mask), rti};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, handler);
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  registers.imask |= irq2_mask;
+  registers.irptl = initial_latch;
+  core.set_registers(registers);
+
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().irptl == (initial_latch | irq2_mask) &&
+            !core.interrupt_latched(irq2.source),
+        "IRPTL readback or deferred software latch is wrong");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().irptl == initial_latch &&
+            core.interrupt_latched(irq2.source) && core.interrupt_ready(irq2),
+        "back-to-back IRPTL writes did not expose the earlier request");
+  const auto pending_clear = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && !core.interrupt_latched(irq2.source),
+        "IRPTL clear failed to age through the next clock");
+  core.restore(pending_clear);
+  check(core.interrupt_latched(irq2.source), "snapshot lost the effective software request");
+  core.interrupt(irq2);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().irptl == initial_latch &&
+            !core.interrupt_latched(irq2.source),
+        "IRPTL re-latched a source already in service");
+}
+
 void nested_service(sharc::Core &core,
                     const sharc::NativeImage &native,
                     fixture::Program &program,
@@ -588,6 +628,7 @@ int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
       irq_mask_write(mode);
+      irq_latch_write(mode);
       irq_deadlines(mode);
       irq_in_counted_loop(mode);
       irq_shadow_after_arithmetic_abort(mode);
