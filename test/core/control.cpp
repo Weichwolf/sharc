@@ -1291,6 +1291,59 @@ void visa_immediate_shift() {
         "VISA Type 6a ASHIFT lost the negative immediate, sign, or source");
 }
 
+void visa_immediate_offset_memory() {
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint32_t dm = 0x90100;
+  constexpr std::uint32_t pm = 0x90200;
+  constexpr std::uint32_t storage = 11;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint64_t loaded_dm = 0x4433221100;
+  constexpr std::uint64_t pm_source = 0x7856341200;
+  constexpr std::array<std::byte, 8> initial_ram{
+      std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+  constexpr std::array<std::uint16_t, 4> words{
+      0x6401,
+      0xf23f, // IF EQ R4 = DM(-2,I2).
+      0x63fe,
+      0x1abf // PM(I9,3) = R5.
+  };
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, words);
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(dm, 1, storage));
+  auto program_data = fixture::normal_region(pm, 1, storage);
+  program_data.space = sharc::MemorySpace::program;
+  program_data.byte_offset = 4;
+  regions.push_back(program_data);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    for (const bool selected : {false, true}) {
+      auto ram = initial_ram;
+      sharc::Core core(program.memory(storage, ram), mode);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      core.reset(fixture::code_address);
+      auto registers = core.registers();
+      const auto index = dm + (selected ? 2U : 3U);
+      registers.dag[0][2].index = index;
+      registers.dag[0][9].index = pm;
+      registers.pe[0].astat = static_cast<std::uint32_t>(selected);
+      registers.pe[0].data[0][5] = pm_source;
+      core.set_registers(registers);
+      check(fixture::completed(core.run(1), 1, 4), "failed to enter VISA Type 4b fixture");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 2 &&
+                core.registers().pe[0].data[0][4] == (selected ? loaded_dm : 0) &&
+                core.registers().dag[0][2].index == index,
+            "Type 4b load lost its signed offset, predicate, or unchanged index");
+      const auto store = core.run(1);
+      const std::array expected{std::byte{0x12}, std::byte{0x34}, std::byte{0x56}, std::byte{0x78}};
+      check(!store.has_fault && store.progress.instructions == 1 &&
+                core.registers().pc == visa + 4 && core.registers().dag[0][9].index == pm + 3 &&
+                std::ranges::equal(std::span(ram).last(expected.size()), expected),
+            "Type 4b store lost its program-space word or postmodify");
+    }
+  }
+}
+
 void mode_data_write() {
   constexpr std::uint32_t circular = 1U << 24;
   constexpr std::uint32_t rounding = 1U << 16;
@@ -1555,6 +1608,7 @@ int main() {
     visa_compact_register_moves();
     visa_compact_compute();
     visa_immediate_shift();
+    visa_immediate_offset_memory();
     mode_data_write();
     mode_register_moves();
     mode_memory_loads();
