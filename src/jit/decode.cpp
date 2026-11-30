@@ -331,6 +331,12 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
       digest.number(request.source);
       digest.number(request.vector);
     }
+    digest.number(static_cast<std::uint64_t>(variant.deferred_loop.has_value()));
+    if (const auto &loop = variant.deferred_loop) {
+      digest.number(loop->start);
+      digest.number(loop->condition);
+      digest.number(static_cast<std::uint64_t>(loop->program_store_before_fetch));
+    }
     digest.number(static_cast<std::uint64_t>(variant.layout.ordinary_regions));
     digest.number(variant.layout.regions.size());
     for (const auto &region : variant.layout.regions) {
@@ -341,9 +347,9 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
       digest.number(region.storage_id);
       digest.number(region.byte_offset);
       digest.number(region.byte_stride);
-      digest.number(region.readable ? 1 : 0);
-      digest.number(region.writable ? 1 : 0);
-      digest.number(region.initialized ? 1 : 0);
+      digest.number(static_cast<std::uint64_t>(region.readable));
+      digest.number(static_cast<std::uint64_t>(region.writable));
+      digest.number(static_cast<std::uint64_t>(region.initialized));
     }
   }
   digest.number(image.transitions.size());

@@ -152,12 +152,22 @@ struct InterruptRequest {
   std::uint32_t vector{};
 };
 
+struct DeferredArithmeticLoop {
+  std::uint32_t start{};
+  std::uint8_t condition{};
+  // The owner completes a conflicting end fetch after the parallel PM store.
+  bool program_store_before_fetch{};
+  bool operator==(const DeferredArithmeticLoop &) const = default;
+};
+
 struct CodeVariant {
   std::uint32_t id{};
   std::vector<CodeSpan> spans;
   std::vector<std::uint32_t> entries;
   std::vector<InterruptRequest> interrupt_vectors;
   VariantLayout layout;
+  // A two-word type-0 loop already established by guest code.
+  std::optional<DeferredArithmeticLoop> deferred_loop = std::nullopt;
 };
 
 struct CodeTransition {

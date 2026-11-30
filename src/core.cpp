@@ -223,6 +223,13 @@ struct LoopPipeline {
            (registers.loop_address_stack[depth - 1] & end_and_type) == registers.pc + 1;
   }
 
+  void enter_deferred_arithmetic(const Registers &registers) noexcept {
+    frames[registers.loop_address_depth - 1] &= ~detail::loop_frame_deferred;
+    short_loop = {};
+    short_loop[detail::short_remaining] = detail::short_unbounded;
+    short_loop[detail::short_descriptor] = registers.pc + 1;
+  }
+
   [[nodiscard]] bool blocks_interrupt_at_setup(const Registers &registers,
                                                bool p1i_at_deferred_start) const noexcept {
     const auto descriptor = short_loop[detail::short_descriptor];
@@ -695,6 +702,26 @@ struct Core::Impl {
            declared_root();
   }
 
+  [[nodiscard]] bool can_bind_deferred(const CodeVariant &destination) const {
+    const auto &loop = destination.deferred_loop;
+    if (!loop || !installed || !continuing() || delayed_target != 0 || transfer ||
+        !interrupt_frames.empty() || state.has_fault ||
+        state.execution == ExecutionState::sleeping ||
+        state.instruction_set != InstructionSet::isa || state.registers.pc != loop->start) {
+      return false;
+    }
+    const auto &registers = state.registers;
+    if (loops.at_deferred_arithmetic_start(registers)) {
+      constexpr unsigned condition_shift = 24;
+      const auto address = registers.loop_address_stack[registers.loop_address_depth - 1];
+      return registers.loop_address_depth == 1 && loops.refill == 0 && loops.retarget == 0 &&
+             loops.short_loop[detail::short_remaining] == 0 &&
+             (address >> condition_shift) == loop->condition;
+    }
+    return installed_variant()->deferred_loop == loop &&
+           loops.short_loop[detail::short_remaining] != 0;
+  }
+
   [[nodiscard]] std::optional<std::size_t> prepared_unit() const {
     const auto &units = installed->image->units;
     const auto entry = resume && continuing() ? resume->entry : state.registers.pc;
@@ -901,6 +928,28 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
                    impl_->state.registers.pc,
                    "installation is outside the pending code transition");
   }
+  const auto &variants = image.impl_->image->code.variants;
+  const auto target = std::ranges::find(variants, variant, &CodeVariant::id);
+  const auto &resume = impl_->resume;
+  const bool matching_resume = resume && resume->identity == image.impl_->image->identity &&
+                               resume->variant == variant &&
+                               resume->address == impl_->state.registers.pc;
+  const auto loop = target == variants.end() ? std::nullopt : target->deferred_loop;
+  std::optional<Resume> deferred_resume;
+  if (loop && !matching_resume) {
+    const auto start = loop->start;
+    if (!impl_->can_bind_deferred(*target)) {
+      detail::refuse(FaultReason::invalid_image,
+                     image.impl_->image->identity,
+                     variant,
+                     impl_->state.registers.pc,
+                     "deferred loop image does not match the live continuation");
+    }
+    deferred_resume.emplace(Resume{.identity = image.impl_->image->identity,
+                                   .variant = variant,
+                                   .address = start,
+                                   .entry = start});
+  }
   impl_->revoke_binding();
   {
     impl_->executing = true;
@@ -915,14 +964,18 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
     impl_->pointers.insert(impl_->pointers.end(), storage.begin(), storage.end());
     detail::validate_code_storage(*image.impl_->image, variant, impl_->memory);
     if (image.impl_->image->options.memory_mode == CompileOptions::MemoryMode::direct) {
-      const auto &variants = image.impl_->image->code.variants;
-      const auto &layout = std::ranges::find(variants, variant, &CodeVariant::id)->layout.regions;
-      impl_->views = detail::host_views(layout, storage, impl_->memory.views());
+      impl_->views = detail::host_views(target->layout.regions, storage, impl_->memory.views());
     }
   }
   impl_->installed = image.impl_;
   impl_->variant = variant;
   impl_->native_call.bind(image.impl_->text_ranges, impl_->views);
+  if (deferred_resume) {
+    if (impl_->loops.at_deferred_arithmetic_start(impl_->state.registers)) {
+      impl_->loops.enter_deferred_arithmetic(impl_->state.registers);
+    }
+    impl_->resume = std::move(deferred_resume);
+  }
   return image.impl_->report;
 }
 

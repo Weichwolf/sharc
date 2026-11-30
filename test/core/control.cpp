@@ -879,6 +879,59 @@ void deferred_arithmetic_do_setup() {
         "tagged PCSTK immediate changed a deferred DO frame");
 }
 
+constexpr std::uint32_t deferred_ram_id = 55;
+
+void resume_deferred_loop(sharc::Core &core, fixture::Program &program, std::uint32_t target) {
+  constexpr auto mode = sharc::CompileOptions{.callbacks = {}, .mode1_context = 0};
+  constexpr std::uint32_t new_value = 29;
+  constexpr unsigned raw_shift = 8;
+  auto body = program.code;
+  auto &variant = body.variants.front();
+  variant.entries = {target};
+  variant.interrupt_vectors.clear();
+  variant.spans = {variant.spans.back()};
+  variant.layout.regions = {variant.layout.regions.back()};
+  auto data = fixture::normal_region(0, 1, deferred_ram_id);
+  variant.layout.regions.push_back(data);
+  data.space = sharc::MemorySpace::program;
+  data.byte_offset = sizeof(std::uint32_t);
+  variant.layout.regions.push_back(data);
+  variant.deferred_loop = {.start = target, .condition = 1, .program_store_before_fetch = true};
+  const auto incompatible = sharc::Core::compile(body, mode);
+  const auto before = core.state();
+  fixture::throws<sharc::PreparationError>([&] { (void)core.install(incompatible, variant.id); },
+                                           "wrong LADDR condition accepted");
+  check(core.state() == before, "rejected resumed-loop image changed the core");
+
+  variant.deferred_loop->condition = 0;
+  const auto first = sharc::Core::compile(body, mode);
+  (void)core.install(first, variant.id);
+  check(core.state() == before, "binding the restored loop changed architectural state");
+  const auto prefix = core.run(2);
+  check(!prefix.has_fault && prefix.progress.instructions == 2 && core.registers().pc == target &&
+            core.registers().loop_address_depth == 0 && (core.registers().pe[0].astat & 1) != 0,
+        "the late fetch failed to sample the arithmetic result of the parallel store");
+
+  const auto replacement = fixture::immediate(1, new_value);
+  auto &span = variant.spans.front();
+  span.parcels.resize(fixture::Program::word_bytes / sizeof(std::uint16_t));
+  fixture::append(span, replacement);
+  const auto offset = program.bytes.size() - fixture::Program::word_bytes;
+  for (unsigned byte = 0; byte < fixture::Program::word_bytes; ++byte) {
+    program.bytes[offset + byte] = static_cast<std::byte>(replacement >> (byte * raw_shift));
+  }
+  const auto modified = sharc::Core::compile(body, mode);
+  const auto pending = core.state();
+  (void)core.install(modified, variant.id);
+  check(core.state() == pending, "replacing the loop body changed architectural state");
+  const auto completed = core.run(2);
+  check(!completed.has_fault && completed.progress.instructions == 2 &&
+            core.registers().pc == target + 2 && core.registers().loop_address_depth == 0 &&
+            core.registers().pc_stack_pointer == 0 &&
+            core.registers().pe[0].data[0][1] == (new_value << raw_shift),
+        "rewritten word or arithmetic loop drain did not retire");
+}
+
 void deferred_delay_wake() {
   constexpr auto base = fixture::code_address;
   constexpr auto end = base - 8;
@@ -894,6 +947,9 @@ void deferred_delay_wake() {
   constexpr std::uint32_t mask_reset = 3;
   constexpr std::uint32_t interrupt_pc_tag = 1U << 25;
   constexpr sharc::InterruptRequest completion{.source = p1i, .vector = base + 0x20};
+  constexpr auto parallel_store = 0x302000000000ULL;
+  constexpr auto compute_mask = 0x7fffff;
+  constexpr std::uint64_t end_word = parallel_store | (fixture::add(1, 0, 0) & compute_mask);
   const std::array words{do_eq | displacement,
                          fixture::immediate(pcstk, target),
                          jump_db | target,
@@ -901,9 +957,14 @@ void deferred_delay_wake() {
                          fixture::immediate(imask, 0)};
   fixture::Program program(words);
   program.add_span(completion.vector, std::array{rti});
+  program.add_span(target, std::array{std::uint64_t{0}, end_word});
   program.code.variants.front().interrupt_vectors = {completion};
-  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
-  sharc::Core core(program.memory());
+  auto prefix = program.code;
+  prefix.variants.front().spans.pop_back();
+  prefix.variants.front().layout.regions.pop_back();
+  const auto native = sharc::Core::compile(prefix, {.callbacks = {}, .mode1_context = 0});
+  std::array<std::byte, 2 * sizeof(std::uint32_t)> ram{};
+  sharc::Core core(program.memory(deferred_ram_id, ram));
   core.reset(base);
   static_cast<void>(core.install(native, fixture::Program::variant_id));
   auto initial = core.registers();
@@ -954,6 +1015,7 @@ void deferred_delay_wake() {
             resumed.loop_address_depth == 1 && resumed.loop_address_stack[0] == end &&
             (resumed.imaskp & enable) == 0 && !core.interrupt_latched(p1i),
         "RTI did not resume the deferred loop after the acknowledged DMA completion");
+  resume_deferred_loop(core, program, target);
 }
 
 constexpr std::uint32_t cache_pm_word = 0x94000;

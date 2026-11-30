@@ -863,7 +863,16 @@ start, P1I recognition sees the mask from before the redirect refill
 settles the second-slot write. The interrupt pushes its tagged return
 above the live loop. The fixture executes RTI and checks that it restores
 the loop start, the original PC stack depth and the P1I service state.
-Execution of the deferred frame remains open.
+A prepared image can resume a deferred two-word type-0 frame at its owned
+start. Installation checks the live PC stack, LADDR and condition before
+entering the existing short arithmetic sequencer without retiring code.
+A replacement image with the same loop declaration can bind at the
+header while the frame or its buffered tail is live. The owner may select
+a late fetch after a parallel PM store at the endpoint. With this input
+the loop samples the flags produced by that packet. The owned fixture
+checks the condition mismatch, unchanged architectural state on binding,
+late sampling, and retirement of a replacement word during the drain.
+General deferred frame shapes and mixed nested reentry remain open.
 Other system-register writes and their pipeline effects, FADDR/DADDR
 reads and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)

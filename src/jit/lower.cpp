@@ -638,6 +638,7 @@ struct LoopShape {
   bool has_tail_abort{};
   bool suspends_enclosing_tail{};
   bool delayed_call{};
+  bool program_store_before_fetch{};
 
   bool operator==(const LoopShape &) const = default;
 
@@ -6278,7 +6279,10 @@ void Lowering::short_loop_retirement(Values values,
   if (shape.counted()) {
     short_loop_counter(values, op.address, shape, descriptor);
   } else if (arithmetic_sample) {
-    left = short_loop_test(values, shape, {.left = left, .old_status = old_status});
+    const bool late_sample = shape.program_store_before_fetch && op.type == parallel_memory_type &&
+                             memory_moves(op).transfers[1].write;
+    auto *status = late_sample ? values[status_value] : old_status;
+    left = short_loop_test(values, shape, {.left = left, .old_status = status});
   }
   const auto following = op.address == shape.end ? shape.start : next_pc(op);
   const auto call_site = reentry_calls_.find(following);
@@ -6911,6 +6915,7 @@ void Lowering::loop_samples(Values &values,
 
 void Lowering::plan_hardware_grants(const LoopMap &shapes) {
   for (const auto &[end, shape] : shapes) {
+    if (shape.program_store_before_fetch) { continue; }
     const auto start = addresses_.find(shape.start);
     const auto last = addresses_.find(end);
     if (start == addresses_.end() || last == addresses_.end() || last->second < start->second ||
@@ -8184,6 +8189,35 @@ LoopPlan validate_loop_bodies(const InstructionMap &code, std::string_view ident
   return plan;
 }
 
+void add_deferred_loop(const CodeVariant &variant,
+                       const InstructionMap &code,
+                       LoopPlan &plan,
+                       std::string_view identity) {
+  const auto &loop = variant.deferred_loop;
+  if (!loop) { return; }
+  const auto start = loop->start;
+  const auto end = start + 1;
+  const auto condition = loop->condition & 15U;
+  if (start >= maximum_pc || loop->condition > true_condition || condition == 15 ||
+      (condition >= 9 && condition <= 12) ||
+      std::ranges::find(variant.entries, start) == variant.entries.end() || !code.contains(start) ||
+      !code.contains(end) || !plan.shapes.empty() || plan.deferred) {
+    refuse(FaultReason::invalid_image, identity, variant.id, start, "invalid deferred DO body");
+  }
+  for (const auto address : {start, end}) {
+    const auto &op = *code.at(address);
+    if (branch(op) || idle(op) || flush_cache(op) || loop_setup(op) || writes_stack_pointer(op)) {
+      reject(op, identity, FaultReason::unsupported_instruction, "control in deferred DO body");
+    }
+  }
+  plan.shapes.emplace(end,
+                      LoopShape{.start = start,
+                                .end = end,
+                                .length = 2,
+                                .term = loop->condition,
+                                .program_store_before_fetch = loop->program_store_before_fetch});
+}
+
 bool has_sequential_successor(const Instruction &op) {
   return !branch(op) || branch_condition(op) != true_condition ||
          (call_branch_instruction(op) && !delayed(op));
@@ -8346,7 +8380,9 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
     validate_memory_layout(variant, result->identity);
     const auto &code = variant_code[variant.id];
     validate_delay_slots(code, result->identity);
-    variant_loops.emplace(variant.id, validate_loop_bodies(code, result->identity));
+    auto plan = validate_loop_bodies(code, result->identity);
+    add_deferred_loop(variant, code, plan, result->identity);
+    variant_loops.emplace(variant.id, std::move(plan));
   }
   result->loop_handoffs = loop_handoffs(image, variant_code, variant_loops);
   for (const auto &variant : image.variants) {
