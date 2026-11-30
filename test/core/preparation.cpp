@@ -45,12 +45,35 @@ sharc::Fault refusal(const sharc::CodeImage &image, const sharc::CompileOptions 
   return {};
 }
 
-void formats() {
-  struct Format {
-    std::uint64_t word;
-    unsigned type, bits;
-  };
+struct Format {
+  std::uint64_t word;
+  unsigned type, bits;
+};
 
+void verify_visa_format(const Format &item, const std::string &name) {
+  constexpr unsigned short_width = 16;
+  constexpr unsigned direct_type = 8;
+  constexpr unsigned return_type = 11;
+  constexpr unsigned counted_type = 12;
+  const auto visa =
+      fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits));
+  const bool shared = item.type == direct_type || item.type == absolute_memory_type ||
+                      item.type == immediate_move_type;
+  if (item.type == nop_type || (item.bits == full_width && shared) ||
+      (item.type == return_type && item.bits == short_width)) {
+    check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
+    return;
+  }
+  const auto fault = refusal(visa);
+  const auto expected = item.type == counted_type ? FaultReason::undeclared_entry
+                                                  : FaultReason::unsupported_instruction;
+  check(fault.reason == expected, "format misclassified");
+  check(fault.instruction_bits == item.bits && fault.instruction == item.word,
+        "wrong width or MSB alignment");
+  check(fault.detail.starts_with(name), "wrong instruction class");
+}
+
+void formats() {
   // Synthetic field combinations cover every documented top-level format.
   constexpr std::uint64_t standalone_shift = 0x020000001123;
   constexpr std::array cases{Format{.word = 0x200000001123, .type = 1, .bits = 48},
@@ -93,16 +116,11 @@ void formats() {
                              Format{.word = 0x180400000123, .type = 25, .bits = 48},
                              Format{.word = 0x190100000000, .type = 25, .bits = 16}};
   for (const auto &item : cases) {
-    const auto fault = refusal(
-        fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits)));
-    check(fault.reason == FaultReason::unsupported_instruction, "format misclassified");
-    check(fault.instruction_bits == item.bits && fault.instruction == item.word,
-          "wrong width or MSB alignment");
     char suffix = 'c';
     if (item.bits == full_width) { suffix = 'a'; }
     if (item.bits == wide_width) { suffix = 'b'; }
     const auto name = "type " + std::to_string(item.type) + suffix;
-    check(fault.detail.starts_with(name), "wrong instruction class");
+    verify_visa_format(item, name);
     if (item.bits == full_width) {
       const auto image = fixture::image(InstructionSet::isa, item.word);
       if (item.type == 1 || item.type == 2 || item.type == register_offset_type ||

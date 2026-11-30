@@ -24,6 +24,12 @@ inline constexpr unsigned absolute_memory_type = 14;
 inline constexpr unsigned memory_move_type = 15;
 inline constexpr unsigned immediate_memory_store_type = 16;
 
+[[nodiscard]] inline std::size_t code_extent(const CodeSpan &span) {
+  constexpr auto parcels_per_word = full_instruction_bits / short_instruction_bits;
+  return span.instruction_set == InstructionSet::visa ? span.parcels.size()
+                                                      : span.parcels.size() / parcels_per_word;
+}
+
 enum class ComputeKind : std::uint8_t {
   none,
   alu,

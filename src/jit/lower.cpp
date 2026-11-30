@@ -620,7 +620,10 @@ bool delayed(const Instruction &op) {
 }
 
 std::uint32_t next_pc(const Instruction &op, unsigned words = 1) {
-  return (op.address + words) & maximum_pc;
+  const auto units = op.instruction_set == InstructionSet::visa
+                         ? static_cast<unsigned>(op.bits / short_instruction_bits)
+                         : 1U;
+  return (op.address + words * units) & maximum_pc;
 }
 
 std::uint32_t call_resume(const Instruction &op) {
@@ -634,6 +637,7 @@ bool loop_setup(const Instruction &op) {
 struct LoopShape {
   std::uint32_t start{}, end{};
   unsigned length{}, term{};
+  unsigned address_units{1};
   bool has_reentry{};
   bool has_tail_abort{};
   bool suspends_enclosing_tail{};
@@ -768,11 +772,13 @@ struct LoopPlan {
 };
 
 LoopShape loop_shape(const Instruction &op) {
-  const auto length = static_cast<std::uint32_t>(op.word) & maximum_pc;
+  const auto displacement = static_cast<std::uint32_t>(op.word) & maximum_pc;
+  const unsigned units = op.instruction_set == InstructionSet::visa ? 3 : 1;
   return {.start = next_pc(op),
-          .end = next_pc(op, length),
-          .length = length,
-          .term = op.type == counted_loop_type ? loop_counter_expired : branch_condition(op)};
+          .end = (op.address + displacement) & maximum_pc,
+          .length = displacement / units,
+          .term = op.type == counted_loop_type ? loop_counter_expired : branch_condition(op),
+          .address_units = units};
 }
 
 bool register_count(const Instruction &op) {
@@ -1086,13 +1092,27 @@ void validate_register_modify(const Instruction &instruction, std::string_view i
   }
 }
 
-void validate(const Instruction &instruction, std::string_view identity) {
-  if (instruction.instruction_set != InstructionSet::isa) {
-    reject(instruction,
-           identity,
-           FaultReason::unsupported_instruction,
-           "VISA native pipeline lowering is not implemented");
+bool visa_compact_flow(const Instruction &op) {
+  if (op.bits != short_instruction_bits) { return false; }
+  if (op.type == nop_type) { return op.word == (std::uint64_t{1} << 32); }
+  constexpr auto compact_delay_or_lr = (std::uint64_t{1} << 38) | (std::uint64_t{1} << 32);
+  return op.type == return_branch_type && !interrupt_return(op) &&
+         (op.word & compact_delay_or_lr) == 0;
+}
+
+bool visa_native_form(const Instruction &op) {
+  if (op.bits != full_instruction_bits) { return false; }
+  if (op.type == counted_loop_type) {
+    constexpr unsigned parcels_per_word = full_instruction_bits / short_instruction_bits;
+    const auto count = static_cast<std::uint16_t>(op.word >> immediate_count_shift);
+    return !register_count(op) && count >= 2 && (op.word & maximum_pc) == parcels_per_word;
   }
+  return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
+         op.type == absolute_memory_type || op.type == immediate_move_type ||
+         op.type == system_bit_type || op.type == nop_type;
+}
+
+void validate_classic_fields(const Instruction &instruction, std::string_view identity) {
   if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction) ||
       flush_cache(instruction)) {
     return;
@@ -1161,6 +1181,22 @@ void validate(const Instruction &instruction, std::string_view identity) {
          identity,
          FaultReason::unsupported_instruction,
          "instruction family or compute operation has no LLVM lowering");
+}
+
+void validate(const Instruction &instruction, std::string_view identity) {
+  if (instruction.instruction_set == InstructionSet::visa) {
+    if (visa_compact_flow(instruction)) {
+      if (branch(instruction)) { validate_condition(instruction, identity); }
+      return;
+    }
+    if (!visa_native_form(instruction)) {
+      reject(instruction,
+             identity,
+             FaultReason::unsupported_instruction,
+             "VISA form has no qualified native lowering");
+    }
+  }
+  validate_classic_fields(instruction, identity);
 }
 
 constexpr std::size_t status_value = 16;
@@ -1297,7 +1333,7 @@ LinkedIoCallbacks declare_io_callbacks(llvm::Module &module, const PreparedImage
 }
 
 bool callback_region(const RegionLayout &layout) {
-  return !layout.initialized && layout.view != MemoryView::instruction && layout.count != 0;
+  return !layout.initialized && !is_instruction_view(layout.view) && layout.count != 0;
 }
 
 std::uint32_t broadcast_mode(const MemoryMove &move) {
@@ -3718,7 +3754,7 @@ void Lowering::resolve_memory(const Values &values,
   for (std::size_t i = 0; i < regions.size(); ++i) {
     const auto &layout = regions[i];
     const bool packed_layout = layout.view == MemoryView::packed_48;
-    if (layout.space != move.space || layout.view == MemoryView::instruction || layout.count == 0 ||
+    if (layout.space != move.space || is_instruction_view(layout.view) || layout.count == 0 ||
         (packed_layout && !selects_packed_view(move))) {
       continue;
     }
@@ -4013,7 +4049,7 @@ llvm::Value *Lowering::packed_view_at(const MemoryMove &move, llvm::Value *addre
 llvm::Value *Lowering::memory_view(const MemoryMove &move, llvm::Value *address) {
   llvm::Value *view = view_tag(MemoryView::instruction);
   for (const auto &layout : variant_.layout.regions) {
-    if (layout.space != move.space || layout.view == MemoryView::instruction ||
+    if (layout.space != move.space || is_instruction_view(layout.view) ||
         layout.view == MemoryView::packed_48 || layout.count == 0) {
       continue;
     }
@@ -6025,9 +6061,11 @@ llvm::Value *Lowering::short_loop_test(Values &values,
 
 llvm::Value *
 Lowering::short_stage(const LoopShape &shape, std::uint32_t pc, llvm::Value *left, unsigned lag) {
-  const auto position = (pc - shape.start + 1) & maximum_pc;
-  const auto body_pc = shape.start + ((position + lag) % shape.length);
-  auto *following = builder_.CreateSub(builder_.getInt64(shape.end + 1 + lag), left);
+  const auto stride = shape.address_units;
+  const auto position = (((pc - shape.start) & maximum_pc) / stride) + 1;
+  const auto body_pc = shape.start + (((position + lag) % shape.length) * stride);
+  auto *following = builder_.CreateSub(builder_.getInt64(shape.end + ((1 + lag) * stride)),
+                                       builder_.CreateMul(left, builder_.getInt64(stride)));
   return builder_.CreateSelect(
       builder_.CreateICmpUGT(left, builder_.getInt64(lag)), builder_.getInt64(body_pc), following);
 }
@@ -6054,7 +6092,7 @@ Lowering::ShortLookahead Lowering::short_lookahead(std::uint32_t pc,
   if (shape.length == 1) {
     auto *last = builder_.CreateICmpEQ(left, builder_.getInt64(1));
     auto *compact_fetch = builder_.CreateSelect(
-        last, builder_.getInt64(shape.end + 1), builder_.getInt64(shape.start));
+        last, builder_.getInt64(shape.end + shape.address_units), builder_.getInt64(shape.start));
     fetch = builder_.CreateSelect(compact, compact_fetch, fetch);
     // A suppressed decode still names the held short-loop instruction.
     decode = builder_.CreateSelect(compact, builder_.getInt64(shape.start), decode);
@@ -6915,7 +6953,7 @@ void Lowering::loop_samples(Values &values,
 
 void Lowering::plan_hardware_grants(const LoopMap &shapes) {
   for (const auto &[end, shape] : shapes) {
-    if (shape.program_store_before_fetch) { continue; }
+    if (shape.program_store_before_fetch || shape.address_units != 1) { continue; }
     const auto start = addresses_.find(shape.start);
     const auto last = addresses_.find(end);
     if (start == addresses_.end() || last == addresses_.end() || last->second < start->second ||
@@ -7222,7 +7260,7 @@ std::vector<BlockCost> Lowering::block_costs() const {
       }
       continue;
     }
-    if (i < instructions_.size() && op.address + 1 == instructions_[i].address &&
+    if (i < instructions_.size() && next_pc(op) == instructions_[i].address &&
         !leaders.contains(instructions_[i].address)) {
       result[index].instructions += result[i].instructions;
       result[index].cycles += result[i].cycles;
@@ -7300,7 +7338,7 @@ void Lowering::plan_loops() {
     // A FIFO refusal needs the exact retired prefix, including completed turns.
     bool linear = true;
     for (std::size_t i = start; i < end; ++i) {
-      linear = linear && instructions_[i].address + 1 == instructions_[i + 1].address &&
+      linear = linear && next_pc(instructions_[i]) == instructions_[i + 1].address &&
                !branch(instructions_[i]) && !dag_register(loaded_register(instructions_[i])) &&
                !stack_register(loaded_register(instructions_[i])) &&
                !writes_astat(instructions_[i]) && !reads_emuclk(instructions_[i]) &&
@@ -7418,7 +7456,7 @@ std::set<std::uint32_t> grant_successors(const Instruction &op) {
   }
   // A taken return ends this grant. Its checked continuation admits a new one.
   if ((!is_branch && !idle(op)) || (is_branch && branch_condition(op) != true_condition)) {
-    next.insert((op.address + 1) & maximum_pc);
+    next.insert(next_pc(op));
   }
   return next;
 }
@@ -7618,7 +7656,7 @@ void Lowering::plan_code_writes() {
   if (!code_storage_known_) { return; }
   for (std::size_t i = 0; i < variant_.layout.regions.size(); ++i) {
     const auto &region = variant_.layout.regions[i];
-    if (region.view == MemoryView::instruction || !region.initialized || !region.writable ||
+    if (is_instruction_view(region.view) || !region.initialized || !region.writable ||
         region.count == 0 || host_protected(region)) {
       continue;
     }
@@ -8026,6 +8064,19 @@ void validate_loop_counter_sample(const Instruction &op,
   }
 }
 
+void validate_visa_loop_word(const Instruction &setup,
+                             const Instruction &body,
+                             std::string_view identity) {
+  if (setup.instruction_set == InstructionSet::visa &&
+      (body.instruction_set != InstructionSet::visa || body.bits != full_instruction_bits ||
+       branch(body) || loop_setup(body))) {
+    reject(body,
+           identity,
+           FaultReason::unsupported_instruction,
+           "VISA single-word DO requires a sequential uncompressed body");
+  }
+}
+
 void validate_loop_body(const InstructionMap &code,
                         const Instruction &setup,
                         LoopPlan &plan,
@@ -8041,6 +8092,7 @@ void validate_loop_body(const InstructionMap &code,
       reject(setup, identity, FaultReason::undeclared_entry, "DO body has an undeclared word");
     }
     const auto &op = *assigned->second;
+    validate_visa_loop_word(setup, op, identity);
     const auto remaining = shape.length - offset;
     validate_loop_counter_sample(op, shape, remaining, identity);
     if (!shape.short_body() && jump_instruction(op) &&

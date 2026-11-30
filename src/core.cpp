@@ -675,6 +675,16 @@ struct Core::Impl {
     return code != variants.end() ? &*code : nullptr;
   }
 
+  [[nodiscard]] std::optional<InstructionSet> instruction_set_at(std::uint32_t pc) const {
+    if (!has_visa) { return InstructionSet::isa; }
+    const auto &spans = installed_variant()->spans;
+    const auto span = std::ranges::find_if(spans, [pc](const CodeSpan &code) {
+      return pc >= code.address && pc - code.address < detail::code_extent(code);
+    });
+    if (span == spans.end()) { return std::nullopt; }
+    return span->instruction_set;
+  }
+
   [[nodiscard]] bool declared_interrupt(const InterruptRequest &request) const noexcept {
     const auto *code = installed_variant();
     return code != nullptr && std::ranges::any_of(code->interrupt_vectors, [&](const auto &entry) {
@@ -789,6 +799,7 @@ struct Core::Impl {
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
   CacheControl cache;
   std::shared_ptr<const NativeImage::Impl> installed;
+  bool has_visa{};
   std::uint32_t variant{};
   std::optional<Resume> resume;
   std::optional<PendingTransfer> transfer;
@@ -969,6 +980,9 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
   }
   impl_->installed = image.impl_;
   impl_->variant = variant;
+  impl_->has_visa = std::ranges::any_of(target->spans, [](const CodeSpan &span) {
+    return span.instruction_set == InstructionSet::visa;
+  });
   impl_->native_call.bind(image.impl_->text_ranges, impl_->views);
   if (deferred_resume) {
     if (impl_->loops.at_deferred_arithmetic_start(impl_->state.registers)) {
@@ -1365,6 +1379,14 @@ bool Core::Impl::enter(std::size_t index, detail::ControlWords &control) {
 void Core::Impl::observe_pipeline(Progress retired) {
   if (retired.instructions == 0) { return; }
   auto &registers = state.registers;
+  if (has_visa) {
+    state.instruction_set = instruction_set_at(registers.pc).value_or(state.instruction_set);
+  }
+  if (state.instruction_set == InstructionSet::visa) {
+    constexpr auto burst = detail::full_instruction_bits / detail::short_instruction_bits;
+    registers.daddr = (registers.pc + burst * detail::loop_decode_distance) & detail::maximum_pc;
+    registers.faddr = (registers.pc + burst * detail::loop_fetch_distance) & detail::maximum_pc;
+  }
   if (!interrupt_frames.empty()) { clear_in_service_latches(registers); }
   if (delayed_target == 0) {
     if (registers.loop_address_depth != 0 || loops.refill != 0 ||
@@ -1431,11 +1453,16 @@ std::optional<RunResult> Core::Impl::open_run(bool has_budget) {
                        .fault = {}};
     }
     const auto pc = state.registers.pc;
+    state.instruction_set = instruction_set_at(pc).value_or(state.instruction_set);
     resume = Resume{.identity = transfer->identity, .variant = variant, .address = pc, .entry = pc};
     transfer.reset();
   }
   if (!installed) {
     return fail(FaultReason::unprepared, "execution requires an installed native image");
+  }
+  if (const auto set = instruction_set_at(state.registers.pc);
+      set && *set != state.instruction_set) {
+    return fail(FaultReason::unsupported_feature, "PC instruction set differs from the image");
   }
   return std::nullopt;
 }
@@ -1448,10 +1475,8 @@ const CodeTransition *Core::Impl::transfer_target(bool code_changed) const {
   });
   if (edge == transitions.end()) { return nullptr; }
   if (code_changed) { return &*edge; }
-  constexpr auto parcels_per_word = detail::full_instruction_bits / detail::short_instruction_bits;
   const auto resident = std::ranges::any_of(installed_variant()->spans, [&](const CodeSpan &span) {
-    const auto words = span.parcels.size() / parcels_per_word;
-    return pc >= span.address && pc - span.address < words;
+    return pc >= span.address && pc - span.address < detail::code_extent(span);
   });
   return resident ? nullptr : &*edge;
 }
@@ -1558,9 +1583,8 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
       return failure(FaultReason::undeclared_entry,
                      "execution PC is not a declared entry or saved continuation");
     }
-    if (state.instruction_set != InstructionSet::isa || (registers.mode2 & timer_enable) != 0) {
-      return failure(FaultReason::unsupported_feature,
-                     "VISA execution or an enabled core timer is not implemented");
+    if ((registers.mode2 & timer_enable) != 0) {
+      return failure(FaultReason::unsupported_feature, "enabled core timer is not implemented");
     }
     if (owner_events != 0) { return yield(progress); }
     const auto cycle_budget = cycles - std::min(cycles, progress.base_cycles);

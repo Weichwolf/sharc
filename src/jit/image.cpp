@@ -58,7 +58,6 @@ namespace sharc::detail {
 namespace {
 constexpr std::string_view artifact_magic = "sharc-llvm-image-v4";
 constexpr unsigned byte_bits = 8;
-constexpr unsigned word_bytes = 6;
 
 std::array<std::uint8_t, 32> checksum(std::span<const std::byte> bytes) {
   return llvm::SHA256::hash({reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()});
@@ -299,10 +298,12 @@ private:
 std::uint64_t code_word(const CodeVariant &variant,
                         const Memory &memory,
                         std::uint32_t address,
+                        MemoryView view,
                         const PreparedImage &image) {
+  const auto width = memory_bytes(view);
   for (const auto &layout : variant.layout.regions) {
-    if (layout.space != MemorySpace::program || layout.view != MemoryView::instruction ||
-        address < layout.first || std::uint64_t{address} - layout.first >= layout.count) {
+    if (layout.space != MemorySpace::program || layout.view != view || address < layout.first ||
+        std::uint64_t{address} - layout.first >= layout.count) {
       continue;
     }
     if (!layout.readable) {
@@ -312,7 +313,7 @@ std::uint64_t code_word(const CodeVariant &variant,
     if (!layout.initialized) { break; }
     const auto region =
         std::ranges::find(memory.regions, layout.storage_id, &MemoryRegion::storage_id);
-    if (region == memory.regions.end() || layout.byte_stride < word_bytes) {
+    if (region == memory.regions.end() || layout.byte_stride < width) {
       refuse(FaultReason::invalid_image,
              image.identity,
              variant.id,
@@ -329,7 +330,7 @@ std::uint64_t code_word(const CodeVariant &variant,
              "code storage is too short");
     }
     const auto offset = static_cast<std::size_t>(layout.byte_offset + (index * layout.byte_stride));
-    if (size - offset < word_bytes) {
+    if (size - offset < width) {
       refuse(FaultReason::invalid_image,
              image.identity,
              variant.id,
@@ -337,7 +338,7 @@ std::uint64_t code_word(const CodeVariant &variant,
              "code word is truncated");
     }
     std::uint64_t value{};
-    for (unsigned byte = 0; byte < word_bytes; ++byte) {
+    for (unsigned byte = 0; byte < width; ++byte) {
       value |= std::uint64_t{std::to_integer<std::uint8_t>(region->bytes[offset + byte])}
                << (byte * byte_bits);
     }
@@ -345,8 +346,7 @@ std::uint64_t code_word(const CodeVariant &variant,
   }
   std::uint64_t value{};
   if (memory.io.read != nullptr &&
-      memory.io.read(
-          memory.io.owner, MemorySpace::program, MemoryView::instruction, address, value)) {
+      memory.io.read(memory.io.owner, MemorySpace::program, view, address, value)) {
     return value;
   }
   refuse(FaultReason::invalid_image,
@@ -551,27 +551,23 @@ void validate_code_storage(const PreparedImage &image,
   }
   constexpr unsigned parcel_bits = 16;
   for (const auto &span : variant->spans) {
-    if (span.instruction_set != InstructionSet::isa || span.parcels.size() % 3 != 0) {
-      refuse(FaultReason::invalid_image,
-             image.identity,
-             variant_id,
-             span.address,
-             "native installation requires complete classic ISA words");
-    }
-    for (std::size_t parcel = 0; parcel < span.parcels.size(); parcel += 3) {
-      const auto address = span.address + static_cast<std::uint32_t>(parcel / 3);
-      const auto expected = (std::uint64_t{span.parcels[parcel]} << (2 * parcel_bits)) |
-                            (std::uint64_t{span.parcels[parcel + 1]} << parcel_bits) |
-                            span.parcels[parcel + 2];
-      const auto actual = code_word(*variant, memory, address, image);
+    const auto view = instruction_view(span.instruction_set);
+    const auto parcels = memory_bytes(view) / sizeof(std::uint16_t);
+    for (std::size_t slot = 0; slot < code_extent(span); ++slot) {
+      const auto address = span.address + static_cast<std::uint32_t>(slot);
+      std::uint64_t expected{};
+      for (unsigned parcel = 0; parcel < parcels; ++parcel) {
+        expected = (expected << parcel_bits) | span.parcels[(slot * parcels) + parcel];
+      }
+      const auto actual = code_word(*variant, memory, address, view, image);
       if (actual != expected) {
         refuse(FaultReason::invalid_image,
                image.identity,
                variant_id,
                address,
                "actual instruction word differs from the declared code",
-               actual,
-               full_instruction_bits);
+               parcels == 1 ? actual << (2 * parcel_bits) : actual,
+               static_cast<std::uint8_t>(parcels * parcel_bits));
       }
     }
   }

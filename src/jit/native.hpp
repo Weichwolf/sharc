@@ -269,7 +269,8 @@ direct_memory(const PreparedImage &image, std::uint32_t variant, const Memory &m
 
 [[nodiscard]] constexpr unsigned memory_bytes(MemoryView view) {
   switch (view) {
-    case MemoryView::short_word: return 2;
+    case MemoryView::short_word:
+    case MemoryView::short_instruction: return 2;
     case MemoryView::normal_word: return 4;
     case MemoryView::long_word: return 8;
     case MemoryView::instruction: return 6;
@@ -277,5 +278,13 @@ direct_memory(const PreparedImage &image, std::uint32_t variant, const Memory &m
     case MemoryView::packed_48: return 6;
   }
   return 0;
+}
+
+[[nodiscard]] constexpr MemoryView instruction_view(InstructionSet set) {
+  return set == InstructionSet::visa ? MemoryView::short_instruction : MemoryView::instruction;
+}
+
+[[nodiscard]] constexpr bool is_instruction_view(MemoryView view) {
+  return view == MemoryView::instruction || view == MemoryView::short_instruction;
 }
 } // namespace sharc::detail

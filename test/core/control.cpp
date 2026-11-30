@@ -1085,6 +1085,117 @@ void cache_rejects_program_follower() {
         "a PM follower retired or changed the flush before the refused access");
 }
 
+void add_visa_code(fixture::Program &program,
+                   std::uint32_t address,
+                   std::span<const std::uint16_t> words) {
+  auto &variant = program.code.variants.front();
+  variant.spans.push_back({.address = address,
+                           .instruction_set = sharc::InstructionSet::visa,
+                           .parcels = {words.begin(), words.end()}});
+  variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
+                                    .view = sharc::MemoryView::short_instruction,
+                                    .first = address,
+                                    .count = words.size(),
+                                    .storage_id = fixture::Program::storage_id,
+                                    .byte_offset = program.bytes.size(),
+                                    .byte_stride = sizeof(std::uint16_t),
+                                    .writable = false,
+                                    .initialized = true});
+  for (const auto word : words) {
+    program.bytes.push_back(static_cast<std::byte>(word));
+    program.bytes.push_back(static_cast<std::byte>(word >> 8));
+  }
+}
+
+void visa_control_flow() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120031;
+  constexpr std::uint32_t routine = 0x120099;
+  constexpr std::uint32_t return_pc = visa + 3;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint32_t call_tag = 1U << 24;
+  constexpr std::uint32_t short_counted_frame = 0x4f000000;
+  constexpr unsigned body_instructions = 4;
+  const std::array words{jump | visa, fixture::immediate(1, final_marker)};
+  fixture::Program program(words);
+  const auto first_parcel = program.bytes.size();
+  constexpr std::array<std::uint16_t, 7> caller{
+      0x06be, 0x0012, 0x0099, 0x0001, 0x063e, 0x0000, base + 1};
+  constexpr std::array<std::uint16_t, 7> callee{
+      0x0c00, 0x0400, 0x0003, 0x0000, 0x0000, 0x0000, 0x0abe};
+  add_visa_code(program, visa, caller);
+  add_visa_code(program, routine, callee);
+  const auto image = fixture::compile(program.code, sharc::ExecutionMode::strict);
+  sharc::Core core(program.memory());
+  core.reset(base);
+  program.bytes[first_parcel] ^= std::byte{1};
+  fixture::throws<sharc::PreparationError>(
+      [&] { (void)core.install(image, fixture::Program::variant_id); },
+      "mismatched VISA instruction parcel accepted");
+  program.bytes[first_parcel] ^= std::byte{1};
+  (void)core.install(image, fixture::Program::variant_id);
+  const auto initial = core.save();
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "classic JUMP did not select the declared VISA entry");
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == routine &&
+            core.registers().pc_stack[0] == (return_pc | call_tag),
+        "VISA CALL did not push its short-word successor");
+  check(!core.run(1).has_fault && core.registers().pc == routine + 3 &&
+            core.registers().loop_address_stack[0] == (short_counted_frame | (routine + 3)),
+        "VISA DO did not use its native-width body and short-word PC");
+  check(!core.run(body_instructions).has_fault && core.registers().pc == routine + 6 &&
+            core.registers().loop_address_depth == 0 && core.registers().pc_stack_pointer == 1,
+        "VISA single-instruction loop did not retire the exact count");
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == return_pc &&
+            core.registers().pc_stack_pointer == 0,
+        "compact VISA RTS did not return to the short-word address");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == return_pc + 1 &&
+            fixture::completed(core.run(1), 1, 4) && core.registers().pc == base + 1 &&
+            core.state().instruction_set == sharc::InstructionSet::isa,
+        "compact NOP or VISA-to-classic jump used the wrong PC units");
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][1] == (final_marker << 8),
+        "classic successor did not run after the mixed-width calls");
+  const auto complete = core.state();
+  core.restore(initial);
+  constexpr unsigned instructions = 11;
+  check(core.run(instructions).progress.instructions == instructions && core.state() == complete,
+        "grouped VISA execution changed the mixed-width result");
+}
+
+void visa_code_alias() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120180;
+  constexpr std::uint64_t dm_store = 0x110000000000;
+  constexpr unsigned register_shift = 8;
+  fixture::Program program(std::array{dm_store | visa});
+  const auto first_parcel = program.bytes.size();
+  add_visa_code(program, visa, std::array<std::uint16_t, 3>{});
+  program.code.variants.front().layout.regions.push_back(
+      {.view = sharc::MemoryView::short_word,
+       .first = visa,
+       .count = 1,
+       .storage_id = fixture::Program::storage_id,
+       .byte_offset = first_parcel,
+       .byte_stride = sizeof(std::uint16_t),
+       .initialized = true});
+  const auto image = fixture::compile(program.code, sharc::ExecutionMode::strict);
+  sharc::Core core(program.memory());
+  core.reset(base);
+  (void)core.install(image, fixture::Program::variant_id);
+  check(fixture::completed(core.run(1), 1, 1), "equal VISA alias store revoked the binding");
+  core.reset(base);
+  auto registers = core.registers();
+  registers.pe[0].data[0][0] = 1U << register_shift;
+  core.set_registers(registers);
+  const auto changed = core.run(1);
+  check(changed.has_fault && changed.progress == sharc::Progress{} &&
+            changed.fault.detail.contains("store may alias prepared instruction storage") &&
+            program.bytes[first_parcel] == std::byte{0} && core.registers().pc == base,
+        "a changed VISA parcel was written without a prepared transition");
+}
+
 } // namespace
 
 int main() {
@@ -1110,5 +1221,7 @@ int main() {
     deferred_delay_wake();
     cache_invalidation();
     cache_rejects_program_follower();
+    visa_control_flow();
+    visa_code_alias();
   });
 }

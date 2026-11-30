@@ -2,14 +2,14 @@
 
 Coverage is partial. Format recognition during preparation does not establish
 operand legality or execution coverage. Initial installed LLVM images execute a
-classic ISA subset described below. S2 expectation generation is complete at its
+classic ISA and VISA subset described below. S2 expectation generation is complete at its
 stated scope; full numerical qualification and S3 native execution are incomplete; no complete profile or benchmark acceptance
 is claimed.
 
 | Area | Required evidence | Status |
 |---|---|---|
 | Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Format and boundary checks during preparation. Native execution remains open |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, 16-bit NOP and plain RTS, selected uncompressed forms and immediate single-body counted DO |
 | Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
@@ -51,6 +51,21 @@ implementation and installed-image qualification in S3/S4. They are not claimed
 as execution coverage. S2 expectation generation is documented separately below.
 
 ## Initial native execution (S3 incomplete)
+
+Prepared VISA spans validate each live instruction parcel and keep executable
+short-word layouts distinct from data layouts. The ISA/VISA control fixture
+branches in both directions, pushes a short-word CALL return address, runs a
+single uncompressed counted body and returns through compact RTS. Mixed-length
+sequential PC, buffered loop state, grouped execution, changed parcel detection
+and code alias refusal have independent expectations. The qualified loop uses
+an immediate count of at least two. Its body occupies three short words.
+
+Uncompressed VISA direct ordinary flow, absolute memory, immediate register
+moves, system bit operations and NOP reuse the classic lowering. Compact NOP
+and plain RTS use their one-parcel length. The visible sequential pipeline
+addresses use nominal three-parcel fetch bursts and the admitted loop's short
+buffer state. Mixed-width IAB timing, delayed VISA flow, VISA interrupts and
+remaining compact and hardware-loop forms are open.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode

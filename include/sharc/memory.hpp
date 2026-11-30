@@ -15,7 +15,8 @@ enum class MemoryView : std::uint8_t {
   long_word,
   instruction,
   extended,
-  packed_48 // Combined PX normal-address access, with its own six-byte layout.
+  packed_48,        // Combined PX normal-address access, with its own six-byte layout.
+  short_instruction // One executable 16-bit VISA parcel.
 };
 
 // Callbacks execute synchronously on the Core owner. False means an access fault.
