@@ -211,11 +211,24 @@ struct LoopPipeline {
            std::ranges::any_of(calls, [](auto call) { return call != 0; });
   }
 
-  [[nodiscard]] bool blocks_interrupt_at_setup(const Registers &registers) const noexcept {
+  [[nodiscard]] bool at_deferred_arithmetic_start(const Registers &registers) const noexcept {
+    const auto depth = registers.loop_address_depth;
+    if (depth == 0) { return false; }
+    const auto frame = frames[depth - 1];
+    if ((frame & detail::loop_frame_deferred) == 0) { return false; }
+    const auto pc_slot = frame & detail::loop_pc_index_mask;
+    constexpr auto end_and_type = detail::maximum_pc | (7U << 29);
+    return pc_slot + 1 == registers.pc_stack_pointer &&
+           registers.pc_stack[pc_slot] == registers.pc &&
+           (registers.loop_address_stack[depth - 1] & end_and_type) == registers.pc + 1;
+  }
+
+  [[nodiscard]] bool blocks_interrupt_at_setup(const Registers &registers,
+                                               bool p1i_at_deferred_start) const noexcept {
     const auto descriptor = short_loop[detail::short_descriptor];
     const auto depth = registers.loop_address_depth;
     if (depth == 0) { return false; }
-    if ((frames[depth - 1] & detail::loop_frame_deferred) != 0) { return true; }
+    if ((frames[depth - 1] & detail::loop_frame_deferred) != 0) { return !p1i_at_deferred_start; }
     if ((descriptor & detail::short_startup) == 0) { return false; }
     const auto address = registers.loop_address_stack[depth - 1];
     constexpr unsigned termination_shift = 24;
@@ -308,6 +321,7 @@ std::uint8_t pc_depth_after_pending_write(const Registers &registers,
 constexpr unsigned lirptl_enable_shift = 10;
 constexpr unsigned lirptl_pointer_shift = 20;
 constexpr unsigned reserved_interrupt_source = 7;
+constexpr std::uint8_t p1i_source = 12;
 
 struct InterruptLine {
   std::uint32_t latch, enable, active;
@@ -970,14 +984,13 @@ void Core::latch_interrupt(std::uint8_t source) {
 
 bool Core::wake_delayed_idle(std::uint8_t source) {
   impl_->stopped_owner();
-  constexpr std::uint8_t p1i = 12;
   auto &state = impl_->state;
   auto &registers = state.registers;
   constexpr auto phase_mask = detail::before_first_delay_slot | detail::before_second_delay_slot |
                               detail::delayed_fetch_live;
   const auto pending = impl_->delayed_target;
   auto &resume = impl_->resume;
-  if (source != p1i || state.execution != ExecutionState::sleeping ||
+  if (source != p1i_source || state.execution != ExecutionState::sleeping ||
       (pending & phase_mask) != detail::before_first_delay_slot || !impl_->installed || !resume ||
       !impl_->continuing() || !impl_->interrupt_frames.empty() || !interrupt_latched(source)) {
     return false;
@@ -1004,13 +1017,19 @@ bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
   constexpr unsigned first_maskable = 2;
   const auto &state = impl_->state;
   const auto &registers = state.registers;
-  const auto imask =
-      impl_->interrupt_mask_effect.value(state.progress.base_cycles, registers.imask);
-  const auto mode1 =
-      impl_->interrupt_mode_effect.value(state.progress.base_cycles, registers.mode1);
+  const bool p1i_at_deferred_start =
+      request.source == p1i_source && impl_->interrupt_frames.empty() &&
+      impl_->loops.at_deferred_arithmetic_start(registers) && interrupt_latched(p1i_source);
+  // The deferred branch reaches its start after a refill clock. Sample P1I
+  // at the end of the retained slot, before that clock settles its IMASK write.
+  const auto now = state.progress.base_cycles;
+  const auto sample = p1i_at_deferred_start && now != 0 ? now - 1 : now;
+  const auto imask = impl_->interrupt_mask_effect.value(sample, registers.imask);
+  const auto mode1 = impl_->interrupt_mode_effect.value(sample, registers.mode1);
   if (impl_->executing || !impl_->installed || state.has_fault ||
       state.instruction_set != InstructionSet::isa || (registers.mode2 & timer_enable) != 0 ||
-      impl_->delayed_target != 0 || impl_->loops.blocks_interrupt_at_setup(registers) ||
+      impl_->delayed_target != 0 ||
+      impl_->loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
       state.progress.base_cycles < impl_->loops.interrupt_deadline || impl_->transfer ||
       request.source < first_maskable || request.source == reserved_interrupt_source ||
       request.source >= detail::interrupt_source_count || (mode1 & interrupt_enable) == 0 ||

@@ -858,8 +858,12 @@ at unsupported branches. A direct unconditional delayed JUMP can target
 the owned start of a deferred two-word arithmetic frame with IDLE in its
 first slot. A latched and enabled P1I releases IDLE and retains the second
 slot. The fixture checks frozen progress, masked wake failure, the
-second-slot IMASK write, redirect and snapshot replay. Interrupt service
-and execution of the deferred frame remain open.
+second-slot IMASK write, redirect and snapshot replay. At the owned loop
+start, P1I recognition sees the mask from before the redirect refill
+settles the second-slot write. The interrupt pushes its tagged return
+above the live loop. The fixture executes RTI and checks that it restores
+the loop start, the original PC stack depth and the P1I service state.
+Execution of the deferred frame remains open.
 Other system-register writes and their pipeline effects, FADDR/DADDR
 reads and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)

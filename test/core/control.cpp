@@ -886,17 +886,22 @@ void deferred_delay_wake() {
   constexpr auto displacement = (end - base) & 0xffffffU;
   constexpr std::uint64_t do_eq = 0x0e0000000000;
   constexpr std::uint64_t jump_db = 0x063e04000000;
+  constexpr std::uint64_t rti = 0x0b3e00000000;
   constexpr unsigned pcstk = 0x64;
   constexpr unsigned imask = 0x7b;
   constexpr std::uint8_t p1i = 12;
   constexpr std::uint32_t enable = 1U << p1i;
   constexpr std::uint32_t mask_reset = 3;
+  constexpr std::uint32_t interrupt_pc_tag = 1U << 25;
+  constexpr sharc::InterruptRequest completion{.source = p1i, .vector = base + 0x20};
   const std::array words{do_eq | displacement,
                          fixture::immediate(pcstk, target),
                          jump_db | target,
                          idle,
                          fixture::immediate(imask, 0)};
   fixture::Program program(words);
+  program.add_span(completion.vector, std::array{rti});
+  program.code.variants.front().interrupt_vectors = {completion};
   const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
   sharc::Core core(program.memory());
   core.reset(base);
@@ -923,7 +928,7 @@ void deferred_delay_wake() {
   const auto before = core.state().progress;
   check(core.wake_delayed_idle(p1i) && core.state().progress == before &&
             core.registers().pc == base + 4 && core.registers().imask == (enable | mask_reset) &&
-            core.interrupt_latched(p1i),
+            core.interrupt_latched(p1i) && !core.interrupt_ready(completion),
         "P1I wake consumed the interrupt or skipped the captured final slot");
   const auto awake = core.save();
   check(fixture::completed(core.run(1), 1, 2) && core.registers().pc == target &&
@@ -934,6 +939,21 @@ void deferred_delay_wake() {
   core.restore(awake);
   check(fixture::completed(core.run(1), 1, 2) && core.state() == redirected,
         "snapshot replay moved the wake or second-slot boundary");
+
+  check(core.interrupt_ready(completion), "the retained branch did not admit P1I at loop entry");
+  core.interrupt(completion);
+  const auto handler = core.registers();
+  check(handler.pc == completion.vector && handler.pc_stack_pointer == 2 &&
+            handler.pc_stack[1] == (target | interrupt_pc_tag) &&
+            handler.loop_address_stack[0] == end && (handler.imaskp & enable) != 0,
+        "P1I entry did not preserve the deferred loop below its interrupt frame");
+  const auto returned = core.run(1);
+  const auto resumed = core.registers();
+  check(fixture::completed(returned, 1, 4) && resumed.pc == target &&
+            resumed.pc_stack_pointer == 1 && resumed.pc_stack[0] == target &&
+            resumed.loop_address_depth == 1 && resumed.loop_address_stack[0] == end &&
+            (resumed.imaskp & enable) == 0 && !core.interrupt_latched(p1i),
+        "RTI did not resume the deferred loop after the acknowledged DMA completion");
 }
 
 constexpr std::uint32_t cache_pm_word = 0x94000;
