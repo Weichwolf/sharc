@@ -124,6 +124,55 @@ void irq_mask_write(sharc::ExecutionMode mode) {
         "snapshot lost the pending IMASK clear");
 }
 
+void irq_control_bits(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t set_mask = 0x140b00000000;
+  constexpr std::uint64_t clear_latch = 0x142a00000000;
+  constexpr std::uint64_t toggle_mask = 0x144b00000000;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint32_t reset_bits = 3;
+  constexpr std::uint32_t reserved_bit = 1U << 7;
+  constexpr std::uint32_t other_source = 1U << 9;
+  const std::array main{set_mask | irq2_mask | reserved_bit,
+                        nop,
+                        clear_latch | irq2_mask | reset_bits,
+                        nop,
+                        toggle_mask | irq2_mask,
+                        nop,
+                        idle};
+  const std::array handler{rti};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, handler);
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable;
+  registers.imask |= other_source;
+  registers.irptl = irq2_mask | other_source | 1U;
+  core.set_registers(registers);
+
+  const auto preserved_mask = reset_bits | other_source;
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().imask == (preserved_mask | irq2_mask) && !core.interrupt_ready(irq2),
+        "IMASK BIT SET changed unrelated bits or admitted an interrupt too early");
+  check(fixture::completed(core.run(1), 1, 1) && core.interrupt_ready(irq2),
+        "IMASK BIT SET failed to take effect after one clock");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().irptl == (other_source | 1U) &&
+            core.interrupt_ready(irq2),
+        "IRPTL BIT CLR changed preserved bits or suppressed the pending request too early");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(3), 3, 3) && core.registers().imask == preserved_mask &&
+            !core.interrupt_latched(irq2.source),
+        "interrupt bit changes did not settle while retaining the unrelated request");
+  const auto settled = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run_until(settled.progress.base_cycles), 3, 3) &&
+            core.state() == settled,
+        "deferred IRPTL bit effect differed after snapshot replay");
+}
+
 void irq_latch_write(sharc::ExecutionMode mode) {
   constexpr unsigned irptl = 0x7a;
   constexpr std::uint32_t initial_latch = 1;
@@ -724,6 +773,7 @@ int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
       irq_mode_bit_write(mode);
+      irq_control_bits(mode);
       irq_mask_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);

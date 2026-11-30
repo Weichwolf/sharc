@@ -120,11 +120,12 @@ deadline to finish the current instruction; cycle credit cannot wrap under zero.
 External conditions refuse preparation. VISA, timer evolution and remaining
 shifter and memory forms remain unimplemented.
 
-Type 17a writes to IMASK and IRPTL preserve read-only and reserved bits. The new
-value is readable at retirement, with one further processor clock before it
-affects primary interrupt eligibility or latching (PRM 2.4, Tables A-11 and A-12).
-Installed-image tests cover consecutive writes, cycle and instruction budgets,
-snapshot replay, and in-service latch suppression in both numerical modes.
+Type 17a writes and Type 18a BIT SET, CLR and TGL on IMASK and IRPTL preserve
+read-only and reserved bits. The new value is readable at retirement, with one
+further processor clock before it affects primary interrupt eligibility or
+latching (PRM 2.4, Tables A-11 and A-12). Installed-image tests cover consecutive
+writes, unrelated interrupt sources, cycle and instruction budgets, snapshot
+replay, and in-service latch suppression in both numerical modes.
 
 Single fixed multiplier computations include register and MR destinations,
 integer and fractional signedness combinations, MAC, MSUB, convergent rounding,

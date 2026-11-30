@@ -495,6 +495,12 @@ bool writes_interrupt_mode(const Instruction &op) {
          (static_cast<std::uint32_t>(op.word) & ~interrupt_mode_bits) == 0;
 }
 
+bool writes_interrupt_bits(const Instruction &op) {
+  if (op.type != system_bit_type || tests_system_bits(system_bit_operation(op))) { return false; }
+  const auto reg = system_bit_register(op);
+  return reg == interrupt_latch_ureg || reg == interrupt_mask_ureg;
+}
+
 unsigned dag_number(unsigned reg) {
   return reg - 0x10;
 }
@@ -973,7 +979,7 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
     reject(op, identity, FaultReason::invalid_encoding, "reserved system bit operation or SREG");
   }
   const auto reg = system_bit_register(op);
-  if (writes_interrupt_mode(op)) { return; }
+  if (writes_interrupt_mode(op) || writes_interrupt_bits(op)) { return; }
   if (writes_flags(op)) {
     const auto mask = static_cast<std::uint32_t>(op.word);
     const auto levels = mask & flag_level_mask;
@@ -2006,7 +2012,7 @@ private:
   llvm::Value *stack_top(llvm::Value *depth, std::size_t slot, llvm::ConstantInt *empty_value);
   void write_register(Values &values, unsigned reg, llvm::Value *raw, llvm::Value *selected);
   void immediate_instruction(Values &values, const Instruction &op, bool partial);
-  void write_interrupt_control(Values &values, ControlRegister reg, std::uint32_t immediate);
+  void write_interrupt_control(Values &values, const Instruction &op, llvm::Value *stall);
   void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
   void
   register_instruction(Values &values, const Instruction &op, const Values &before, bool partial);
@@ -3450,7 +3456,7 @@ void Lowering::immediate_instruction(Values &values, const Instruction &op, bool
   const auto reg = loaded_register(op);
   const auto immediate = static_cast<std::uint32_t>(op.word);
   if (reg == interrupt_latch_ureg || reg == interrupt_mask_ureg) {
-    write_interrupt_control(values, static_cast<ControlRegister>(reg), immediate);
+    write_interrupt_control(values, op, builder_.getInt64(0));
     return;
   }
   const auto word = std::uint64_t{immediate};
@@ -3515,6 +3521,8 @@ void Lowering::instruction(Values &values,
       write_flag_bits(values, op, partial, stall);
     } else if (writes_interrupt_mode(op)) {
       write_interrupt_mode(values, op, stall);
+    } else if (writes_interrupt_bits(op)) {
+      write_interrupt_control(values, op, stall);
     } else {
       system_bit_instruction(values, op);
     }
@@ -5257,19 +5265,20 @@ llvm::Value *Lowering::elapsed_cycles(const Values &values) {
   return builder_.CreateAdd(spent, values[cycle_overrun_value]);
 }
 
-void Lowering::write_interrupt_control(Values &values,
-                                       ControlRegister reg,
-                                       std::uint32_t immediate) {
+void Lowering::write_interrupt_control(Values &values, const Instruction &op, llvm::Value *stall) {
   constexpr std::uint32_t preserved = (1U << 7) | 3U;
-  constexpr std::uint64_t effect_cycles = 2; // Retirement plus one processor clock.
-  const bool latch = reg == ControlRegister::irptl;
+  const bool bit_write = op.type == system_bit_type;
+  const auto reg = bit_write ? system_bit_register(op) : loaded_register(op);
+  const bool latch = reg == interrupt_latch_ureg;
   auto *old = latch ? values[interrupt_latch_value] : load(32, interrupt_mask_slot);
+  auto *immediate = builder_.getInt32(static_cast<std::uint32_t>(op.word));
+  auto *requested =
+      bit_write ? change_system_bits(old, immediate, system_bit_operation(op)) : immediate;
   auto *visible = builder_.CreateOr(builder_.CreateAnd(old, builder_.getInt32(preserved)),
-                                    builder_.getInt32(immediate & ~preserved));
+                                    builder_.CreateAnd(requested, builder_.getInt32(~preserved)));
   store(old, latch ? previous_interrupt_latch_slot : previous_interrupt_mask_slot);
-  auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
-  auto *deadline = builder_.CreateAdd(now, builder_.getInt64(effect_cycles));
-  store(deadline, latch ? interrupt_latch_effect_slot : interrupt_mask_effect_slot);
+  store(control_effect_deadline(values, stall),
+        latch ? interrupt_latch_effect_slot : interrupt_mask_effect_slot);
   if (latch) {
     auto *in_service =
         builder_.CreateAnd(load(32, interrupt_mask_pointer_slot), builder_.getInt32(~preserved));
@@ -7539,12 +7548,15 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flags(op) || writes_interrupt_mode(op)) { timed_control_writes_.insert(op.address); }
-    if (op.type == immediate_move_type) {
-      const auto reg = loaded_register(op);
-      if (reg == interrupt_mask_ureg || reg == interrupt_latch_ureg) {
-        timed_control_writes_.insert(op.address);
-        interrupt_latch_written_ |= reg == interrupt_latch_ureg;
-      }
+    unsigned control{};
+    if (writes_interrupt_bits(op)) {
+      control = system_bit_register(op);
+    } else if (op.type == immediate_move_type) {
+      control = loaded_register(op);
+    }
+    if (control == interrupt_mask_ureg || control == interrupt_latch_ureg) {
+      timed_control_writes_.insert(op.address);
+      interrupt_latch_written_ |= control == interrupt_latch_ureg;
     }
     admission_.push_back(node("admit." + std::to_string(i)));
     fast_entry_.push_back(node("grant.body." + std::to_string(i)));
