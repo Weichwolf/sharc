@@ -73,6 +73,11 @@ refill cycles without retiring a guest instruction. Latches for sources in
 service are kept clear at execution boundaries. A sleeping core wakes
 through the vector and resumes after IDLE on RTI.
 
+An immediate IMASK write changes the readable register at retirement. Primary
+interrupt eligibility uses the previous mask until one further core clock has
+elapsed. The pending effect survives a snapshot and is cleared by reset or
+explicit replacement of IMASK through `set_registers`.
+
 IRQ2 through IRQ0 and the two timer priorities also push both ASTAT registers
 and MODE1, then clear the MODE1 bits selected by MMASK. Classic RTI restores
 that frame and clears the source's latch and active bit. RTI (DB) is admitted
