@@ -1444,10 +1444,16 @@ void Core::Impl::observe_pipeline(Progress retired) {
   }
   const auto target = static_cast<std::uint32_t>(delayed_target) & detail::maximum_pc;
   const bool first = (delayed_target & detail::before_first_delay_slot) != 0;
+  const auto buffered = static_cast<std::uint32_t>(delayed_target >> detail::delayed_fetch_shift);
+  const auto fetch_units =
+      detail::fetch_address_units(instruction_set_at(target).value_or(state.instruction_set));
   registers.faddr = (delayed_target & detail::delayed_fetch_live) != 0
-                        ? static_cast<std::uint32_t>(delayed_target >> detail::delayed_fetch_shift)
-                        : (target + (first ? 1U : 2U)) & detail::maximum_pc;
-  registers.daddr = first ? (registers.pc + 2) & detail::maximum_pc : target;
+                        ? buffered
+                        : (target + fetch_units * (first ? 1U : 2U)) & detail::maximum_pc;
+  const auto fallthrough = (delayed_target & detail::delayed_visa_resume_live) != 0
+                               ? buffered
+                               : (registers.pc + 2) & detail::maximum_pc;
+  registers.daddr = first ? fallthrough : target;
 }
 
 void Core::Impl::enter_idle() {
@@ -1531,6 +1537,7 @@ const CodeTransition *Core::Impl::transfer_target(bool code_changed) const {
 
 bool Core::Impl::accepts_delay(std::uint32_t target) const {
   if (delayed_target == 0) { return true; }
+  if (state.instruction_set == InstructionSet::visa) { return false; }
   const auto slot = (delayed_target & detail::before_second_delay_slot) != 0 ? 2U : 1U;
   const auto origin = (state.registers.pc - slot) & detail::maximum_pc;
   const auto word = declared_isa_word(*installed_variant(), origin);

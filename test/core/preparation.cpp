@@ -59,6 +59,7 @@ void verify_visa_format(const Format &item, const std::string &name) {
   constexpr unsigned compute_type = 2;
   constexpr unsigned register_move_type = 5;
   constexpr unsigned direct_type = 8;
+  constexpr unsigned computed_branch_type = 9;
   constexpr unsigned return_type = 11;
   constexpr unsigned counted_type = 12;
   const auto visa =
@@ -69,14 +70,13 @@ void verify_visa_format(const Format &item, const std::string &name) {
   const bool shared = item.type == parallel_memory_type || item.type == direct_type ||
                       item.type == absolute_memory_type || item.type == register_offset_type ||
                       item.type == immediate_offset_type || item.type == immediate_move_type ||
-                      standalone_shift;
-  const bool compact_move =
-      item.bits == wide_width &&
-      (item.type == immediate_move_type || item.type == register_move_type ||
-       item.type == register_offset_type || item.type == immediate_offset_type ||
-       item.type == parallel_memory_type);
+                      item.type == index_modify_type || standalone_shift;
+  const bool compact = item.bits == wide_width &&
+                       (item.type == immediate_move_type || item.type == register_move_type ||
+                        item.type == register_offset_type || item.type == immediate_offset_type ||
+                        item.type == parallel_memory_type || item.type == computed_branch_type);
   if (item.type == nop_type || item.type == compute_type || item.type == indexed_memory_type ||
-      (item.bits == full_width && shared) || compact_move ||
+      (item.bits == full_width && shared) || compact ||
       (item.type == return_type && item.bits == short_width)) {
     check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
     return;
@@ -183,6 +183,38 @@ void register_modify_encoding() {
               fault.address == fixture::code_address && fault.instruction_bits == full_width,
           "reserved register MODIFY bit lost its encoding fault");
   }
+}
+
+void compact_delayed_branch_encoding() {
+  constexpr std::uint64_t reserved_compute_else = 0x083e023f0000;
+  const auto reserved = refusal(
+      fixture::image(InstructionSet::visa, reserved_compute_else, fixture::Width::wide_word));
+  check(reserved.reason == FaultReason::invalid_encoding &&
+            reserved.address == fixture::code_address && reserved.instruction_bits == wide_width &&
+            reserved.instruction == reserved_compute_else,
+        "reserved compact computed branch bit lost its encoding fault");
+  constexpr std::uint64_t delayed_branch = 0x093e143f0000;
+  constexpr std::uint16_t branch_head = 0x093e;
+  constexpr std::uint16_t delayed_offset = 0x143f;
+  const auto missing = refusal(fixture::image(
+      InstructionSet::visa, {branch_head, delayed_offset, compact_immediate_head, immediate_high}));
+  check(missing.reason == FaultReason::undeclared_entry &&
+            missing.address == fixture::code_address && missing.instruction_bits == wide_width &&
+            missing.instruction == delayed_branch,
+        "a missing VISA delay slot did not report the original branch");
+}
+
+void mixed_instruction_set_loop_encoding() {
+  constexpr std::uint64_t counted_do = 0x0c0002000001;
+  constexpr std::uint16_t compact_nop = 0x0001;
+  auto image = fixture::image(InstructionSet::isa, counted_do);
+  image.variants.front().spans.push_back({.address = next_classic_pc,
+                                          .instruction_set = InstructionSet::visa,
+                                          .parcels = {compact_nop}});
+  const auto fault = refusal(image);
+  check(fault.reason == FaultReason::invalid_encoding && fault.address == next_classic_pc &&
+            fault.detail.contains("instruction set changes in a DO body"),
+        "a classic DO admitted a body in a different instruction set");
 }
 
 void dag_transfer_encoding() {
@@ -479,6 +511,8 @@ void multiple_mode1_contexts() {
 int main() {
   return fixture::run_test([] {
     formats();
+    compact_delayed_branch_encoding();
+    mixed_instruction_set_loop_encoding();
     register_modify_encoding();
     dag_transfer_encoding();
     immediate_store_encoding();

@@ -91,10 +91,17 @@ and immediate RTS/RTI use their one-parcel length. Interrupts at an unlooped
 VISA boundary enter the declared native vector. The installed P6 fixture
 jumps from that vector to a compact handler and checks the tagged short-word
 frame, false predicate, precise compact fault and restored continuation.
+Type 9b executes PC-relative and indirect branches without parallel compute.
+Its delayed form follows the two decoded successor instructions and saves the
+address after both slots for CALL. The installed fixtures check a backward
+relative jump and a predicated indirect call with mixed-width slots, snapshot
+replay and the compact RTS continuation. Type 19a uses the same immediate
+DAG modify and bit-reverse lowering as ISA. A delayed call fixture exercises
+the signed immediate modify in its second slot.
 The visible sequential pipeline addresses use nominal three-parcel fetch
 bursts and the admitted loop's short buffer state. Mixed-width IAB timing,
-delayed VISA flow, VISA loop interrupt entry and remaining compact and
-hardware-loop forms are open.
+VISA delay-slot transitions between variants, VISA loop interrupt entry and
+remaining compact and hardware-loop forms are open.
 
 VISA Type 2a retains its encoded predicate. Type 2b and Type 2c use the
 unconditional compute path with two- and one-parcel PC steps respectively

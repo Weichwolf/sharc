@@ -692,8 +692,14 @@ std::uint32_t next_pc(const Instruction &op, unsigned words = 1) {
   return (op.address + words * units) & maximum_pc;
 }
 
-std::uint32_t call_resume(const Instruction &op) {
-  return next_pc(op, delayed(op) ? delay_slot_count + 1 : 1);
+struct DelaySlots {
+  std::uint32_t first, second, resume;
+};
+
+using DelayPlan = std::map<std::uint32_t, DelaySlots>;
+
+std::uint32_t call_resume(const Instruction &op, const DelayPlan &delays) {
+  return delayed(op) ? delays.at(op.address).resume : next_pc(op);
 }
 
 bool loop_setup(const Instruction &op) {
@@ -811,11 +817,12 @@ const LoopShape *loop_return_at(std::uint32_t pc, const LoopMap &calls) {
 }
 
 std::set<std::uint32_t> call_continuations(std::span<const Instruction> code,
-                                           const LoopMap &reentry_calls) {
+                                           const LoopMap &reentry_calls,
+                                           const DelayPlan &delays) {
   std::set<std::uint32_t> continuations;
   for (const auto &op : code) {
     if (!call_branch_instruction(op)) { continue; }
-    continuations.insert(call_resume(op));
+    continuations.insert(call_resume(op, delays));
     const auto site = reentry_calls.find(op.address);
     if (site != reentry_calls.end() && site->second.end == op.address) {
       continuations.insert(site->second.start);
@@ -962,7 +969,9 @@ std::uint32_t branch_target(const Instruction &instruction) {
 }
 
 void validate_computed_branch(const Instruction &instruction, std::string_view identity) {
-  constexpr auto reserved = std::uint64_t{1} << 23;
+  constexpr auto reserved_classic = std::uint64_t{1} << 23;
+  const auto reserved = instruction.bits == wide_instruction_bits ? reserved_classic | else_compute
+                                                                  : reserved_classic;
   if ((instruction.word & reserved) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved computed-branch bit");
   }
@@ -1187,7 +1196,7 @@ bool visa_classic_lowering(const Instruction &op) {
   if (op.bits == wide_instruction_bits) {
     return op.type == immediate_move_type || op.type == register_move_type ||
            op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
-           op.type == parallel_memory_type;
+           op.type == parallel_memory_type || op.type == computed_branch_type;
   }
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type) { return !delayed(op) && (op.word & loop_reentry) == 0; }
@@ -1203,7 +1212,7 @@ bool visa_classic_lowering(const Instruction &op) {
   return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
-         op.type == immediate_move_type ||
+         op.type == immediate_move_type || op.type == index_modify_type ||
          (op.type == immediate_shift_type && !conditional_memory(op)) ||
          op.type == system_bit_type || op.type == nop_type;
 }
@@ -1569,6 +1578,7 @@ public:
            std::vector<Instruction> instructions,
            const NativeUnit &unit,
            const LoopPlan &loops,
+           const DelayPlan &delays,
            PipelineWrites writes)
       : module_(module),
         memory_mode_(options.memory_mode),
@@ -1588,6 +1598,7 @@ public:
         linked_io_(linked_io),
         unit_(unit),
         variant_(variant),
+        delays_(delays),
         loop_shapes_(loops.shapes),
         reentry_calls_(loops.reentry_calls),
         aborts_(loops.aborts),
@@ -2220,6 +2231,7 @@ private:
   LinkedIoCallbacks linked_io_;
   const NativeUnit &unit_;
   const CodeVariant &variant_;
+  const DelayPlan &delays_;
   const LoopMap &loop_shapes_;
   const LoopMap &reentry_calls_;
   const LoopMap &aborts_;
@@ -4979,8 +4991,9 @@ void Lowering::call(Values &values, const Instruction &op, bool partial) {
                       partial);
   }
   const auto site = reentry_calls_.find(op.address);
-  auto *address = site == reentry_calls_.end() ? builder_.getInt32(call_resume(op) | pc_call_tag)
-                                               : loop_call_address(values, op, site->second);
+  auto *address = site == reentry_calls_.end()
+                      ? builder_.getInt32(call_resume(op, delays_) | pc_call_tag)
+                      : loop_call_address(values, op, site->second);
   push_pc(values, address);
 }
 
@@ -5028,7 +5041,7 @@ Lowering::loop_call_address(Values &values, const Instruction &op, const LoopSha
   auto *call_state = builder_.CreateSelect(
       in_loop, builder_.CreateOr(saved, builder_.getInt64(loop_call_live)), builder_.getInt64(0));
   builder_.CreateStore(call_state, loop_cell(loop_call_slot, values[pc_stack_depth_value], 64));
-  auto *address = builder_.CreateOr(builder_.getInt32(call_resume(op) | pc_call_tag),
+  auto *address = builder_.CreateOr(builder_.getInt32(call_resume(op, delays_) | pc_call_tag),
                                     call_termination_tag(values, op, exited));
   if (endpoint) {
     auto *repeat = builder_.CreateAnd(frame.matches, repeat_scheduled(frame));
@@ -5116,7 +5129,7 @@ Lowering::suspend_short_call(Values &values, const Instruction &op, const LoopSh
     packed = builder_.CreateSelect(
         builder_.CreateICmpEQ(left, builder_.getInt64(short_unbounded)), zero, left);
   }
-  llvm::Value *target = builder_.getInt32(call_resume(op));
+  llvm::Value *target = builder_.getInt32(call_resume(op, delays_));
   if (op.address == shape.end) {
     auto *repeat = builder_.CreateAnd(active, builder_.CreateICmpNE(left, zero));
     target = builder_.CreateSelect(repeat, builder_.getInt32(shape.start), target);
@@ -5542,7 +5555,7 @@ llvm::Value *Lowering::resume_short_count(Values &values,
 void Lowering::return_to_caller(Values values, llvm::Value *target, bool partial) {
   auto *unknown = llvm::BasicBlock::Create(module_.getContext(), "cold.return", function_);
   auto *dispatch = builder_.CreateSwitch(target, unknown);
-  for (const auto address : call_continuations(instructions_, reentry_calls_)) {
+  for (const auto address : call_continuations(instructions_, reentry_calls_, delays_)) {
     const auto found = addresses_.find(address);
     if (found == addresses_.end()) { continue; }
     const bool admission = !partial || loop_return_at(address, reentry_calls_) != nullptr;
@@ -5751,7 +5764,12 @@ void Lowering::complete(Values values,
         jump_refills_.contains(op.address)
             ? jump_fetch(branch_values, target, op, target, {.clock = 0, .clocks_retired = 1})
             : nullptr;
-    store(pack_delayed_target(target, before_first_delay_slot, fetch), delayed_target_slot);
+    auto *pending = pack_delayed_target(target, before_first_delay_slot, fetch);
+    if (op.instruction_set == InstructionSet::visa) {
+      const auto resume = std::uint64_t{delays_.at(op.address).resume} << delayed_fetch_shift;
+      pending = builder_.CreateOr(pending, builder_.getInt64(resume | delayed_visa_resume_live));
+    }
+    store(pending, delayed_target_slot);
     if (interrupt_return(op)) {
       exit(branch_values, builder_.getInt32(next), NativeExit::interrupt_return_slots);
     } else {
@@ -5900,7 +5918,7 @@ void Lowering::delayed_slot(const Values &values,
 }
 
 bool Lowering::delay_boundary(std::uint32_t pc) const {
-  return delay_slots_.contains(pc) || delay_ends_.contains((pc + delay_slot_count) & maximum_pc);
+  return delay_slots_.contains(pc) || delays_.contains(pc);
 }
 
 bool Lowering::sequencer_boundary(std::uint32_t pc) const {
@@ -7996,9 +8014,7 @@ void Lowering::emit() {
   runtime_io_ = std::ranges::any_of(variant_.layout.regions, callback_region);
   plan_code_writes();
   for (const auto &[pc, shape] : reentry_calls_) {
-    if (shape.delayed_call) {
-      delayed_short_returns_.insert((pc + delay_slot_count + 1) & maximum_pc);
-    }
+    if (shape.delayed_call) { delayed_short_returns_.insert(delays_.at(pc).resume); }
   }
   has_plain_loop_returns_ =
       !delayed_short_returns_.empty() || std::ranges::any_of(reentry_calls_, [](const auto &site) {
@@ -8014,10 +8030,11 @@ void Lowering::emit() {
       reentry_calls_, [](const auto &site) { return site.second.suspends_enclosing_tail; });
   for (const auto &op : instructions_) {
     if (!delayed(op)) { continue; }
-    delay_starts_.emplace(next_pc(op), &op);
-    delay_slots_.insert(next_pc(op));
-    delay_slots_.insert(next_pc(op, delay_slot_count));
-    delay_ends_.emplace(next_pc(op, delay_slot_count), &op);
+    const auto slots = delays_.at(op.address);
+    delay_starts_.emplace(slots.first, &op);
+    delay_slots_.insert(slots.first);
+    delay_slots_.insert(slots.second);
+    delay_ends_.emplace(slots.second, &op);
   }
   uses_multiplier_ = std::ranges::any_of(instructions_, [](const auto &op) {
     return fixed_multiplier(op.compute) || fixed_multifunction(op.compute) ||
@@ -8268,17 +8285,27 @@ bool complementary_jumps(const Instruction &first, const Instruction &second) {
 
 using InstructionMap = std::map<std::uint32_t, const Instruction *>;
 
-void validate_delay_slots(const InstructionMap &code, std::string_view identity) {
+DelayPlan plan_delay_slots(const InstructionMap &code, std::string_view identity) {
+  DelayPlan delays;
   for (const auto &entry : code) {
     const auto &op = *entry.second;
     if (!delayed(op)) { continue; }
+    const auto first = next_pc(op);
+    auto pc = first;
+    auto second = first;
     for (unsigned i = 1; i <= delay_slot_count; ++i) {
-      const auto slot = code.find(next_pc(op, i));
+      const auto slot = code.find(pc);
       if (slot == code.end()) {
         reject(
             op, identity, FaultReason::undeclared_entry, "delayed transfer has an undeclared slot");
       }
       const auto &instruction = *slot->second;
+      if (instruction.instruction_set != op.instruction_set) {
+        reject(instruction,
+               identity,
+               FaultReason::invalid_encoding,
+               "instruction set changes in a delay slot");
+      }
       if (loop_setup(instruction)) {
         reject(instruction, identity, FaultReason::unsupported_instruction, "DO in a delay slot");
       }
@@ -8291,8 +8318,12 @@ void validate_delay_slots(const InstructionMap &code, std::string_view identity)
       if (branch(instruction) && (i != 1 || !complementary_jumps(op, instruction))) {
         reject(instruction, identity, FaultReason::invalid_encoding, "branch in a delay slot");
       }
+      second = pc;
+      pc = next_pc(instruction);
     }
+    delays.emplace(op.address, DelaySlots{.first = first, .second = second, .resume = pc});
   }
+  return delays;
 }
 
 void validate_loop_call(LoopPlan &plan,
@@ -8376,12 +8407,15 @@ void validate_loop_counter_sample(const Instruction &op,
   }
 }
 
-void validate_visa_loop_word(const Instruction &setup,
-                             const Instruction &body,
-                             std::string_view identity) {
+void validate_loop_word(const Instruction &setup,
+                        const Instruction &body,
+                        std::string_view identity) {
+  if (body.instruction_set != setup.instruction_set) {
+    reject(body, identity, FaultReason::invalid_encoding, "instruction set changes in a DO body");
+  }
   if (setup.instruction_set == InstructionSet::visa &&
-      (body.instruction_set != InstructionSet::visa || body.bits != full_instruction_bits ||
-       branch(body) || (loop_setup(body) && loop_shape(body).short_body()))) {
+      (body.bits != full_instruction_bits || branch(body) ||
+       (loop_setup(body) && loop_shape(body).short_body()))) {
     reject(body,
            identity,
            FaultReason::unsupported_instruction,
@@ -8404,7 +8438,7 @@ void validate_loop_body(const InstructionMap &code,
       reject(setup, identity, FaultReason::undeclared_entry, "DO body has an undeclared word");
     }
     const auto &op = *assigned->second;
-    validate_visa_loop_word(setup, op, identity);
+    validate_loop_word(setup, op, identity);
     const auto remaining = shape.length - offset;
     validate_loop_counter_sample(op, shape, remaining, identity);
     if (!shape.short_body() && jump_instruction(op) &&
@@ -8592,17 +8626,15 @@ bool has_sequential_successor(const Instruction &op) {
 
 enum class EntryContext : std::uint8_t { ordinary, delay_handoff, loop_handoff };
 
-std::vector<std::uint32_t> connection_roots(const InstructionMap &code,
+std::vector<std::uint32_t> connection_roots(const DelayPlan &delays,
                                             const LoopMap &shapes,
                                             std::uint32_t entry,
                                             EntryContext context) {
   std::vector<std::uint32_t> pending{entry};
   if (context == EntryContext::ordinary) { return pending; }
   // A previously issued delayed branch can supply a continuation into its slots.
-  for (unsigned slot = 1; slot <= delay_slot_count; ++slot) {
-    const auto origin = (entry - slot) & maximum_pc;
-    const auto found = code.find(origin);
-    if (found != code.end() && delayed(*found->second)) { pending.push_back(origin); }
+  for (const auto &[origin, slots] : delays) {
+    if (slots.first == entry || slots.second == entry) { pending.push_back(origin); }
   }
   if (context == EntryContext::loop_handoff) {
     // A suspended call can resume its enclosing loop even from outside the body.
@@ -8613,10 +8645,11 @@ std::vector<std::uint32_t> connection_roots(const InstructionMap &code,
 
 std::vector<Instruction> connected_code(const InstructionMap &code,
                                         const LoopMap &shapes,
+                                        const DelayPlan &delays,
                                         std::uint32_t entry,
                                         EntryContext context) {
   std::set<std::uint32_t> visited;
-  auto pending = connection_roots(code, shapes, entry, context);
+  auto pending = connection_roots(delays, shapes, entry, context);
   std::set<std::uint32_t> slots;
   while (!pending.empty()) {
     const auto address = pending.back();
@@ -8626,10 +8659,10 @@ std::vector<Instruction> connected_code(const InstructionMap &code,
     const auto &op = *found->second;
     const auto loop = shapes.find(address);
     if (loop != shapes.end()) { pending.push_back(loop->second.start); }
-    if (delayed(op)) {
-      slots.insert(next_pc(op));
-      slots.insert(next_pc(op, delay_slot_count));
-      if (call_branch_instruction(op)) { pending.push_back(call_resume(op)); }
+    if (const auto sequence = delays.find(address); sequence != delays.end()) {
+      slots.insert(sequence->second.first);
+      slots.insert(sequence->second.second);
+      if (call_branch_instruction(op)) { pending.push_back(sequence->second.resume); }
     }
     if ((op.type == direct_branch_type || op.type == computed_branch_type) &&
         !indirect_branch(op)) {
@@ -8707,8 +8740,9 @@ void collect_continuations(std::vector<Continuation> &continuations,
                            const std::vector<Instruction> &connected,
                            const CodeVariant &variant,
                            const LoopMap &reentry_calls,
+                           const DelayPlan &delays,
                            std::uint32_t entry) {
-  for (const auto next : call_continuations(connected, reentry_calls)) {
+  for (const auto next : call_continuations(connected, reentry_calls, delays)) {
     if (std::ranges::find(connected, next, &Instruction::address) != connected.end()) {
       continuations.push_back({.variant = variant.id, .address = next, .root = entry});
     }
@@ -8743,10 +8777,11 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
                           llvm::DICompileUnit::LineTablesOnly);
   std::vector<Continuation> continuations;
   std::map<std::uint32_t, LoopPlan> variant_loops;
+  std::map<std::uint32_t, DelayPlan> variant_delays;
   for (const auto &variant : image.variants) {
     validate_memory_layout(variant, result->identity);
     const auto &code = variant_code[variant.id];
-    validate_delay_slots(code, result->identity);
+    variant_delays.emplace(variant.id, plan_delay_slots(code, result->identity));
     auto plan = validate_loop_bodies(code, result->identity);
     add_deferred_loop(variant, code, plan, result->identity);
     variant_loops.emplace(variant.id, std::move(plan));
@@ -8755,12 +8790,13 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
   for (const auto &variant : image.variants) {
     const auto &code = variant_code.at(variant.id);
     const auto &plan = variant_loops.at(variant.id);
+    const auto &delays = variant_delays.at(variant.id);
     std::set<std::uint32_t> entries(variant.entries.begin(), variant.entries.end());
     for (const auto &request : variant.interrupt_vectors) { entries.insert(request.vector); }
     for (const auto entry : entries) {
       const auto connected =
-          connected_code(code, plan.shapes, entry, entry_context(*result, variant, entry));
-      collect_continuations(continuations, connected, variant, plan.reentry_calls, entry);
+          connected_code(code, plan.shapes, delays, entry, entry_context(*result, variant, entry));
+      collect_continuations(continuations, connected, variant, plan.reentry_calls, delays, entry);
       const auto mask = context_mask(connected, plan, options.mode);
       for (const auto value : native_contexts(mask, options)) {
         const auto symbol = "sharc_" + result->identity + "_v" + std::to_string(variant.id) + "_e" +
@@ -8787,6 +8823,7 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
   for (const auto &unit : result->units) {
     const auto variant = std::ranges::find(image.variants, unit.variant, &CodeVariant::id);
     const auto &plan = variant_loops.at(unit.variant);
+    const auto &delays = variant_delays.at(unit.variant);
     Lowering(
         module,
         debug,
@@ -8798,10 +8835,12 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
                             [&](const auto &edge) { return edge.from_variant == unit.variant; }),
         connected_code(variant_code.at(unit.variant),
                        plan.shapes,
+                       delays,
                        unit.entry,
                        entry_context(*result, *variant, unit.entry)),
         unit,
         plan,
+        delays,
         pipeline_writes)
         .emit();
   }

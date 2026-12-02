@@ -1167,6 +1167,127 @@ void visa_control_flow() {
         "grouped VISA execution changed the mixed-width result");
 }
 
+void visa_delayed_indirect_call() {
+  constexpr std::uint32_t caller = 0x120140;
+  constexpr std::uint32_t target = 0x120211;
+  constexpr auto first_slot = caller + 2;
+  constexpr auto second_slot = caller + 4;
+  constexpr auto continuation = caller + 7;
+  constexpr std::uint32_t target_modifier = 3;
+  constexpr std::uint32_t call_tag = 1U << 24;
+  constexpr std::uint32_t az = 1;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr unsigned index = 10;
+  constexpr unsigned modifier = 9;
+  constexpr unsigned register_shift = 8;
+  constexpr unsigned slot_index = 5;
+  constexpr unsigned refill_cycles = 2;
+  constexpr unsigned target_fetch_width = 3;
+  constexpr unsigned return_cycles = 4;
+  constexpr unsigned continuation_register = 3;
+  constexpr unsigned target_register = 4;
+  constexpr std::uint16_t first_value = 0x0123;
+  constexpr std::uint16_t caller_value = 0x789a;
+  constexpr std::uint16_t callee_value = 0x2345;
+  constexpr std::uint32_t index_seed = 25;
+  constexpr std::uint32_t index_result = 18;
+  // IF EQ CALL (M9,I10) (DB) followed by R1 = 0x123 and MODIFY(I5,-7).
+  constexpr std::array<std::uint16_t, 9> caller_code{
+      0x0880, 0x8c3f, 0x0f81, first_value, 0x1605, 0xffff, 0xfff9, 0x0f83, caller_value};
+  constexpr std::array<std::uint16_t, 3> target_code{0x0f84, callee_value, 0x0abe};
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.code.variants.front().entries = {caller, target};
+  add_visa_code(program, caller, caller_code);
+  add_visa_code(program, target, target_code);
+  const auto image = sharc::Core::compile(
+      program.code, {.callbacks = {}, .mode1_contexts = std::vector{0U, simd}});
+  sharc::Core core(program.memory());
+  (void)core.install(image, fixture::Program::variant_id);
+
+  for (const auto mode1 : {0U, simd}) {
+    core.reset(caller, sharc::InstructionSet::visa);
+    sharc::Registers initial;
+    initial.pc = caller;
+    initial.mode1 = mode1;
+    initial.pe[0].astat = az;
+    initial.pe[1].astat = az;
+    initial.dag[0][slot_index].index = index_seed;
+    initial.dag[0][index].index = target + target_modifier;
+    initial.dag[0][modifier].modifier = 0U - target_modifier;
+    core.set_registers(initial);
+    const auto before = core.save();
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == first_slot &&
+              core.registers().daddr == continuation &&
+              core.registers().faddr == target + target_fetch_width &&
+              core.registers().pc_stack[0] == (continuation | call_tag),
+          "delayed indirect VISA call did not latch its target and mixed-width return");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == second_slot &&
+              core.registers().daddr == target &&
+              core.registers().faddr == target + 2 * target_fetch_width &&
+              core.registers().pe[0].data[0][1] == (std::uint64_t{first_value} << register_shift) &&
+              core.registers().dag[0][slot_index].index == index_seed,
+          "the first VISA delay slot did not reach the second instruction boundary");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(1), 1, refill_cycles) && core.registers().pc == target &&
+              core.registers().dag[0][slot_index].index == index_result &&
+              core.registers().dag[0][index] == initial.dag[0][index] &&
+              core.registers().dag[0][modifier] == initial.dag[0][modifier],
+          "the second VISA delay slot did not retire before the unmodified DAG target");
+    const auto taken = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(1), 1, refill_cycles) && core.state() == taken,
+          "a VISA delayed transfer lost its second slot on snapshot replay");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pe[0].data[0][target_register] ==
+                  (std::uint64_t{callee_value} << register_shift) &&
+              fixture::completed(core.run(1), 1, return_cycles) &&
+              core.registers().pc == continuation && core.registers().pc_stack_pointer == 0 &&
+              fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pe[0].data[0][continuation_register] ==
+                  (std::uint64_t{caller_value} << register_shift),
+          "RTS did not resume the mixed-width VISA call continuation");
+    const auto complete = core.state();
+    core.restore(before);
+    constexpr unsigned instructions = 6;
+    constexpr unsigned cycles = 10;
+    check(fixture::completed(core.run(instructions), instructions, cycles) &&
+              core.state() == complete,
+          "grouped execution changed the mixed-width VISA call");
+
+    // In SIMD, a true X predicate alone must leave the branch untaken.
+    initial.pe[0].astat = mode1 == simd ? az : 0;
+    initial.pe[1].astat = 0;
+    core.set_registers(initial);
+    constexpr unsigned prefix = 3;
+    check(fixture::completed(core.run(prefix), prefix, prefix) &&
+              core.registers().pc == continuation && core.registers().pc_stack_pointer == 0 &&
+              core.registers().pe[0].data[0][1] == (std::uint64_t{first_value} << register_shift) &&
+              core.registers().dag[0][slot_index].index == index_result,
+          "a false Type 9b predicate suppressed a sequential slot or issued the call");
+  }
+}
+
+void visa_relative_jump() {
+  constexpr std::uint32_t target = 0x1203a0;
+  constexpr std::uint32_t branch = target + 5;
+  constexpr unsigned branch_cycles = 4;
+  constexpr unsigned register_shift = 8;
+  constexpr std::uint16_t marker = 0x2222;
+  // The signed six-bit displacement for JUMP (PC,-5) is 0x3b.
+  constexpr std::array<std::uint16_t, 7> code{0x0f81, marker, 0x0f80, 0, 0x0001, 0x093f, 0xd83f};
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.code.variants.front().entries = {branch};
+  add_visa_code(program, target, code);
+  const auto image = fixture::compile(program.code, sharc::ExecutionMode::strict);
+  sharc::Core core(program.memory());
+  core.reset(branch, sharc::InstructionSet::visa);
+  (void)core.install(image, fixture::Program::variant_id);
+  check(fixture::completed(core.run(1), 1, branch_cycles) && core.registers().pc == target &&
+            fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][1] == (std::uint64_t{marker} << register_shift),
+        "compact PC-relative branch did not sign-extend its short-word displacement");
+}
+
 void visa_nested_counted_loops() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120600;
@@ -2130,6 +2251,8 @@ int main() {
     cache_invalidation();
     cache_rejects_program_follower();
     visa_control_flow();
+    visa_delayed_indirect_call();
+    visa_relative_jump();
     visa_nested_counted_loops();
     visa_compact_register_moves();
     flag_register_moves();
