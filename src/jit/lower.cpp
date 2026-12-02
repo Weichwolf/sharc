@@ -8216,9 +8216,16 @@ std::uint32_t context_mask(const std::vector<Instruction> &instructions,
   return mask;
 }
 
-std::vector<std::uint32_t> native_contexts(std::uint32_t mask,
-                                           std::optional<std::uint32_t> selected) {
-  if (selected) { return {*selected & mask}; }
+std::vector<std::uint32_t> native_contexts(std::uint32_t mask, const CompileOptions &options) {
+  const auto additional = mode1_contexts(options);
+  std::vector selected(additional.begin(), additional.end());
+  if (options.mode1_context) { selected.push_back(*options.mode1_context); }
+  if (!selected.empty()) {
+    for (auto &context : selected) { context &= mask; }
+    std::ranges::sort(selected);
+    selected.erase(std::ranges::unique(selected).begin(), selected.end());
+    return selected;
+  }
   std::vector<std::uint32_t> contexts{0};
   for (std::uint32_t bit = 1; bit != 0; bit <<= 1) {
     if ((mask & bit) == 0) { continue; }
@@ -8730,7 +8737,7 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
           connected_code(code, plan.shapes, entry, entry_context(*result, variant, entry));
       collect_continuations(continuations, connected, variant, plan.reentry_calls, entry);
       const auto mask = context_mask(connected, plan, options.mode);
-      for (const auto value : native_contexts(mask, options.mode1_context)) {
+      for (const auto value : native_contexts(mask, options)) {
         const auto symbol = "sharc_" + result->identity + "_v" + std::to_string(variant.id) + "_e" +
                             std::to_string(entry) + "_m" + std::to_string(value);
         NativeUnit unit{.variant = variant.id,

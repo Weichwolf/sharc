@@ -418,6 +418,7 @@ std::shared_ptr<const PreparedImage> load_image(const CodeImage &code,
   }
   std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> contexts;
   std::set<std::string> names;
+  const auto additional = mode1_contexts(options);
   constexpr auto allowed_modes = circular_mode | high_bank_mode | low_bank_mode | saturation_mode |
                                  truncation_mode | simd_mode | dag1_high_mode | dag1_low_mode |
                                  dag2_high_mode | dag2_low_mode | broadcast1_mode |
@@ -435,8 +436,10 @@ std::shared_ptr<const PreparedImage> load_image(const CodeImage &code,
         (std::ranges::find(variant->entries, unit.entry) != variant->entries.end() ||
          std::ranges::any_of(variant->interrupt_vectors,
                              [&](const auto &request) { return request.vector == unit.entry; }));
-    const bool context_matches =
-        !options.mode1_context || (*options.mode1_context & unit.mask) == unit.context;
+    const auto matches = [&](std::uint32_t value) { return (value & unit.mask) == unit.context; };
+    const bool context_matches = (!options.mode1_context && additional.empty()) ||
+                                 (options.mode1_context && matches(*options.mode1_context)) ||
+                                 std::ranges::any_of(additional, matches);
     if (!declared || !context_matches || (unit.mask & ~allowed_modes) != 0 ||
         (unit.context & ~unit.mask) != 0 || unit.symbol.empty() ||
         !contexts.emplace(unit.variant, unit.entry, unit.context).second ||

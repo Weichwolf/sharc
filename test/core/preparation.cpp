@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <string>
+#include <vector>
 
 namespace {
 constexpr unsigned full_width = 48, wide_width = 32;
@@ -415,6 +416,52 @@ void mode1_context() {
             mismatch.progress == sharc::Progress{},
         "resume ran native code prepared for a different MODE1 context");
 }
+
+void multiple_mode1_contexts() {
+  constexpr std::uint32_t low_bank = 1U << 10;
+  constexpr std::uint32_t high_bank = 1U << 7;
+  constexpr std::uint32_t interrupt_enable = 1U << 12;
+  constexpr std::uint32_t low_value = 0x1234;
+  constexpr std::uint32_t high_value = 0x5678;
+  fixture::Program program(std::array{
+      fixture::immediate(2, low_value), fixture::immediate(8, high_value), std::uint64_t{0}});
+  const sharc::CompileOptions options{.callbacks = {},
+                                      .mode1_context = 0,
+                                      .mode1_contexts =
+                                          std::vector{low_bank | interrupt_enable, low_bank}};
+  const auto semantic = Core::lower(program.code, options);
+  check(semantic.exports().size() == 2 && Core::lower(program.code).exports().size() > 2,
+        "explicit MODE1 contexts were not restricted and deduplicated per entry");
+  const auto artifact = semantic.artifact();
+  check(Core::load(program.code, options, artifact).identity() == semantic.identity(),
+        "multiple MODE1 contexts failed to round trip");
+  auto reduced = options;
+  reduced.mode1_contexts.reset();
+  fixture::throws<sharc::PreparationError>(
+      [&] { (void)Core::load(program.code, reduced, artifact); },
+      "selected MODE1 contexts did not participate in the artifact identity");
+  const auto native = Core::compile(program.code, options);
+  for (const auto mode : {0U, low_bank | interrupt_enable}) {
+    Core core(program.memory());
+    sharc::Registers registers;
+    registers.pc = fixture::code_address;
+    registers.mode1 = mode;
+    fixture::install(core, native, registers);
+    const auto low = static_cast<unsigned>((mode & low_bank) != 0);
+    check(fixture::completed(core.run(2), 2, 2) &&
+              core.registers().pe[0].data[low][2] == (low_value << 8) &&
+              core.registers().pe[0].data[0][8] == (high_value << 8),
+          "selected MODE1 context did not reach the matching native entry");
+    registers = core.registers();
+    registers.mode1 |= high_bank;
+    core.set_registers(registers);
+    const auto refused = core.run(1);
+    check(refused.has_fault && refused.fault.address == registers.pc &&
+              refused.fault.detail == "no prepared MODE1 context" &&
+              refused.progress == sharc::Progress{},
+          "unlisted MODE1 context executed or lost its boundary");
+  }
+}
 } // namespace
 
 int main() {
@@ -430,5 +477,6 @@ int main() {
     absolute_data_accesses();
     identities();
     mode1_context();
+    multiple_mode1_contexts();
   });
 }

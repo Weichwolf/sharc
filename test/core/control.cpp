@@ -10,6 +10,7 @@
 #include <sharc/memory.hpp>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using fixture::check;
@@ -1515,7 +1516,8 @@ void mode_register_moves() {
                                       from_ustat1,
                                       nop,
                                       fixture::immediate(2, second_value)});
-  const auto image = sharc::Core::compile(program.code);
+  const auto image = sharc::Core::compile(
+      program.code, {.callbacks = {}, .mode1_contexts = std::vector{0U, bank}});
   sharc::Core core(program.memory());
   (void)core.install(image, fixture::Program::variant_id);
   core.reset(base);
