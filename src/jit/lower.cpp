@@ -1211,8 +1211,9 @@ bool visa_classic_lowering(const Instruction &op) {
   if (op.type == memory_move_type) { return true; }
   if (op.bits == wide_instruction_bits) {
     return op.type == immediate_move_type || op.type == register_move_type ||
-           op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
-           op.type == parallel_memory_type || op.type == computed_branch_type;
+           op.type == register_modify_type || op.type == register_offset_memory_type ||
+           op.type == immediate_offset_memory_type || op.type == parallel_memory_type ||
+           op.type == computed_branch_type;
   }
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type) { return !delayed(op) && !return_reenters_loop(op); }
@@ -1227,6 +1228,7 @@ bool visa_classic_lowering(const Instruction &op) {
   }
   return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
+         op.type == register_move_type || op.type == register_modify_type ||
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
          op.type == immediate_move_type || op.type == index_modify_type ||
          (op.type == immediate_shift_type && !conditional_memory(op)) ||

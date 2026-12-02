@@ -1472,6 +1472,123 @@ void visa_compact_register_moves() {
         "compact register moves changed sign extension, the condition, or the DAG modifier");
 }
 
+void visa_register_compute() {
+  constexpr std::uint32_t visa = 0x120540;
+  constexpr std::uint64_t move = 0x703e81801432;     // R4 = R3 + R2, R3 = R1.
+  constexpr std::uint64_t exchange = 0x79be02801552; // R5 = R5 + R2, R5 <-> S6.
+  constexpr std::uint64_t unit = 0x100;
+  constexpr std::uint64_t x1 = 0x0000000d31;
+  constexpr std::uint64_t y1 = 0x00000011c6;
+  constexpr std::uint64_t x5 = 0x000001237a;
+  constexpr std::uint64_t y6 = 0x000004b891;
+  constexpr std::uint64_t sum_y5 = 18 * unit;
+  constexpr std::uint32_t simd = 1U << 21;
+  fixture::Program program(std::array{std::uint64_t{0}});
+  sharc::CodeSpan code;
+  fixture::append(code, move);
+  fixture::append(code, exchange);
+  add_visa_code(program, visa, code.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code, {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{simd}});
+    sharc::Core core(program.memory(), mode);
+    core.reset(visa, sharc::InstructionSet::visa);
+    auto expected = core.registers();
+    expected.mode1 = simd;
+    auto &x = expected.pe[0].data[0];
+    auto &y = expected.pe[1].data[0];
+    x[1] = x1;
+    y[1] = y1;
+    x[2] = 3 * unit;
+    y[2] = 7 * unit;
+    x[3] = 2 * unit;
+    y[3] = 5 * unit;
+    x[5] = x5;
+    y[5] = 11 * unit;
+    y[6] = y6;
+    fixture::install(core, image, expected);
+    const auto start = core.save();
+    const auto advance = [&](std::uint32_t pc, std::uint64_t clock) {
+      constexpr unsigned parcels = 3;
+      expected.pc = pc;
+      expected.emuclk = clock;
+      expected.faddr = pc + 4 * parcels;
+      expected.daddr = pc + 2 * parcels;
+    };
+
+    x[4] = 5 * unit;
+    y[4] = 12 * unit;
+    x[3] = x[1];
+    y[3] = y[1];
+    advance(visa + 3, 1);
+    check(fixture::completed(core.run(1), 1, 1) && core.registers() == expected,
+          "VISA register move and compute did not sample the old raw operands");
+
+    x[5] = y6;
+    y[5] = sum_y5;
+    y[6] = x5;
+    advance(visa + 6, 2);
+    check(fixture::completed(core.run(1), 1, 1) && core.registers() == expected,
+          "VISA register exchange lost raw40 bits or compute writeback priority");
+    const auto end = core.state();
+    core.restore(start);
+    check(fixture::completed(core.run(2), 2, 2) && core.state() == end,
+          "VISA register moves changed under a combined grant");
+  }
+}
+
+void visa_register_modify() {
+  constexpr std::uint32_t visa = 0x120560;
+  constexpr std::uint64_t with_compute =
+      0x0441f2001412;                               // IF EQ R4 = R1 + R2, I13 = MODIFY(I15,M14).
+  constexpr std::uint64_t compact = 0x043e433f0000; // I2 = MODIFY(I1,M0).
+  constexpr std::uint64_t unit = 0x100;
+  constexpr std::uint64_t inactive_result = 0x71;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t dm = 0x90000;
+  constexpr std::uint32_t pm = 0x94000;
+  fixture::Program program(std::array{std::uint64_t{0}});
+  sharc::CodeSpan code;
+  fixture::append(code, with_compute);
+  fixture::append(code, compact, fixture::Width::wide_word);
+  add_visa_code(program, visa, code.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code, {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{simd}});
+    sharc::Core core(program.memory(), mode);
+    core.reset(visa, sharc::InstructionSet::visa);
+    auto initial = core.registers();
+    initial.mode1 = simd;
+    initial.pe[0].data[0][4] = inactive_result;
+    initial.pe[1].astat = 1;
+    initial.pe[1].data[0][1] = 5 * unit;
+    initial.pe[1].data[0][2] = 7 * unit;
+    initial.dag[0][15] = {.index = pm + 5, .length = 8, .base = pm};
+    initial.dag[0][14].modifier = 4;
+    initial.dag[0][1].index = dm;
+    initial.dag[0][0].modifier = static_cast<std::uint32_t>(-1);
+    fixture::install(core, image, initial);
+    const auto start = core.save();
+
+    const auto computed = core.run(1);
+    const auto after = core.registers();
+    check(fixture::completed(computed, 1, 1) && after.pc == visa + 3 &&
+              after.pe[0].data[0][4] == inactive_result && after.pe[1].data[0][4] == 12 * unit &&
+              after.dag[0][13].index == pm + 1 && after.dag[0][15] == initial.dag[0][15],
+          "VISA register MODIFY lost the PEy predicate or the shared circular address");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 5 &&
+              core.registers().dag[0][2].index == dm - 1 &&
+              core.registers().dag[0][1] == initial.dag[0][1],
+          "compact VISA register MODIFY lost its signed modifier or advanced the wrong PC width");
+    const auto end = core.state();
+    core.restore(start);
+    check(fixture::completed(core.run(2), 2, 2) && core.state() == end,
+          "VISA register MODIFY changed under a combined grant");
+  }
+}
+
 void flag_register_moves() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120260;
@@ -2450,6 +2567,8 @@ int main() {
     visa_relative_jump();
     visa_nested_counted_loops();
     visa_compact_register_moves();
+    visa_register_compute();
+    visa_register_modify();
     flag_register_moves();
     visa_compact_compute();
     visa_immediate_shift();

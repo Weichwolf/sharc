@@ -70,11 +70,13 @@ void verify_visa_format(const Format &item, const std::string &name) {
   const bool shared = item.type == parallel_memory_type || item.type == direct_type ||
                       item.type == absolute_memory_type || item.type == register_offset_type ||
                       item.type == immediate_offset_type || item.type == immediate_move_type ||
+                      item.type == register_move_type || item.type == register_modify_type ||
                       item.type == index_modify_type || standalone_shift;
   const bool compact = item.bits == wide_width &&
                        (item.type == immediate_move_type || item.type == register_move_type ||
-                        item.type == register_offset_type || item.type == immediate_offset_type ||
-                        item.type == parallel_memory_type || item.type == computed_branch_type);
+                        item.type == register_modify_type || item.type == register_offset_type ||
+                        item.type == immediate_offset_type || item.type == parallel_memory_type ||
+                        item.type == computed_branch_type);
   if (item.type == nop_type || item.type == compute_type || item.type == indexed_memory_type ||
       (item.bits == full_width && shared) || compact ||
       (item.bits == short_width &&
@@ -180,10 +182,32 @@ void register_modify_encoding() {
   constexpr std::array<std::uint64_t, 2> padding{1ULL << 23, 1ULL << 39};
   for (const auto bit : padding) {
     const auto word = modify_with_add | bit;
-    const auto fault = refusal(fixture::image(InstructionSet::isa, word));
-    check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
-              fault.address == fixture::code_address && fault.instruction_bits == full_width,
-          "reserved register MODIFY bit lost its encoding fault");
+    for (const auto set : {InstructionSet::isa, InstructionSet::visa}) {
+      const auto fault = refusal(fixture::image(set, word));
+      check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
+                fault.address == fixture::code_address && fault.instruction_bits == full_width,
+            "reserved register MODIFY bit lost its encoding fault");
+    }
+  }
+}
+
+void visa_register_compute_encoding() {
+  constexpr std::uint64_t swap_with_add = 0x79be02801552;
+  constexpr auto reserved_swap_bit = 1ULL << 32;
+  constexpr std::uint64_t modify_with_add = 0x0441f2001412;
+  const auto swap =
+      refusal(fixture::image(InstructionSet::visa, swap_with_add | reserved_swap_bit));
+  check(swap.reason == FaultReason::invalid_encoding && swap.instruction_bits == full_width &&
+            swap.instruction == (swap_with_add | reserved_swap_bit) &&
+            swap.address == fixture::code_address,
+        "reserved VISA register swap bit lost its encoding fault");
+  for (const auto word : {swap_with_add, modify_with_add}) {
+    const auto truncated =
+        refusal(fixture::image(InstructionSet::visa, word, fixture::Width::wide_word));
+    check(truncated.reason == FaultReason::truncated_instruction &&
+              truncated.instruction_bits == full_width &&
+              truncated.address == fixture::code_address,
+          "VISA register computation accepted a missing third parcel");
   }
 }
 
@@ -527,6 +551,7 @@ int main() {
     compact_interrupt_return_encoding();
     mixed_instruction_set_loop_encoding();
     register_modify_encoding();
+    visa_register_compute_encoding();
     dag_transfer_encoding();
     immediate_store_encoding();
     boundaries();
