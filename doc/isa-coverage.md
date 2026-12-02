@@ -146,6 +146,20 @@ write before a mode-dependent successor. They also check the transition between
 SISD and SIMD, DM and PM broadcast, and a sign-extension change within the
 same prepared context. Other MODE1 mutations remain open.
 
+An unconditional, immediate RTI without a parallel operation can follow a
+data-mode change. The return charges the MODE1 Decode hold before redirecting
+to the interrupted address. A programmable interrupt retains the software
+restore, and an interrupt with automatic status stacking restores its saved
+MODE1 on return. The installed tests exercise a compact and a classic RTI,
+active frames, snapshot replay and the register bank after return.
+
+The final slot of a prepared, unconditional direct delayed jump may update
+MODE1 outside live loops. The refill clock also ages the mode effect, as
+inferred from the delayed-jump pipeline in PGR Table 4-7 and MODE1 latency in
+Appendix A. The target executes in the newly prepared mode. An installed
+mixed-width fixture checks the old bank in the first slot, the new bank at
+the destination and restoration from the saved final-slot boundary.
+
 LIRPTL BIT SET, CLR and TGL update the ten source masks while preserving
 latches, service pointers and reserved bits. With IRPTEN enabled, the write
 requires clear interrupt latches and service pointers in both banks. A
