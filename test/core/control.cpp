@@ -2691,6 +2691,113 @@ void visa_interrupt_return() {
         "unframed compact RTI lost its fault encoding or consumed a stack cell");
 }
 
+void mode_load_before_interrupt_return() {
+  constexpr std::uint32_t foreground = 0x130162;
+  constexpr std::uint32_t short_handler = 0x130321;
+  constexpr std::uint32_t saved_mode_address = 0x80740;
+  constexpr std::uint32_t ram_storage = 79;
+  constexpr std::uint32_t interrupt_enable = 1U << 12;
+  constexpr std::uint32_t alternate_bank = 1U << 10;
+  constexpr std::uint32_t service_mode = interrupt_enable | alternate_bank;
+  constexpr std::uint32_t first_slot_marker = 0x347f;
+  constexpr std::uint64_t entry_marker = 0x715c00;
+  constexpr unsigned int mode1 = 0x72;
+  constexpr std::uint64_t jump_to_visa = 0x063e00000000;
+  constexpr std::uint64_t delayed_jump = 1ULL << 26;
+  constexpr std::uint64_t classic_mode_load = 0x107200000000 | saved_mode_address;
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  constexpr std::uint16_t short_rti = 0x0bbe;
+  constexpr unsigned int parcel_bits = 16;
+  constexpr std::uint64_t resumed_word = 0x246800;
+  constexpr std::array<std::uint16_t, 2> foreground_words{0x0f83, 0x2468};
+  constexpr sharc::InterruptRequest programmed{.source = 13,
+                                               .vector = fixture::code_address + 0x30};
+  constexpr sharc::InterruptRequest automatic{.source = 8, .vector = fixture::code_address + 0x48};
+  constexpr std::array<std::uint16_t, 6> short_body{
+      0x0f84,
+      0x715c,
+      static_cast<std::uint16_t>(classic_mode_load >> (2 * parcel_bits)),
+      static_cast<std::uint16_t>(saved_mode_address >> parcel_bits),
+      static_cast<std::uint16_t>(saved_mode_address),
+      short_rti};
+  fixture::Program program(std::array{jump_to_visa | foreground});
+  program.add_span(programmed.vector,
+                   std::array{jump_to_visa | delayed_jump | short_handler,
+                              fixture::immediate(2, first_slot_marker),
+                              fixture::immediate(mode1, service_mode)});
+  program.add_span(automatic.vector, std::array{classic_mode_load, rti});
+  add_visa_code(program, foreground, foreground_words);
+  add_visa_code(program, short_handler, short_body);
+  auto &variant = program.code.variants.front();
+  variant.interrupt_vectors = {programmed, automatic};
+  variant.layout.regions.push_back({.first = saved_mode_address,
+                                    .count = 1,
+                                    .storage_id = ram_storage,
+                                    .byte_stride = 4,
+                                    .initialized = true});
+  std::array saved_mode{std::byte{0}, std::byte{0x10}, std::byte{0}, std::byte{0}};
+  const auto image = sharc::Core::compile(
+      program.code,
+      {.callbacks = {}, .mode1_contexts = std::vector{interrupt_enable, service_mode}});
+  sharc::Core core(program.memory(ram_storage, saved_mode));
+  (void)core.install(image, fixture::Program::variant_id);
+
+  for (const auto request : {programmed, automatic}) {
+    const bool pushes_status = request.source == automatic.source;
+    const auto imask = 1U << request.source;
+    core.reset(fixture::code_address);
+    auto registers = core.registers();
+    registers.mode1 = pushes_status ? service_mode : interrupt_enable;
+    registers.mmask = 0;
+    registers.imask |= imask;
+    registers.pe[0].data = {};
+    core.set_registers(registers);
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == foreground,
+          "the fixture did not enter its short-word background");
+    core.latch_interrupt(request.source);
+    check(core.interrupt_ready(request), "the fixture interrupt was not eligible");
+    core.interrupt(request);
+    if (!pushes_status) {
+      check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == programmed.vector + 2 &&
+                core.registers().mode1 == interrupt_enable &&
+                core.registers().pe[0].data[0][2] == (first_slot_marker << 8),
+            "the first slot failed to use the interrupted register bank");
+      const auto last_slot = core.save();
+      check(fixture::completed(core.run(2), 2, 3) && core.registers().pc == short_handler + 2 &&
+                core.registers().mode1 == service_mode &&
+                core.registers().pe[0].data[1][4] == entry_marker &&
+                core.registers().pe[0].data[0][4] == 0,
+            "the final slot lost the mode change at the short-word destination");
+      const auto entered = core.state();
+      core.restore(last_slot);
+      check(fixture::completed(core.run(2), 2, 3) && core.state() == entered,
+            "the saved final slot lost its redirect or the new register bank");
+    }
+    const auto return_pc = pushes_status ? request.vector + 1 : short_handler + 5;
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == return_pc &&
+              core.registers().mode1 == interrupt_enable &&
+              core.registers().status_depth == (pushes_status ? 1 : 0) &&
+              core.registers().pc_stack_pointer == 1 && core.registers().imaskp == imask,
+          "the MODE1 load did not retire before RTI with the service frame intact");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(1), 1, 5) && core.registers().pc == foreground &&
+              core.registers().mode1 == (pushes_status ? service_mode : interrupt_enable) &&
+              core.registers().imaskp == 0 && core.registers().status_depth == 0 &&
+              core.registers().pc_stack_pointer == 0 &&
+              core.state().instruction_set == sharc::InstructionSet::visa,
+          "RTI lost the Decode hold, saved mode or short-word continuation");
+    const auto returned = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(1), 1, 5) && core.state() == returned,
+          "the snapshot lost the pending mode effect during interrupt return");
+    const auto bank = pushes_status ? 1U : 0U;
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pe[0].data[bank][3] == resumed_word &&
+              core.registers().pe[0].data[bank ^ 1U][3] == 0,
+          "the interrupted program resumed with the wrong register bank");
+  }
+}
+
 void visa_code_alias() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120180;
@@ -2776,6 +2883,7 @@ int main() {
     mode_register_moves();
     mode_memory_loads();
     visa_interrupt_return();
+    mode_load_before_interrupt_return();
     visa_code_alias();
   });
 }

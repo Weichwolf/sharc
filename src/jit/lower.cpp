@@ -539,22 +539,6 @@ bool writes_mode(const Instruction &op) {
   return writes_mode_bits(op) || writes_mode_value(op) || loads_mode_from_memory(op);
 }
 
-std::uint32_t mode_write_successor_mask(const Instruction &op) {
-  if (op.type == nop_type || writes_mode_bits(op) || writes_mode_value(op)) {
-    return supported_mode_data_bits;
-  }
-  // Literal register writes do not use ALU saturation, but can depend on
-  // other MODE1 bits that select banks or processing elements.
-  if (op.type == immediate_move_type) { return saturation_mode; }
-  constexpr auto compatible_without_simd = supported_mode_data_bits & ~simd_mode;
-  if (op.type == system_bit_type) { return compatible_without_simd; }
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return 0; }
-  const auto move = register_move(op);
-  const bool status_move = !move.swap && user_status(move.destination) &&
-                           (user_status(move.source) || move.source == mode1_ureg);
-  return status_move ? compatible_without_simd : 0;
-}
-
 bool writes_interrupt_bits(const Instruction &op) {
   if (op.type != system_bit_type || tests_system_bits(system_bit_operation(op))) { return false; }
   const auto reg = system_bit_register(op);
@@ -703,6 +687,27 @@ bool delayed(const Instruction &op) {
     return (op.word & compact_delayed_return) != 0;
   }
   return branch(op) && (op.word & delayed_branch) != 0;
+}
+
+std::uint32_t mode_write_successor_mask(const Instruction &op) {
+  if (op.type == nop_type || writes_mode_bits(op) || writes_mode_value(op)) {
+    return supported_mode_data_bits;
+  }
+  // A plain unconditional RTI uses only the saved interrupt frame.
+  if (interrupt_return(op) && !delayed(op) && branch_condition(op) == true_condition &&
+      op.compute.kind == ComputeKind::none) {
+    return supported_mode_data_bits;
+  }
+  // Literal register writes do not use ALU saturation, but can depend on
+  // other MODE1 bits that select banks or processing elements.
+  if (op.type == immediate_move_type) { return saturation_mode; }
+  constexpr auto compatible_without_simd = supported_mode_data_bits & ~simd_mode;
+  if (op.type == system_bit_type) { return compatible_without_simd; }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return 0; }
+  const auto move = register_move(op);
+  const bool status_move = !move.swap && user_status(move.destination) &&
+                           (user_status(move.source) || move.source == mode1_ureg);
+  return status_move ? compatible_without_simd : 0;
 }
 
 std::uint32_t next_pc(const Instruction &op, unsigned words = 1) {
@@ -2181,6 +2186,7 @@ private:
                   llvm::Value *stall,
                   bool partial,
                   llvm::Value *replacement = nullptr);
+  std::optional<std::uint32_t> mode_write_jump_target(const Instruction &op) const;
   void finish_mode_write(Values values, std::uint32_t next, bool partial);
   llvm::Value *updated_mode(const Instruction &op,
                             llvm::Value *previous,
@@ -2618,6 +2624,20 @@ llvm::Value *Lowering::control_effect_deadline(const Values &values, llvm::Value
                             builder_.CreateAdd(stall, builder_.getInt64(control_effect_cycles)));
 }
 
+std::optional<std::uint32_t> Lowering::mode_write_jump_target(const Instruction &op) const {
+  if (!writes_mode(op)) { return {}; }
+  const auto last = delay_ends_.find(op.address);
+  if (last == delay_ends_.end()) { return {}; }
+  const auto &jump = *last->second;
+  if (jump.type != direct_branch_type || !jump_instruction(jump) || loop_abort(jump) ||
+      branch_condition(jump) != true_condition || jump_refills_.contains(jump.address)) {
+    return {};
+  }
+  const auto target = branch_target(jump);
+  if (!addresses_.contains(target)) { return {}; }
+  return target;
+}
+
 void Lowering::write_mode(const Values &values,
                           const Instruction &op,
                           llvm::Value *stall,
@@ -2638,20 +2658,28 @@ void Lowering::write_mode(const Values &values,
   if ((write_mask & supported_mode_data_bits) != 0) {
     auto *changed = builder_.CreateAnd(builder_.CreateXor(previous, updated),
                                        builder_.getInt32(supported_mode_data_bits));
-    auto *allowed = builder_.CreateIsNull(changed);
+    llvm::Value *qualified = builder_.getFalse();
+    auto *pending = load(64, delayed_target_slot);
     const auto next = addresses_.find(next_pc(op));
     if (next != addresses_.end()) {
       // The already decoded successor must be independent of the older mode.
       const auto &successor = instructions_[next->second];
       const auto compatible = mode_write_successor_mask(successor);
       if (compatible != 0) {
-        auto *ordinary = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
-                                            builder_.CreateIsNull(load(64, delayed_target_slot)));
         auto *sensitive_change = builder_.CreateAnd(changed, builder_.getInt32(~compatible));
-        ordinary = builder_.CreateAnd(ordinary, builder_.CreateIsNull(sensitive_change));
-        allowed = builder_.CreateOr(allowed, ordinary);
+        qualified = builder_.CreateAnd(builder_.CreateIsNull(pending),
+                                       builder_.CreateIsNull(sensitive_change));
       }
     }
+    if (const auto target = mode_write_jump_target(op)) {
+      constexpr auto mask = before_first_delay_slot | before_second_delay_slot | maximum_pc;
+      auto *position = builder_.CreateAnd(pending, builder_.getInt64(mask));
+      auto *expected = builder_.getInt64(before_second_delay_slot | *target);
+      qualified = builder_.CreateOr(qualified, builder_.CreateICmpEQ(position, expected));
+    }
+    auto *loop_free = builder_.CreateIsNull(load(8, loop_address_depth_slot));
+    auto *allowed =
+        builder_.CreateOr(builder_.CreateIsNull(changed), builder_.CreateAnd(loop_free, qualified));
     instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
   }
   store(previous, previous_interrupt_mode_slot);
@@ -5948,7 +5976,13 @@ void Lowering::delayed_slot(const Values &values,
                        next_fetch,
                        {.clock = 3, .clocks_retired = 4, .status = retired[status_value]});
     }
-    redirect(retired, *origin->second, target, partial);
+    const auto destination = mode_write_jump_target(op);
+    if (destination && (unit_.mask & supported_mode_data_bits) != 0) {
+      // The refill clock after the last slot also ages its MODE1 write.
+      finish_mode_write(retired, *destination, partial);
+    } else {
+      redirect(retired, *origin->second, target, partial);
+    }
   }
   builder_.SetInsertPoint(ordinary);
 }
