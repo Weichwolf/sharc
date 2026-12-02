@@ -73,9 +73,16 @@ on the source, including its old store operand and a false predicate. Type 1a
 dual-bus moves and Type 4a immediate-offset packets also reuse the classic
 lowering. An installed fixture checks three-parcel advances, both buses, load
 priority over compute, the old store operand and negative postmodification.
+The two-parcel Type 1b and Type 3b forms use the same transfer fields with the
+no-compute marker. Installed fixtures check both buses, predicated indexed
+access and preservation of ASTAT across a parallel transfer without compute.
 Type 4b uses the same signed six-bit offset, predicate and DAG writeback as
 Type 4a. Installed images exercise a predicated premodified DM read and a
-postmodified PM write at two-parcel boundaries. Type 17b extends
+postmodified PM write at two-parcel boundaries. Type 15a and two-parcel Type
+15b share indexed UREG transfers without index writeback. Type 15b uses the
+signed `imm7visa` range documented for the legacy form in the SHARC+ reference.
+Installed fixtures check both signed bounds, normal SIMD reads, a forced long
+pair, a full-width offset and exact same-DAG refusal. Type 17b extends
 its signed 16-bit immediate to the 32-bit register input, following the
 legacy `imm16visa` range in the SHARC+ programming
 reference. The compact register fixture verifies two-parcel PC advances,

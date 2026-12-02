@@ -1183,9 +1183,11 @@ bool visa_compact_flow(const Instruction &op) {
 
 bool visa_classic_lowering(const Instruction &op) {
   if (op.type == conditional_compute_type) { return true; }
+  if (op.type == memory_move_type) { return true; }
   if (op.bits == wide_instruction_bits) {
     return op.type == immediate_move_type || op.type == register_move_type ||
-           op.type == immediate_offset_memory_type;
+           op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
+           op.type == parallel_memory_type;
   }
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type) { return !delayed(op) && (op.word & loop_reentry) == 0; }
