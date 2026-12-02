@@ -1168,6 +1168,61 @@ void visa_control_flow() {
         "grouped VISA execution changed the mixed-width result");
 }
 
+void visa_loop_reentry_return() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t routine = 0x120820;
+  constexpr auto continuation = base + 3;
+  constexpr auto endpoint = base + 5;
+  constexpr std::uint32_t call_tag = 1U << 24;
+  constexpr std::uint32_t sequencer_tag = 1U << 25;
+  constexpr std::uint64_t do_twice = 0x0c0002000005;
+  constexpr std::uint64_t call = 0x06be00000000;
+  constexpr std::uint64_t rts_lr = 0x0abf00000000;
+  constexpr std::uint64_t raw_one = 1U << 8;
+  fixture::Program program(std::array{do_twice,
+                                      fixture::add(4, 4, 1),
+                                      call | routine,
+                                      std::uint64_t{},
+                                      std::uint64_t{},
+                                      fixture::add(0, 0, 1),
+                                      idle});
+  sharc::CodeSpan callee;
+  fixture::append(callee, fixture::add(3, 3, 1));
+  fixture::append(callee, rts_lr, fixture::Width::short_word);
+  add_visa_code(program, routine, callee.parcels);
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  sharc::Core core(program.memory());
+  sharc::Registers initial;
+  initial.pc = base;
+  initial.pe[0].data[0][1] = raw_one;
+  fixture::install(core, image, initial);
+  constexpr unsigned first_call = 3;
+  check(core.run(first_call).progress.instructions == first_call &&
+            core.state().instruction_set == sharc::InstructionSet::visa &&
+            core.registers().pc == routine &&
+            core.registers().pc_stack[1] == (call_tag | continuation),
+        "classic DO did not enter its compact-return VISA callee");
+  const auto pending = core.save();
+  check(core.run(2).progress.instructions == 2 && core.registers().pc == continuation &&
+            core.state().instruction_set == sharc::InstructionSet::isa &&
+            core.registers().loop_counter_stack[0] == 1,
+        "compact RTS (LR) lost the previously sampled classic loop count");
+  check(core.run(5).progress.instructions == 5 && core.registers().pc == routine &&
+            core.registers().pc_stack[0] == (sequencer_tag | call_tag | continuation),
+        "steady classic DO did not pass its termination tag to the compact return");
+  check(core.run(5).progress.instructions == 5 && core.registers().pc == endpoint + 1 &&
+            core.registers().pc_stack_pointer == 0 && core.registers().loop_address_depth == 0 &&
+            core.registers().loop_counter_depth == 0 &&
+            core.registers().pe[0].data[0][0] == 2 * raw_one &&
+            core.registers().pe[0].data[0][3] == 2 * raw_one &&
+            core.registers().pe[0].data[0][4] == 2 * raw_one,
+        "compact RTS (LR) repeated or skipped a classic iteration or its callee");
+  const auto completed = core.state();
+  core.restore(pending);
+  check(core.run(12).progress.instructions == 12 && core.state() == completed,
+        "compact RTS (LR) replay lost classic loop continuation state");
+}
+
 void visa_delayed_indirect_call() {
   constexpr std::uint32_t caller = 0x120140;
   constexpr std::uint32_t target = 0x120211;
@@ -2099,6 +2154,68 @@ void mode_lane_and_load_writes() {
   }
 }
 
+void mode_alu_saturation_write() {
+  constexpr std::uint32_t alusat = 1U << 13;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint64_t set_saturation = 0x140200000000 | alusat;
+  constexpr std::uint64_t clear_saturation = 0x142200000000 | alusat;
+  constexpr std::uint64_t positive_limit = 0x7fffffff00;
+  constexpr std::uint64_t negative_limit = 0x8000000000;
+  constexpr std::uint64_t one = 0x100;
+  constexpr std::uint64_t minus_one = 0xffffffff00;
+  constexpr std::uint32_t short_base = 0x120500;
+  constexpr std::uint32_t marker = 0x5391;
+  const std::array instructions{set_saturation,
+                                fixture::immediate(3, marker),
+                                fixture::add(4, 0, 1),
+                                clear_saturation,
+                                std::uint64_t{},
+                                fixture::add(5, 0, 1)};
+  fixture::Program program(instructions);
+  sharc::CodeSpan short_code;
+  for (const auto word : instructions) { fixture::append(short_code, word); }
+  add_visa_code(program, short_base, short_code.parcels);
+  program.code.variants.front().entries.push_back(short_base);
+
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{simd, simd | alusat}});
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      const bool visa = set == sharc::InstructionSet::visa;
+      const auto start = visa ? short_base : fixture::code_address;
+      const unsigned stride = visa ? 3 : 1;
+      sharc::Core core(program.memory(), mode);
+      core.reset(start, set);
+      auto registers = core.registers();
+      registers.mode1 = simd;
+      registers.pe[0].data[0][0] = positive_limit;
+      registers.pe[0].data[0][1] = one;
+      registers.pe[1].data[0][0] = negative_limit;
+      registers.pe[1].data[0][1] = minus_one;
+      fixture::install(core, image, registers);
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == start + stride &&
+                core.registers().mode1 == (simd | alusat),
+            "ALUSAT bit write did not retire before its literal-register successor");
+      const auto pending = core.save();
+      check(fixture::completed(core.run(2), 2, 3) &&
+                core.registers().pe[0].data[0][3] == (marker << 8) &&
+                core.registers().pe[0].data[0][4] == positive_limit &&
+                core.registers().pe[1].data[0][4] == negative_limit,
+            "ALUSAT did not saturate the next positive and negative ALU overflows");
+      check(fixture::completed(core.run(3), 3, 4) && core.registers().mode1 == simd &&
+                core.registers().pc == start + stride * instructions.size() &&
+                core.registers().pe[0].data[0][5] == negative_limit &&
+                core.registers().pe[1].data[0][5] == positive_limit,
+            "cleared ALUSAT did not restore integer wrapping on both lanes");
+      const auto complete = core.state();
+      core.restore(pending);
+      check(fixture::completed(core.run(5), 5, 7) && core.state() == complete,
+            "ALUSAT write changed its pending timing or arithmetic after restore");
+    }
+  }
+}
+
 void mode_simd_successor_guard() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint64_t set_simd = 0x140200000000 | (1U << 21);
@@ -2328,6 +2445,7 @@ int main() {
     cache_invalidation();
     cache_rejects_program_follower();
     visa_control_flow();
+    visa_loop_reentry_return();
     visa_delayed_indirect_call();
     visa_relative_jump();
     visa_nested_counted_loops();
@@ -2343,6 +2461,7 @@ int main() {
     visa_short_dm_transfer();
     mode_data_write();
     mode_lane_and_load_writes();
+    mode_alu_saturation_write();
     mode_simd_successor_guard();
     mode_register_moves();
     mode_memory_loads();

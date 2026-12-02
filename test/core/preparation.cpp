@@ -115,6 +115,7 @@ void formats() {
                              Format{.word = 0x083e003f0000, .type = 9, .bits = 32},
                              Format{.word = 0x0a3e00001123, .type = 11, .bits = 48},
                              Format{.word = 0x0abe00000000, .type = 11, .bits = 16},
+                             Format{.word = 0x0abf00000000, .type = 11, .bits = 16},
                              Format{.word = 0x0c0004000003, .type = 12, .bits = 48},
                              Format{.word = 0x0e0000000003, .type = 13, .bits = 48},
                              Format{.word = 0x100000004321, .type = 14, .bits = 48},
@@ -203,6 +204,16 @@ void compact_delayed_branch_encoding() {
             missing.address == fixture::code_address && missing.instruction_bits == wide_width &&
             missing.instruction == delayed_branch,
         "a missing VISA delay slot did not report the original branch");
+}
+
+void compact_interrupt_return_encoding() {
+  constexpr std::uint64_t rti_with_lr = 0x0bbf00000000;
+  constexpr auto width = fixture::Width::short_word;
+  const auto fault = refusal(fixture::image(InstructionSet::visa, rti_with_lr, width));
+  check(fault.reason == FaultReason::unsupported_instruction && fault.instruction == rti_with_lr &&
+            fault.instruction_bits == static_cast<unsigned>(width) &&
+            fault.address == fixture::code_address,
+        "compact RTI incorrectly accepted the subroutine loop-reentry modifier");
 }
 
 void mixed_instruction_set_loop_encoding() {
@@ -513,6 +524,7 @@ int main() {
   return fixture::run_test([] {
     formats();
     compact_delayed_branch_encoding();
+    compact_interrupt_return_encoding();
     mixed_instruction_set_loop_encoding();
     register_modify_encoding();
     dag_transfer_encoding();
