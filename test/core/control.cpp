@@ -1167,6 +1167,92 @@ void visa_control_flow() {
         "grouped VISA execution changed the mixed-width result");
 }
 
+void visa_nested_counted_loops() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120600;
+  constexpr unsigned parcels = 3;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint64_t do_outer = 0x0c000300001b; // Three turns, nine words.
+  constexpr std::uint64_t do_inner = 0x0d0900000012; // Count from R9, six words.
+  constexpr auto add_inner = fixture::add(2, 2, 3);
+  constexpr auto add_outer = fixture::add(4, 4, 3);
+  constexpr std::uint64_t raw_unit = 1U << 8;
+  constexpr std::uint32_t counted_frame = 0xef000000;
+  constexpr auto outer_head = visa + parcels;
+  constexpr auto outer_end = visa + (9 * parcels);
+  constexpr auto inner_head = outer_head + parcels;
+  constexpr auto inner_end = visa + (7 * parcels);
+  sharc::CodeSpan body;
+  for (const auto word : std::array{do_outer,
+                                    do_inner,
+                                    add_inner,
+                                    add_inner,
+                                    add_inner,
+                                    add_inner,
+                                    add_inner,
+                                    add_inner,
+                                    add_outer,
+                                    add_outer,
+                                    std::uint64_t{0}}) {
+    fixture::append(body, word);
+  }
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, body.parcels);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native =
+        sharc::Core::compile(program.code, {.mode = mode, .callbacks = {}, .mode1_context = 0});
+    sharc::Core core(program.memory(), mode);
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.pe[0].data[0][3] = raw_unit;
+    initial.pe[0].data[0][9] = 2 * raw_unit;
+    fixture::install(core, native, initial);
+    const auto start = core.save();
+    check(fixture::completed(core.run(3), 3, 6) && core.registers().pc == inner_head &&
+              core.registers().pc_stack[0] == outer_head &&
+              core.registers().pc_stack[1] == inner_head &&
+              core.registers().loop_address_stack[0] == (counted_frame | outer_end) &&
+              core.registers().loop_address_stack[1] == (counted_frame | inner_end) &&
+              core.registers().loop_counter_stack[0] == 3 &&
+              core.registers().loop_counter_stack[1] == 2,
+          "VISA nested DO lost its PC units, immediate count or register count");
+    check(fixture::completed(core.run_until(8), 2, 2) &&
+              core.registers().pc == inner_head + 2 * parcels &&
+              core.registers().faddr == inner_head &&
+              core.registers().daddr == inner_head + 4 * parcels &&
+              core.registers().loop_counter_stack[1] == 1,
+          "VISA inner DO did not sample at the fifth-to-last instruction");
+    const auto pending_inner = core.save();
+    check(
+        fixture::completed(core.run(6), 6, 6) && core.registers().pc == inner_head + 2 * parcels &&
+            core.registers().loop_address_depth == 1 && core.registers().loop_counter_stack[0] == 3,
+        "VISA inner DO changed its parent's counter before the final tail");
+    check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == inner_end - parcels &&
+              core.registers().faddr == outer_head && core.registers().loop_counter_stack[0] == 2,
+          "VISA outer DO did not sample while its final child tail drained");
+    constexpr unsigned final_instructions = 47;
+    constexpr unsigned final_cycles = 50;
+    constexpr unsigned remaining = 34;
+    constexpr unsigned inner_additions = 36;
+    check(fixture::completed(core.run(remaining), remaining, remaining) &&
+              core.state().progress == sharc::Progress{.instructions = final_instructions,
+                                                       .base_cycles = final_cycles} &&
+              core.registers().pc == outer_end + parcels &&
+              core.registers().loop_address_depth == 0 && core.registers().pc_stack_pointer == 0 &&
+              core.registers().pe[0].data[0][2] == inner_additions * raw_unit &&
+              core.registers().pe[0].data[0][4] == 6 * raw_unit,
+          "VISA nested DO did not run the expected number of inner and outer turns");
+    const auto completed = core.state();
+    core.restore(pending_inner);
+    check(!core.run_until(final_cycles).has_fault && core.state() == completed,
+          "VISA snapshot lost a sampled nested backedge");
+    core.restore(start);
+    check(fixture::completed(core.run(final_instructions), final_instructions, final_cycles) &&
+              core.state() == completed,
+          "VISA nested DO changed across grants");
+  }
+}
+
 void visa_compact_register_moves() {
   constexpr std::uint32_t visa = 0x120200;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -1450,6 +1536,66 @@ void visa_register_offset_memory() {
   }
 }
 
+void visa_parallel_memory_packets() {
+  constexpr std::uint32_t visa = 0x120470;
+  constexpr std::uint32_t dm = 0x90400;
+  constexpr std::uint32_t pm = 0x90600;
+  constexpr unsigned storage = 11;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint64_t raw_loaded = 0x1234567800;
+  constexpr std::uint64_t raw_previous = 8U << 8;
+  constexpr std::uint64_t raw_addend = 5U << 8;
+  constexpr std::array<std::uint16_t, 6> parcels{
+      0x286d,
+      0x5300,
+      0x1663, // R6 = R6 + R3, R6 = DM(I4,M1), PM(I13,M10) = R6.
+      0x68ff,
+      0xf300,
+      0x1563 // R5 = R6 + R3, DM(I4,-2) = R6.
+  };
+  constexpr auto bytes_per_word = sizeof(std::uint32_t);
+  constexpr std::array<std::byte, bytes_per_word> loaded{
+      std::byte{0x78}, std::byte{0x56}, std::byte{0x34}, std::byte{0x12}};
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, parcels);
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(dm, 2, storage));
+  auto program_data = fixture::normal_region(pm, 1, storage);
+  program_data.space = sharc::MemorySpace::program;
+  program_data.byte_offset = 2 * bytes_per_word;
+  regions.push_back(program_data);
+  for (const auto mode : fixture::numeric_modes) {
+    std::array<std::byte, 3 * bytes_per_word> ram{};
+    std::ranges::copy(loaded, ram.begin());
+    const auto native =
+        sharc::Core::compile(program.code, {.mode = mode, .callbacks = {}, .mode1_context = 0});
+    sharc::Core core(program.memory(storage, ram), mode);
+    sharc::Registers initial;
+    initial.pc = fixture::code_address;
+    initial.dag[0][4].index = dm;
+    initial.dag[0][1].modifier = 1;
+    initial.dag[0][13].index = pm;
+    initial.dag[0][10].modifier = 2;
+    initial.pe[0].data[0][6] = raw_previous;
+    initial.pe[0].data[0][3] = raw_addend;
+    fixture::install(core, native, initial);
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+          "failed to enter the full-width VISA memory fixture");
+    constexpr std::array<std::byte, bytes_per_word> stored_old{std::byte{8}};
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3 &&
+              std::ranges::equal(std::span(ram).last(bytes_per_word), stored_old) &&
+              core.registers().pe[0].data[0][6] == raw_loaded &&
+              core.registers().dag[0][4].index == dm + 1 &&
+              core.registers().dag[0][13].index == pm + 2,
+          "VISA Type 1a lost a bus, the old store operand or the load's writeback priority");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 6 &&
+              std::ranges::equal(std::span(ram).subspan(bytes_per_word, bytes_per_word), loaded) &&
+              core.registers().pe[0].data[0][5] == raw_loaded + raw_addend &&
+              core.registers().dag[0][4].index == dm - 1,
+          "VISA Type 4a lost parallel compute, a memory operand or its signed postmodify");
+  }
+}
+
 void mode_data_write() {
   constexpr std::uint32_t circular = 1U << 24;
   constexpr std::uint32_t rounding = 1U << 16;
@@ -1712,12 +1858,14 @@ int main() {
     cache_invalidation();
     cache_rejects_program_follower();
     visa_control_flow();
+    visa_nested_counted_loops();
     visa_compact_register_moves();
     flag_register_moves();
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_offset_memory();
     visa_register_offset_memory();
+    visa_parallel_memory_packets();
     mode_data_write();
     mode_register_moves();
     mode_memory_loads();

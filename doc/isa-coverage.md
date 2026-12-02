@@ -57,18 +57,25 @@ short-word layouts distinct from data layouts. The ISA/VISA control fixture
 branches in both directions, pushes a short-word CALL return address, runs a
 single uncompressed counted body and returns through compact RTS. Mixed-length
 sequential PC, buffered loop state, grouped execution, changed parcel detection
-and code alias refusal have independent expectations. The qualified loop uses
-an immediate count of at least two. Its body occupies three short words.
+and code alias refusal have independent expectations. The single-instruction
+loop uses an immediate count of at least two and a three-parcel body. Sequential
+counted loops of at least five uncompressed instructions accept immediate and register
+counts and can nest. The installed fixture checks early counter samples, the
+parent counter while the child drains, short-word Fetch1 and Decode addresses,
+both loop stacks, and exact-bound and snapshot replay.
 
 Uncompressed VISA direct ordinary flow, absolute memory, immediate register
 moves, system bit operations and NOP reuse the classic lowering. Type 5b
 uses the classic conditional register transfer with the compressed no-compute
 tag. Uncompressed Type 3a uses the classic register-offset transfer path.
 An installed fixture verifies a postmodified DM store with parallel compute
-on the source, including its old store operand and a false predicate.
-Type 4b uses the same signed six-bit offset, predicate and DAG writeback
-as Type 4a transfers. Installed images exercise a predicated premodified DM
-read and a postmodified PM write at two-parcel boundaries. Type 17b extends
+on the source, including its old store operand and a false predicate. Type 1a
+dual-bus moves and Type 4a immediate-offset packets also reuse the classic
+lowering. An installed fixture checks three-parcel advances, both buses, load
+priority over compute, the old store operand and negative postmodification.
+Type 4b uses the same signed six-bit offset, predicate and DAG writeback as
+Type 4a. Installed images exercise a predicated premodified DM read and a
+postmodified PM write at two-parcel boundaries. Type 17b extends
 its signed 16-bit immediate to the 32-bit register input, following the
 legacy `imm16visa` range in the SHARC+ programming
 reference. The compact register fixture verifies two-parcel PC advances,
