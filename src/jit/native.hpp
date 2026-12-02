@@ -148,6 +148,8 @@ inline constexpr std::uint64_t short_addresses_live = 1ULL << 48;
 inline constexpr std::uint32_t before_first_delay_slot = 1U << 25;
 inline constexpr std::uint32_t before_second_delay_slot = 1U << 24;
 inline constexpr std::uint32_t delayed_fetch_live = 1U << 26;
+// The upper word carries the suppressed fallthrough PC before the first VISA slot.
+inline constexpr std::uint32_t delayed_visa_resume_live = 1U << 27;
 inline constexpr unsigned delayed_fetch_shift = 32;
 inline constexpr std::uint32_t reverse8_mode = 1U << 0;
 inline constexpr std::uint32_t reverse0_mode = 1U << 1;
