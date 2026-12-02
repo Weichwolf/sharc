@@ -668,7 +668,8 @@ struct Core::Impl {
         state.fault = result.fault;
         break;
       case detail::NativeExit::unsupported_flag_write:
-        result = encoded_failure(control, "FLAGS level write requires an output pin");
+        result =
+            encoded_failure(control, "FLAGS level write requires an unchanged output selection");
         break;
       case detail::NativeExit::unsupported_mode_write:
         result = encoded_failure(
