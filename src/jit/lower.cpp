@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/BinaryFormat/Dwarf.h>
@@ -725,6 +726,7 @@ struct LoopShape {
   std::uint32_t start{}, end{};
   unsigned length{}, term{};
   unsigned address_units{1};
+  std::optional<std::uint32_t> fetch_sample;
   bool has_reentry{};
   bool has_tail_abort{};
   bool suspends_enclosing_tail{};
@@ -747,6 +749,16 @@ struct LoopShape {
     return (end - words * address_units) & maximum_pc;
   }
 
+  [[nodiscard]] std::uint32_t fetch_pc() const {
+    return fetch_sample.value_or(before_end(loop_fetch_distance));
+  }
+
+  [[nodiscard]] bool can_read_count(std::uint32_t pc) const {
+    const auto sample = fetch_pc();
+    return pc == start || short_body() ||
+           ((pc - sample) & maximum_pc) <= ((end - sample) & maximum_pc);
+  }
+
   [[nodiscard]] std::uint32_t condition_pc() const {
     if (length == 1 || length == 2) { return end; }
     return before_end(loop_decode_distance);
@@ -755,7 +767,7 @@ struct LoopShape {
   [[nodiscard]] unsigned short_condition_tail() const { return length == 1 ? 3U : length; }
 
   [[nodiscard]] bool contains(std::uint32_t pc) const {
-    return ((pc - start) & maximum_pc) < length * address_units;
+    return ((pc - start) & maximum_pc) < ((end - start) & maximum_pc) + address_units;
   }
 
   [[nodiscard]] unsigned short_threshold() const {
@@ -799,9 +811,7 @@ std::uint64_t loop_return_payload(std::uint32_t call_pc, const LoopShape &shape)
     return return_enclosing_tail | ((call_pc + 1) & maximum_pc);
   }
   const auto address = (std::uint64_t{shape.end} << loop_refill_end_shift) | shape.start;
-  if (call_pc == ((shape.end - loop_fetch_distance) & maximum_pc)) {
-    return address | return_loop_fetch;
-  }
+  if (call_pc == shape.fetch_pc()) { return address | return_loop_fetch; }
   if (shape.arithmetic() && call_pc == shape.condition_pc()) {
     return address | return_loop_condition;
   }
@@ -870,7 +880,15 @@ LoopShape loop_shape(const Instruction &op) {
           .end = (op.address + displacement) & maximum_pc,
           .length = displacement / units,
           .term = op.type == counted_loop_type ? loop_counter_expired : branch_condition(op),
-          .address_units = units};
+          .address_units = units,
+          .fetch_sample = std::nullopt};
+}
+
+LoopShape planned_loop_shape(const Instruction &op, const LoopMap &shapes) {
+  const auto shape = loop_shape(op);
+  if (shape.deferred()) { return shape; }
+  const auto known = shapes.find(shape.end);
+  return known != shapes.end() ? known->second : shape;
 }
 
 bool register_count(const Instruction &op) {
@@ -922,7 +940,8 @@ bool reads_emuclk(const Instruction &op) {
 
 void validate_loop(const Instruction &op, std::string_view identity) {
   const auto shape = loop_shape(op);
-  if (shape.length == 0 || (shape.deferred() && shape.counted())) {
+  const auto displacement = static_cast<std::uint32_t>(op.word) & maximum_pc;
+  if (shape.length == 0 || (displacement > (maximum_pc >> 1) && shape.counted())) {
     reject(op, identity, FaultReason::invalid_encoding, "DO endpoint must follow the setup");
   }
   if (register_count(op)) {
@@ -1217,16 +1236,10 @@ bool visa_classic_lowering(const Instruction &op) {
   }
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type) { return !delayed(op) && !return_reenters_loop(op); }
-  if (op.type == counted_loop_type) {
-    const auto shape = loop_shape(op);
-    const auto displacement = static_cast<std::uint32_t>(op.word) & maximum_pc;
-    if (displacement > (maximum_pc >> 1) || displacement % shape.address_units != 0) {
-      return false;
-    }
-    const auto count = static_cast<std::uint16_t>(op.word >> immediate_count_shift);
-    return !shape.short_body() || (shape.length == 1 && !register_count(op) && count >= 2);
-  }
+  if (op.type == counted_loop_type) { return true; }
   return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
+         (op.type == computed_branch_type && call_branch_instruction(op) && !delayed(op) &&
+          op.compute.kind == ComputeKind::none) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_move_type || op.type == register_modify_type ||
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
@@ -5039,11 +5052,9 @@ Lowering::loop_call_address(Values &values, const Instruction &op, const LoopSha
   const auto sample_payload = loop_return_payload(op.address, shape);
   llvm::Value *exited = builder_.getFalse();
   // PCSTK bit 25 is set when the sample exits while CALL is in Address.
-  const auto sample =
-      shape.counted() ? (shape.end - loop_fetch_distance) & maximum_pc : shape.condition_pc();
-  if (shape.term != true_condition && op.address == ((sample + 1) & maximum_pc)) {
-    exited = terminating;
-  }
+  const auto previous = shape.counted() ? shape.before_end(loop_fetch_distance - 1)
+                                        : (shape.condition_pc() + 1) & maximum_pc;
+  if (shape.term != true_condition && op.address == previous) { exited = terminating; }
   if (shape.suspends_enclosing_tail) {
     exited = builder_.CreateOr(exited, parent_exit_before_call(shape, op.address));
     in_loop = builder_.CreateOr(in_loop, enclosing_call_live(values, shape, op.address));
@@ -5960,9 +5971,9 @@ void Lowering::plan_hardware_loops(const LoopMap &shapes) {
       loop_address_edits_.insert(op.address);
     }
   }
-  const auto sample_site = [this](std::uint32_t pc, unsigned units) {
+  const auto sample_site = [this](std::uint32_t pc, std::uint32_t successor) {
     // An explicitly prepared return entry may exclude the preceding CALL.
-    return addresses_.contains(pc) || addresses_.contains((pc + units) & maximum_pc);
+    return addresses_.contains(pc) || addresses_.contains(successor);
   };
   for (const auto &[end, shape] : shapes) {
     if (shape.short_body()) {
@@ -5970,10 +5981,12 @@ void Lowering::plan_hardware_loops(const LoopMap &shapes) {
       continue;
     }
     if (addresses_.contains(end)) { hardware_ends_.emplace(end, shape); }
-    const auto fetch = shape.before_end(loop_fetch_distance);
-    if (sample_site(fetch, shape.address_units)) { loop_fetches_.emplace(fetch, shape); }
+    const auto fetch = shape.fetch_pc();
+    if (sample_site(fetch, shape.before_end(loop_fetch_distance - 1))) {
+      loop_fetches_.emplace(fetch, shape);
+    }
     const auto test = shape.condition_pc();
-    if (shape.arithmetic() && sample_site(test, shape.address_units)) {
+    if (shape.arithmetic() && sample_site(test, (test + shape.address_units) & maximum_pc)) {
       loop_tests_.emplace(test, shape);
     }
   }
@@ -6043,7 +6056,7 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   auto *counter_depth =
       builder_.CreateZExt(load(8, loop_counter_depth_slot), builder_.getInt32Ty());
   auto *pc_depth = values[pc_stack_depth_value];
-  const auto shape = loop_shape(op);
+  const auto shape = planned_loop_shape(op, loop_shapes_);
   auto *room = builder_.CreateAnd(
       builder_.CreateICmpULT(depth, builder_.getInt32(loop_stack_capacity)),
       builder_.CreateICmpULT(pc_depth, builder_.getInt32(Registers::pc_stack_capacity)));
@@ -8388,7 +8401,7 @@ void validate_nested_loop(const InstructionMap &code,
                           const Instruction &op,
                           unsigned remaining,
                           std::string_view identity) {
-  const auto child = loop_shape(op);
+  const auto child = planned_loop_shape(op, plan.shapes);
   if (child.length >= remaining) {
     reject(op, identity, FaultReason::invalid_encoding, "nested DO crosses or shares its endpoint");
   }
@@ -8428,19 +8441,68 @@ void validate_loop_counter_sample(const Instruction &op,
   }
 }
 
-void validate_loop_word(const Instruction &setup,
-                        const Instruction &body,
-                        std::string_view identity) {
+const Instruction &loop_body_word(const InstructionMap &code,
+                                  const Instruction &setup,
+                                  std::uint32_t pc,
+                                  std::string_view identity) {
+  const auto assigned = code.find(pc);
+  if (assigned == code.end()) {
+    reject(setup, identity, FaultReason::undeclared_entry, "DO body has an undeclared word");
+  }
+  const auto &body = *assigned->second;
   if (body.instruction_set != setup.instruction_set) {
     reject(body, identity, FaultReason::invalid_encoding, "instruction set changes in a DO body");
   }
-  if (setup.instruction_set == InstructionSet::visa &&
-      (body.bits != full_instruction_bits || branch(body) ||
-       (loop_setup(body) && loop_shape(body).short_body()))) {
-    reject(body,
-           identity,
-           FaultReason::unsupported_instruction,
-           "VISA DO requires a sequential uncompressed body and long nested loops");
+  return body;
+}
+
+void measure_visa_loop(const InstructionMap &code,
+                       const Instruction &setup,
+                       LoopShape &shape,
+                       std::string_view identity) {
+  // The endpoint displacement is in parcels. Fetch1 samples the endpoint
+  // while the fifth-to-last instruction executes, even if that word is short.
+  std::array<std::uint32_t, loop_fetch_distance + 1> tail{};
+  const auto last = (shape.end - shape.start) & maximum_pc;
+  shape.length = 0;
+  auto pc = shape.start;
+  for (;;) {
+    const auto &body = loop_body_word(code, setup, pc, identity);
+    tail[shape.length % tail.size()] = pc;
+    ++shape.length;
+    if (pc == shape.end) { break; }
+    pc = next_pc(body);
+    if (((pc - shape.start) & maximum_pc) > last) {
+      reject(
+          setup, identity, FaultReason::invalid_encoding, "DO endpoint is inside an instruction");
+    }
+  }
+  if (shape.length >= tail.size()) { shape.fetch_sample = tail[shape.length % tail.size()]; }
+  const auto count = static_cast<std::uint16_t>(setup.word >> immediate_count_shift);
+  if (shape.short_body() && (shape.length != 1 || register_count(setup) || count < 2)) {
+    reject(setup, identity, FaultReason::unsupported_instruction, "short VISA DO is unqualified");
+  }
+}
+
+void validate_visa_loop_word(const Instruction &body,
+                             const LoopShape &shape,
+                             unsigned remaining,
+                             const LoopPlan &plan,
+                             std::string_view identity) {
+  if (remaining < loop_fetch_distance && body.bits != full_instruction_bits) {
+    reject(
+        body, identity, FaultReason::invalid_encoding, "compressed instruction in a VISA DO tail");
+  }
+  if (loop_setup(body) && planned_loop_shape(body, plan.shapes).short_body()) {
+    reject(body, identity, FaultReason::unsupported_instruction, "short nested VISA DO");
+  }
+  if (!branch(body)) { return; }
+  const auto slots = delayed(body) ? delay_slot_count : 0U;
+  const bool before_fetch = remaining > loop_fetch_distance + slots;
+  const bool endpoint_call = !shape.short_body() && remaining == 0 && !delayed(body);
+  if (!call_branch_instruction(body) || (!before_fetch && !endpoint_call)) {
+    reject(
+        body, identity, FaultReason::unsupported_instruction, "branch near the VISA DO endpoint");
   }
 }
 
@@ -8448,19 +8510,17 @@ void validate_loop_body(const InstructionMap &code,
                         const Instruction &setup,
                         LoopPlan &plan,
                         std::string_view identity) {
-  auto shape = loop_shape(setup);
-  if (shape.deferred()) {
-    plan.deferred = true;
-    return;
-  }
+  const auto encoded = loop_shape(setup);
+  if (encoded.deferred()) { return; }
+  auto &shape = plan.shapes.at(encoded.end);
+  auto pc = shape.start;
   for (unsigned offset = 1; offset <= shape.length; ++offset) {
-    const auto assigned = code.find(next_pc(setup, offset));
-    if (assigned == code.end()) {
-      reject(setup, identity, FaultReason::undeclared_entry, "DO body has an undeclared word");
-    }
-    const auto &op = *assigned->second;
-    validate_loop_word(setup, op, identity);
+    const auto &op = loop_body_word(code, setup, pc, identity);
+    pc = next_pc(op);
     const auto remaining = shape.length - offset;
+    if (setup.instruction_set == InstructionSet::visa) {
+      validate_visa_loop_word(op, shape, remaining, plan, identity);
+    }
     validate_loop_counter_sample(op, shape, remaining, identity);
     if (!shape.short_body() && jump_instruction(op) &&
         (indirect_branch(op) ||
@@ -8479,12 +8539,6 @@ void validate_loop_body(const InstructionMap &code,
       if (!in_loop_jump) { validate_loop_call(plan, shape, op, identity); }
     }
     if (loop_setup(op)) { validate_nested_loop(code, plan, shape, op, remaining, identity); }
-  }
-  if (!plan.shapes.emplace(shape.end, shape).second) {
-    reject(setup,
-           identity,
-           FaultReason::invalid_encoding,
-           "multiple DO instructions share an endpoint");
   }
 }
 
@@ -8510,12 +8564,17 @@ void validate_loop_aborts(const InstructionMap &code, LoopPlan &plan, std::strin
   }
 }
 
+bool follows_loop_counter_write(const InstructionMap &code, std::uint32_t pc) {
+  const auto next = code.find(pc);
+  const auto previous = std::prev(next == code.begin() ? code.end() : next);
+  return next_pc(*previous->second) == pc &&
+         loaded_register(*previous->second) == curlcntr_register;
+}
+
 void validate_not_lce(const InstructionMap &code, LoopPlan &plan, std::string_view identity) {
   for (const auto &[pc, op] : code) {
     if (!observes_not_lce(*op)) { continue; }
-    const auto units = fetch_address_units(op->instruction_set);
-    const auto previous = code.find((pc - units) & maximum_pc);
-    if (previous != code.end() && loaded_register(*previous->second) == curlcntr_register) {
+    if (follows_loop_counter_write(code, pc)) {
       reject(*op,
              identity,
              FaultReason::unsupported_instruction,
@@ -8527,9 +8586,7 @@ void validate_not_lce(const InstructionMap &code, LoopPlan &plan, std::string_vi
         owner = &shape;
       }
     }
-    if (owner == nullptr || !owner->counted() ||
-        (pc != owner->start &&
-         ((owner->end - pc) & maximum_pc) > loop_fetch_distance * owner->address_units)) {
+    if (owner == nullptr || !owner->counted() || !owner->can_read_count(pc)) {
       reject(*op,
              identity,
              FaultReason::unsupported_instruction,
@@ -8599,6 +8656,23 @@ void plan_counted_tails(LoopPlan &plan) {
 
 LoopPlan validate_loop_bodies(const InstructionMap &code, std::string_view identity) {
   LoopPlan plan;
+  for (const auto &[pc, word] : code) {
+    if (!loop_setup(*word)) { continue; }
+    auto shape = loop_shape(*word);
+    if (shape.deferred()) {
+      plan.deferred = true;
+      continue;
+    }
+    if (word->instruction_set == InstructionSet::visa) {
+      measure_visa_loop(code, *word, shape, identity);
+    }
+    if (!plan.shapes.emplace(shape.end, shape).second) {
+      reject(*word,
+             identity,
+             FaultReason::invalid_encoding,
+             "multiple DO instructions share an endpoint");
+    }
+  }
   for (const auto &entry : code) {
     const auto &op = *entry.second;
     if (!loop_setup(op)) { continue; }
@@ -8637,6 +8711,7 @@ void add_deferred_loop(const CodeVariant &variant,
                                 .end = end,
                                 .length = 2,
                                 .term = loop->condition,
+                                .fetch_sample = std::nullopt,
                                 .program_store_before_fetch = loop->program_store_before_fetch});
 }
 
@@ -8659,7 +8734,9 @@ std::vector<std::uint32_t> connection_roots(const DelayPlan &delays,
   }
   if (context == EntryContext::loop_handoff) {
     // A suspended call can resume its enclosing loop even from outside the body.
-    for (const auto &item : shapes) { pending.push_back((item.second.start - 1) & maximum_pc); }
+    for (const auto &[end, shape] : shapes) {
+      pending.push_back((shape.start - shape.address_units) & maximum_pc);
+    }
   }
   return pending;
 }
