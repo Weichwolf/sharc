@@ -1344,6 +1344,60 @@ void visa_relative_jump() {
         "compact PC-relative branch did not sign-extend its short-word displacement");
 }
 
+void visa_delayed_direct_call_and_return() {
+  constexpr std::uint32_t caller = 0x120d00;
+  constexpr std::uint32_t callee = 0x120d40;
+  constexpr std::uint32_t continuation = caller + 6;
+  constexpr std::uint32_t call_tag = 1U << 24;
+  constexpr std::uint32_t equal = 1;
+  constexpr std::uint64_t call = 0x068004000000 | callee; // IF EQ CALL (DB).
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t caller_first = 0x0f8102340000;
+  constexpr std::uint64_t caller_marker = 0x0f8503450000;
+  constexpr std::uint16_t first_value = 0x0234;
+  constexpr std::uint16_t slot_value = 0x0345;
+  constexpr std::uint64_t unit = 1U << 8;
+  constexpr std::array<std::uint16_t, 4> target{0x0afe, 0x0001, 0x0f82, slot_value};
+  sharc::CodeSpan code;
+  fixture::append(code, call);
+  fixture::append(code, caller_first, fixture::Width::wide_word);
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, caller_marker, fixture::Width::wide_word);
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.code.variants.front().entries = {caller, callee};
+  add_visa_code(program, caller, code.parcels);
+  add_visa_code(program, callee, target);
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  for (const auto astat : {0U, equal}) {
+    sharc::Core core(program.memory());
+    core.reset(caller, sharc::InstructionSet::visa);
+    auto initial = core.registers();
+    initial.pe[0].astat = astat;
+    fixture::install(core, image, initial);
+    const bool taken = astat == equal;
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == caller + 3 &&
+              core.registers().pc_stack_pointer == static_cast<unsigned>(taken) &&
+              (!taken || core.registers().pc_stack[0] == (call_tag | continuation)),
+          "direct VISA CALL lost its predicate, first slot or tagged continuation");
+    check(fixture::completed(core.run(2), 2, taken ? 3 : 2) &&
+              core.registers().pc == (taken ? callee : continuation) &&
+              core.registers().pe[0].data[0][1] == first_value * unit,
+          "direct VISA CALL did not execute both caller slots in parcel order");
+    if (!taken) { continue; }
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == callee + 1 &&
+              core.registers().pc_stack_pointer == 0 && core.registers().pe[0].data[0][2] == 0,
+          "compact delayed RTS did not select its first slot");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(2), 2, 3) && core.registers().pc == continuation &&
+              core.registers().pe[0].data[0][2] == slot_value * unit,
+          "compact delayed RTS lost the second slot or its return PC");
+    const auto returned = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(2), 2, 3) && core.state() == returned,
+          "compact delayed RTS changed after restoring the issued return");
+  }
+}
+
 void visa_nested_counted_loops() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120600;
@@ -1485,7 +1539,7 @@ void visa_mixed_width_loop_fetch() {
   }
 }
 
-void visa_mixed_width_loop_calls() {
+void visa_mixed_width_loop_calls(bool delayed_return) {
   constexpr std::uint32_t visa = 0x120970;
   constexpr std::uint32_t header_callee = 0x1209a0;
   constexpr std::uint32_t endpoint_callee = 0x1209c0;
@@ -1500,6 +1554,9 @@ void visa_mixed_width_loop_calls() {
   constexpr unsigned exit_offset = 21;
   constexpr std::array<std::uint16_t, 4> header_body{0x013e, 0, 0x1551, 0x0abe};
   constexpr std::array<std::uint16_t, 4> endpoint_body{0x013e, 0, 0x1661, 0x0abf};
+  constexpr std::uint16_t marker = 0x2345;
+  constexpr std::array<std::uint16_t, 7> delayed_body{
+      0x013e, 0, 0x1661, 0x0aff, 0x0f88, marker, 0x0001};
   sharc::CodeSpan code;
   fixture::append(code, setup);
   fixture::append(code, header, fixture::Width::wide_word);
@@ -1510,10 +1567,15 @@ void visa_mixed_width_loop_calls() {
   fixture::Program program(std::array{std::uint64_t{0}});
   add_visa_code(program, visa, code.parcels);
   add_visa_code(program, header_callee, header_body);
-  add_visa_code(program, endpoint_callee, endpoint_body);
+  const auto return_code = delayed_return ? std::span<const std::uint16_t>(delayed_body)
+                                          : std::span<const std::uint16_t>(endpoint_body);
+  add_visa_code(program, endpoint_callee, return_code);
   auto &entries = program.code.variants.front().entries;
   entries.insert(entries.end(), {visa, header_callee, endpoint_callee});
   const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  constexpr unsigned immediate_remainder = 13;
+  const auto remainder_taken = immediate_remainder + (delayed_return ? 4U : 0U);
+  const auto slot_marker = delayed_return ? marker * unit : 0;
   for (const bool taken : {false, true}) {
     sharc::Core core(program.memory());
     core.reset(visa, sharc::InstructionSet::visa);
@@ -1536,7 +1598,6 @@ void visa_mixed_width_loop_calls() {
               core.registers().pc == (taken ? endpoint_callee : visa + 3) &&
               (!taken || core.registers().pc_stack[1] == (call_tag | (visa + 3))),
           "VISA endpoint CALL did not select the live backedge");
-    constexpr unsigned remainder_taken = 13;
     constexpr unsigned remainder_false = 9;
     constexpr unsigned cycles_taken = 28;
     constexpr unsigned cycles_false = 15;
@@ -1546,7 +1607,8 @@ void visa_mixed_width_loop_calls() {
               core.registers().pc == visa + exit_offset && core.registers().pc_stack_pointer == 0 &&
               core.registers().loop_address_depth == 0 &&
               core.registers().pe[0].data[0][5] == 2 * unit &&
-              core.registers().pe[0].data[0][6] == (taken ? 2 * unit : 0),
+              core.registers().pe[0].data[0][6] == (taken ? 2 * unit : 0) &&
+              core.registers().pe[0].data[0][8] == (taken ? slot_marker : 0),
           "mixed VISA DO lost an iteration, callee, continuation or stack frame");
     const auto end = core.state();
     core.restore(pending);
@@ -2690,9 +2752,11 @@ int main() {
     visa_loop_reentry_return();
     visa_delayed_indirect_call();
     visa_relative_jump();
+    visa_delayed_direct_call_and_return();
     visa_nested_counted_loops();
     visa_mixed_width_loop_fetch();
-    visa_mixed_width_loop_calls();
+    visa_mixed_width_loop_calls(false);
+    visa_mixed_width_loop_calls(true);
     visa_compact_register_moves();
     visa_register_compute();
     visa_register_modify();
