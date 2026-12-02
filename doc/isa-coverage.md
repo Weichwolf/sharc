@@ -9,7 +9,7 @@ is claimed.
 | Area | Required evidence | Status |
 |---|---|---|
 | Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP, immediate RTS including LR, immediate RTI, selected uncompressed forms and immediate single-body counted DO |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP, immediate RTS including LR, immediate RTI, selected uncompressed forms and counted DO with qualified mixed-width bodies |
 | Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
@@ -59,10 +59,15 @@ single uncompressed counted body and returns through compact RTS. Mixed-length
 sequential PC, buffered loop state, grouped execution, changed parcel detection
 and code alias refusal have independent expectations. The single-instruction
 loop uses an immediate count of at least two and a three-parcel body. Sequential
-counted loops of at least five uncompressed instructions accept immediate and register
-counts and can nest. The installed fixture checks early counter samples, the
-parent counter while the child drains, short-word Fetch1 and Decode addresses,
-both loop stacks, and exact-bound and snapshot replay.
+counted loops of at least five instructions accept immediate and register
+counts and can nest. The last four instructions are full-width. The planner
+counts decoded instructions, samples at the actual fifth-to-last instruction
+and follows parcel widths at the loop-head refill. Installed fixtures check
+early counter samples, the parent counter while the child drains, short-word
+Fetch1 and Decode addresses, both loop stacks, and exact-bound and snapshot
+replay. The mixed-width call fixture checks an early compact indirect CALL
+with an ordinary RTS and a full-width conditional endpoint CALL with RTS (LR),
+including an untaken endpoint, a loop backedge and a final fallthrough.
 
 Uncompressed VISA direct ordinary flow, absolute memory, immediate register
 moves, system bit operations and NOP reuse the classic lowering. Type 5b

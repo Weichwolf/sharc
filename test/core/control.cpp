@@ -1430,6 +1430,131 @@ void visa_nested_counted_loops() {
   }
 }
 
+void visa_mixed_width_loop_fetch() {
+  constexpr std::uint32_t visa = 0x120940;
+  constexpr std::uint64_t setup = 0x0c000200000f;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
+  constexpr std::uint64_t unit = 1U << 8;
+  constexpr unsigned immediate_value = 42;
+  constexpr unsigned full_tail_words = 4;
+  constexpr unsigned instructions = 13;
+  constexpr unsigned exit_offset = 18;
+  sharc::CodeSpan code;
+  fixture::append(code, setup);
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, compact_immediate, fixture::Width::wide_word);
+  for (unsigned offset = 0; offset < full_tail_words; ++offset) {
+    fixture::append(code, fixture::add(2, 2, 1));
+  }
+  fixture::Program program(std::array{std::uint64_t{0}});
+  add_visa_code(program, visa, code.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image =
+        sharc::Core::compile(program.code, {.mode = mode, .callbacks = {}, .mode1_context = 0});
+    sharc::Core core(program.memory(), mode);
+    core.reset(visa, sharc::InstructionSet::visa);
+    auto initial = core.registers();
+    initial.pe[0].data[0][1] = unit;
+    fixture::install(core, image, initial);
+    const auto start = core.save();
+    check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == visa + 4 &&
+              core.registers().loop_counter_stack[0] == 2,
+          "mixed VISA DO sampled before the actual fifth-to-last instruction");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 6 &&
+              core.registers().faddr == visa + 3 && core.registers().loop_counter_stack[0] == 1,
+          "mixed VISA DO missed the two-parcel fetch sample");
+    const auto sampled = core.save();
+    check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == visa + 12 &&
+              core.registers().faddr == visa + 6 && core.registers().daddr == visa + 3,
+          "mixed VISA loop refill did not follow the first two packet widths");
+    check(fixture::completed(core.run(8), 8, 8) && core.registers().pc == visa + exit_offset &&
+              core.registers().loop_address_depth == 0 && core.registers().pc_stack_pointer == 0 &&
+              core.registers().pe[0].data[0][2] == 8 * unit &&
+              core.registers().pe[0].data[0][8] == immediate_value * unit,
+          "mixed VISA loop did not complete both turns and pop its stacks");
+    const auto end = core.state();
+    core.restore(sampled);
+    check(fixture::completed(core.run_until(instructions), 10, 10) && core.state() == end,
+          "mixed VISA DO lost the buffered backedge on restore");
+    core.restore(start);
+    check(fixture::completed(core.run(instructions), instructions, instructions) &&
+              core.state() == end,
+          "mixed VISA DO changed under a combined grant");
+  }
+}
+
+void visa_mixed_width_loop_calls() {
+  constexpr std::uint32_t visa = 0x120970;
+  constexpr std::uint32_t header_callee = 0x1209a0;
+  constexpr std::uint32_t endpoint_callee = 0x1209c0;
+  constexpr std::uint64_t setup = 0x0d0700000012;    // LCNTR = R7.
+  constexpr std::uint64_t header = 0x08be983f0000;   // CALL (M11, I10).
+  constexpr std::uint64_t endpoint = 0x08a060000000; // IF NE CALL (M12, I9).
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint32_t call_tag = 1U << 24;
+  constexpr std::uint64_t unit = 1U << 8;
+  constexpr unsigned header_index = 10;
+  constexpr unsigned endpoint_index = 9;
+  constexpr unsigned exit_offset = 21;
+  constexpr std::array<std::uint16_t, 4> header_body{0x013e, 0, 0x1551, 0x0abe};
+  constexpr std::array<std::uint16_t, 4> endpoint_body{0x013e, 0, 0x1661, 0x0abf};
+  sharc::CodeSpan code;
+  fixture::append(code, setup);
+  fixture::append(code, header, fixture::Width::wide_word);
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, fixture::add(2, 0, 0));
+  for (unsigned index = 0; index < 3; ++index) { fixture::append(code, 0); }
+  fixture::append(code, endpoint);
+  fixture::Program program(std::array{std::uint64_t{0}});
+  add_visa_code(program, visa, code.parcels);
+  add_visa_code(program, header_callee, header_body);
+  add_visa_code(program, endpoint_callee, endpoint_body);
+  auto &entries = program.code.variants.front().entries;
+  entries.insert(entries.end(), {visa, header_callee, endpoint_callee});
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  for (const bool taken : {false, true}) {
+    sharc::Core core(program.memory());
+    core.reset(visa, sharc::InstructionSet::visa);
+    auto initial = core.registers();
+    initial.dag[0][header_index].index = header_callee;
+    initial.dag[0][endpoint_index].index = endpoint_callee;
+    initial.pe[0].data[0][0] = taken ? unit : 0;
+    initial.pe[0].data[0][1] = unit;
+    initial.pe[0].data[0][7] = 2 * unit;
+    fixture::install(core, image, initial);
+    check(fixture::completed(core.run(2), 2, 5) && core.registers().pc == header_callee &&
+              core.registers().pc_stack[1] == (call_tag | (visa + 5)) &&
+              core.registers().loop_counter_stack[0] == 2,
+          "mixed VISA DO lost its two-parcel CALL continuation or sampled early");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(4), 4, 7) && core.registers().pc == visa + 9 &&
+              core.registers().loop_counter_stack[0] == 1,
+          "mixed VISA DO missed the first fetch sample after returning");
+    check(fixture::completed(core.run(4), 4, taken ? 7 : 4) &&
+              core.registers().pc == (taken ? endpoint_callee : visa + 3) &&
+              (!taken || core.registers().pc_stack[1] == (call_tag | (visa + 3))),
+          "VISA endpoint CALL did not select the live backedge");
+    constexpr unsigned remainder_taken = 13;
+    constexpr unsigned remainder_false = 9;
+    constexpr unsigned cycles_taken = 28;
+    constexpr unsigned cycles_false = 15;
+    const auto remaining = taken ? remainder_taken : remainder_false;
+    const auto cycles = taken ? cycles_taken : cycles_false;
+    check(fixture::completed(core.run(remaining), remaining, cycles) &&
+              core.registers().pc == visa + exit_offset && core.registers().pc_stack_pointer == 0 &&
+              core.registers().loop_address_depth == 0 &&
+              core.registers().pe[0].data[0][5] == 2 * unit &&
+              core.registers().pe[0].data[0][6] == (taken ? 2 * unit : 0),
+          "mixed VISA DO lost an iteration, callee, continuation or stack frame");
+    const auto end = core.state();
+    core.restore(pending);
+    check(core.run(8 + remaining).progress.instructions == 8 + remaining && core.state() == end,
+          "mixed VISA DO calls changed after restoring their pending continuation");
+  }
+}
+
 void visa_compact_register_moves() {
   constexpr std::uint32_t visa = 0x120200;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -2566,6 +2691,8 @@ int main() {
     visa_delayed_indirect_call();
     visa_relative_jump();
     visa_nested_counted_loops();
+    visa_mixed_width_loop_fetch();
+    visa_mixed_width_loop_calls();
     visa_compact_register_moves();
     visa_register_compute();
     visa_register_modify();

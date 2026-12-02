@@ -253,6 +253,30 @@ void mixed_instruction_set_loop_encoding() {
         "a classic DO admitted a body in a different instruction set");
 }
 
+void invalid_visa_loop_geometry() {
+  constexpr std::uint64_t inside_instruction = 0x0c0002000004;
+  constexpr std::uint64_t compact_immediate = 0x0f8400120000;
+  auto image = fixture::image(InstructionSet::visa, inside_instruction);
+  fixture::append(
+      image.variants.front().spans.front(), compact_immediate, fixture::Width::wide_word);
+  const auto inside = refusal(image);
+  check(inside.reason == FaultReason::invalid_encoding && inside.address == fixture::code_address &&
+            inside.instruction == inside_instruction,
+        "VISA DO accepted an endpoint inside a two-parcel instruction");
+
+  constexpr std::uint64_t compact_in_tail = 0x0c000200000d;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  image = fixture::image(InstructionSet::visa, compact_in_tail);
+  auto &body = image.variants.front().spans.front();
+  fixture::append(body, 0);
+  fixture::append(body, compact_nop, fixture::Width::short_word);
+  for (unsigned index = 0; index < 3; ++index) { fixture::append(body, 0); }
+  const auto tail = refusal(image);
+  check(tail.reason == FaultReason::invalid_encoding && tail.address == fixture::code_address + 6 &&
+            tail.instruction == compact_nop && tail.instruction_bits == 16,
+        "VISA DO accepted a compressed instruction among its last four words");
+}
+
 void dag_transfer_encoding() {
   constexpr std::array same_address_dag{0x52c008800000ULL,  // IF EQ I1 = DM(I1,M3).
                                         0xb33900000002ULL}; // PM(2,I9) = L9.
@@ -550,6 +574,7 @@ int main() {
     compact_delayed_branch_encoding();
     compact_interrupt_return_encoding();
     mixed_instruction_set_loop_encoding();
+    invalid_visa_loop_geometry();
     register_modify_encoding();
     visa_register_compute_encoding();
     dag_transfer_encoding();

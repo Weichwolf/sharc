@@ -99,6 +99,10 @@ std::vector<AbsoluteDataAccess> absolute_dm_operands(std::span<const detail::Ins
   }
   return accesses;
 }
+
+std::uint64_t instruction_key(std::uint32_t variant, std::uint32_t address) {
+  return (std::uint64_t{variant} << std::numeric_limits<std::uint32_t>::digits) | address;
+}
 } // namespace
 
 struct NativeImage::Impl {
@@ -110,6 +114,7 @@ struct NativeImage::Impl {
   std::vector<NativeSymbols::Site> sites;
   std::vector<FaultAccess> accesses;
   std::vector<AbsoluteDataAccess> absolute_data;
+  std::map<std::uint64_t, unsigned> compressed_widths;
 };
 
 std::span<const std::byte> SemanticImage::bitcode() const noexcept {
@@ -269,7 +274,7 @@ struct LoopPipeline {
            (address >> type_shift) != three_word_counted_type;
   }
 
-  void observe(Registers &registers, unsigned units) const {
+  void observe(Registers &registers, unsigned units, const auto &lookahead) const {
     if (observe_short(registers, units)) { return; }
     const auto pc = registers.pc;
     const bool refilling = observe_refill(registers, units);
@@ -292,11 +297,9 @@ struct LoopPipeline {
         if (pc == child_end && distance == 1) { registers.faddr = start; }
         return;
       }
-      registers.faddr =
-          (start + (detail::loop_fetch_distance - distance - 1) * units) & detail::maximum_pc;
+      registers.faddr = lookahead(start, detail::loop_fetch_distance - distance - 1);
       if (distance < detail::loop_decode_distance) {
-        registers.daddr =
-            (start + (detail::loop_decode_distance - distance - 1) * units) & detail::maximum_pc;
+        registers.daddr = lookahead(start, detail::loop_decode_distance - distance - 1);
       }
       return;
     }
@@ -722,6 +725,22 @@ struct Core::Impl {
     return span->instruction_set;
   }
 
+  void observe_loop_pipeline(Registers &registers, unsigned units) const {
+    const auto lookahead = [&](std::uint32_t pc, unsigned words) {
+      const auto &widths = installed->compressed_widths;
+      if (state.instruction_set == InstructionSet::isa || widths.empty()) {
+        return (pc + words * units) & detail::maximum_pc;
+      }
+      for (unsigned index = 0; index < words; ++index) {
+        const auto found = widths.find(instruction_key(variant, pc));
+        const auto width = found != widths.end() ? found->second : units;
+        pc = (pc + width) & detail::maximum_pc;
+      }
+      return pc;
+    };
+    loops.observe(registers, units, lookahead);
+  }
+
   [[nodiscard]] bool declared_interrupt(const InterruptRequest &request) const noexcept {
     const auto *code = installed_variant();
     return code != nullptr && std::ranges::any_of(code->interrupt_vectors, [&](const auto &entry) {
@@ -903,6 +922,12 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   const auto decoded = detail::decode(bound->image->code, image.identity());
   validate_fault_map(*bound->image, bound->text_ranges, bound->sites, decoded);
   bound->absolute_data = absolute_dm_operands(decoded);
+  for (const auto &op : decoded) {
+    if (op.instruction_set == InstructionSet::visa && op.bits < detail::full_instruction_bits) {
+      bound->compressed_widths.emplace(instruction_key(op.variant, op.address),
+                                       op.bits / detail::short_instruction_bits);
+    }
+  }
   if (bound->image->options.memory_mode == CompileOptions::MemoryMode::direct) {
     if (bound->text_ranges.empty() || bound->sites.empty()) {
       detail::refuse(FaultReason::invalid_image,
@@ -1410,7 +1435,7 @@ void Core::Impl::return_from_interrupt() {
   frame.loops.interrupt_deadline =
       std::max(frame.loops.interrupt_deadline, loops.interrupt_deadline);
   loops = frame.loops;
-  loops.observe(registers, detail::fetch_address_units(state.instruction_set));
+  observe_loop_pipeline(registers, detail::fetch_address_units(state.instruction_set));
   interrupt_frames.pop_back();
   refresh_interrupt_frame();
 }
@@ -1440,7 +1465,7 @@ void Core::Impl::observe_pipeline(Progress retired) {
   if (delayed_target == 0) {
     if (registers.loop_address_depth != 0 || loops.refill != 0 ||
         loops.short_loop[detail::short_addresses] != 0) {
-      loops.observe(registers, units);
+      observe_loop_pipeline(registers, units);
     }
     return;
   }
