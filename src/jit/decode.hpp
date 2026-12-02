@@ -69,6 +69,11 @@ constexpr bool single_memory_transfer(unsigned type) {
   return type >= absolute_memory_type && type <= immediate_memory_store_type;
 }
 
+constexpr bool compact_dm_transfer(const Instruction &instruction) {
+  return instruction.type == register_offset_memory_type &&
+         instruction.bits == short_instruction_bits;
+}
+
 constexpr bool conditional_memory(const Instruction &instruction) {
   constexpr unsigned prefix_shift = 44;
   return instruction.type == register_offset_memory_type ||

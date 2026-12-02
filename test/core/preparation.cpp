@@ -77,7 +77,8 @@ void verify_visa_format(const Format &item, const std::string &name) {
                         item.type == parallel_memory_type || item.type == computed_branch_type);
   if (item.type == nop_type || item.type == compute_type || item.type == indexed_memory_type ||
       (item.bits == full_width && shared) || compact ||
-      (item.type == return_type && item.bits == short_width)) {
+      (item.bits == short_width &&
+       (item.type == return_type || item.type == register_offset_type))) {
     check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
     return;
   }

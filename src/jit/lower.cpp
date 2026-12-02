@@ -655,7 +655,8 @@ bool indirect_branch(const Instruction &op) {
 }
 
 unsigned branch_condition(const Instruction &op) {
-  if (op.type == conditional_compute_type && op.bits != full_instruction_bits) {
+  if ((op.type == conditional_compute_type && op.bits != full_instruction_bits) ||
+      compact_dm_transfer(op)) {
     return true_condition;
   }
   return static_cast<unsigned>((op.word >> condition_shift) & true_condition);
@@ -877,7 +878,7 @@ unsigned branch_modifier(const Instruction &op) {
 }
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
-  const auto cond = (instruction.word >> condition_shift) & true_condition;
+  const auto cond = branch_condition(instruction);
   const auto base = cond & 15;
   if (base >= 9 && base <= 12) {
     reject(instruction,
@@ -1191,7 +1192,7 @@ bool visa_compact_flow(const Instruction &op) {
 }
 
 bool visa_classic_lowering(const Instruction &op) {
-  if (op.type == conditional_compute_type) { return true; }
+  if (op.type == conditional_compute_type || compact_dm_transfer(op)) { return true; }
   if (op.type == memory_move_type) { return true; }
   if (op.bits == wide_instruction_bits) {
     return op.type == immediate_move_type || op.type == register_move_type ||
@@ -3829,7 +3830,9 @@ void Lowering::memory_failure(const Values &values,
        {std::pair{memory_address, builder_.CreateZExt(address, builder_.getInt64Ty())},
         std::pair{memory_space,
                   static_cast<llvm::Value *>(builder_.getInt64(static_cast<unsigned>(move.space)))},
-        std::pair{fault_instruction, static_cast<llvm::Value *>(builder_.getInt64(op.word))}}) {
+        std::pair{fault_instruction, static_cast<llvm::Value *>(builder_.getInt64(op.word))},
+        std::pair{fault_instruction_bits, static_cast<llvm::Value *>(builder_.getInt64(op.bits))},
+        std::pair{fault_memory_write, static_cast<llvm::Value *>(builder_.getInt64(move.write))}}) {
     builder_.CreateStore(
         value,
         builder_.CreateGEP(builder_.getInt64Ty(), function_->getArg(1), builder_.getInt64(slot)));

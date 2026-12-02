@@ -198,6 +198,16 @@ MemoryMove conditional_memory_move(const Instruction &instruction) {
   const auto field = [&](unsigned shift, unsigned mask) {
     return static_cast<unsigned>((instruction.word >> shift) & mask);
   };
+  if (compact_dm_transfer(instruction)) {
+    constexpr unsigned data_register_shift = 32;
+    constexpr unsigned data_write_shift = 37;
+    return {.index = field(index_shift, 7),
+            .reg = field(data_register_shift, 15),
+            .modifier = field(modifier_shift, 7),
+            .space = MemorySpace::data,
+            .write = field(data_write_shift, 1) != 0,
+            .addressing = MemoryAddressing::postmodified};
+  }
   const bool immediate = instruction.type == immediate_offset_memory_type;
   const bool universal = instruction.type == register_offset_memory_type;
   const bool program = field(immediate ? 40 : 32, 1) != 0;

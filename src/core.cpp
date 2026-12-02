@@ -570,8 +570,10 @@ struct Core::Impl {
     return {.progress = {}, .execution = state.execution, .has_fault = true, .fault = state.fault};
   }
 
-  RunResult encoded_failure(const detail::ControlWords &control, const char *message) {
-    auto result = fail(FaultReason::unsupported_feature, message);
+  RunResult encoded_failure(const detail::ControlWords &control,
+                            std::string message,
+                            FaultReason reason = FaultReason::unsupported_feature) {
+    auto result = fail(reason, std::move(message));
     result.fault.instruction = control[detail::fault_instruction];
     result.fault.instruction_bits =
         static_cast<std::uint8_t>(control[detail::fault_instruction_bits]);
@@ -593,13 +595,13 @@ struct Core::Impl {
         } else if (reason == detail::NativeExit::unsupported_memory_width) {
           message = ": combined PX requires a short, packed 48-bit or long-word access";
         }
-        result = fail(reason == detail::NativeExit::access_fault ? FaultReason::access_fault
-                                                                 : FaultReason::unsupported_feature,
-                      "memory space " + std::to_string(control[detail::memory_space]) +
-                          ", address " + std::to_string(control[detail::memory_address]) + message);
-        result.fault.instruction = control[detail::fault_instruction];
-        result.fault.instruction_bits = detail::full_instruction_bits;
-        state.fault = result.fault;
+        result = encoded_failure(
+            control,
+            "memory space " + std::to_string(control[detail::memory_space]) + ", address " +
+                std::to_string(control[detail::memory_address]) +
+                (control[detail::fault_memory_write] != 0 ? ", write" : ", read") + message,
+            reason == detail::NativeExit::access_fault ? FaultReason::access_fault
+                                                       : FaultReason::unsupported_feature);
         break;
       }
       case detail::NativeExit::unsupported_stack:
