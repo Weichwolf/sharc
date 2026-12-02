@@ -517,7 +517,7 @@ arithmetic child and parent tests across separate return entries.
 Other branches in an overlapping refill remain unqualified. The combined
 timing awaits hardware comparison.
 
-Classic type 5 transfers raw data among R/S and I/M/L/B registers, including
+Type 5a in ISA and VISA transfers raw data among R/S and I/M/L/B registers, including
 cross-PE data moves and raw40 register swaps, with supported single-function fixed
 ALU computation. Both effects read the old operands and predicates; admitted UREG
 writes take priority over ALU data while the ALU flags and sticky effects survive.
@@ -526,9 +526,11 @@ destination uses PEx only. This follows PRM 2.4 tables 4-39/4-44 and the discuss
 on 4-102–4-103. The type-5 example on 9-24 describes an AND predicate. The
 functional simulator confirms independent lane admission for the raw data move
 paired with a floating butterfly below. Full Strict qualification of other
-type-5 combinations remains open. Immediate type 17 also writes S0–S15 and all
-DAG fields. An admitted Bx write also initializes Ix in the same physical DAG
-bank, as described in PRM 2.4, page 6-21. Register and memory transfers use
+type-5 combinations remains open. The installed VISA test checks three-parcel
+advances, pre-instruction source reads and raw40 exchange priority over a
+conflicting ALU result in both numerical modes. Immediate type 17 also writes
+S0–S15 and all DAG fields. An admitted Bx write also initializes Ix in the same
+physical DAG bank, as described in PRM 2.4, page 6-21. Register and memory transfers use
 the same writeback. Raw transfers retain their extension bytes in FastFP32.
 
 Classic type 18a implements BIT SET, CLR, TGL, TST and XOR for USTAT1–4.
@@ -683,7 +685,7 @@ The odd-address placement and short-word override differences between CCES
 and Programming Reference 2.4 remain unverified on silicon. See
 [memory.md](memory.md) for the storage contract.
 
-Classic type 7a register `MODIFY` supports the implicit source destination and
+Type 7a register `MODIFY` in ISA and VISA supports the implicit source destination and
 an explicit destination in the same DAG. Computation evaluates each lane's
 predicate independently. Either active lane can trigger the single shared
 index update. Wrap uses the source B/L independently of CBUFEN and reports
@@ -695,6 +697,9 @@ uses the updated index without a DAG register-load stall. Explicit I/M/B/L
 loads before `MODIFY` retain the corresponding two-, one- and zero-cycle
 interlocks. See the simulator observations in
 [numeric-reference.md](numeric-reference.md#register-modify-and-dag-interlocks).
+VISA also supports two-parcel Type 7b without a compute operation. A mixed-width
+test checks a PEy-only predicate causing shared circular address writeback and a
+compact update with a negative modifier in the other DAG.
 
 Classic type 19 implements immediate MODIFY/BITREV, including distinct source
 and destination I registers. The source B/L define circular adjustment before
