@@ -1596,6 +1596,144 @@ void visa_parallel_memory_packets() {
   }
 }
 
+void visa_indexed_memory() {
+  constexpr std::uint32_t visa = 0x1204b0;
+  constexpr std::uint32_t dm = 0x90900;
+  constexpr std::uint32_t pm = 0x90a00;
+  constexpr unsigned storage = 11;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr unsigned raw_shift = 8;
+  constexpr unsigned positive_limit = 63;
+  constexpr unsigned negative_magnitude = 64;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 7> parcels{
+      0x9a08,
+      0x0140, // R2 = DM(-64,I5).
+      0x97c8,
+      0x033f, // PM(63,I11) = R6 (LW).
+      0xa80a,
+      0x0000,
+      0x0041 // R10 = DM(65,I4).
+  };
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+  constexpr auto dm_bytes = 4 * word_bytes;
+  constexpr auto pm_bytes = 2 * word_bytes;
+  constexpr unsigned compact_x = 0x12;
+  constexpr unsigned compact_y = 0x34;
+  constexpr unsigned full_x = 0x9a;
+  constexpr unsigned full_y = 0xbc;
+  constexpr unsigned store_low = 0x56;
+  constexpr unsigned store_high = 0x78;
+  constexpr std::array<std::byte, pm_bytes> expected_pm{
+      std::byte{store_low}, {}, {}, {}, std::byte{store_high}};
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, parcels);
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(dm, 4, storage));
+  auto program_data = fixture::normal_region(pm, 2, storage);
+  program_data.space = sharc::MemorySpace::program;
+  program_data.byte_offset = dm_bytes;
+  regions.push_back(program_data);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = sharc::Core::compile(
+        program.code, {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}});
+    for (const auto mode1 : {0U, simd}) {
+      std::array<std::byte, dm_bytes + pm_bytes> ram{};
+      ram[0] = std::byte{compact_x};
+      ram[word_bytes] = std::byte{compact_y};
+      ram[2 * word_bytes] = std::byte{full_x};
+      ram[3 * word_bytes] = std::byte{full_y};
+      sharc::Core core(program.memory(storage, ram), mode);
+      sharc::Registers initial;
+      initial.pc = fixture::code_address;
+      initial.mode1 = mode1;
+      initial.dag[0][5].index = dm + negative_magnitude;
+      initial.dag[0][11].index = pm - positive_limit;
+      initial.dag[0][4].index = dm - positive_limit;
+      initial.pe[0].data[0][6] = store_low << raw_shift;
+      initial.pe[0].data[0][7] = store_high << raw_shift;
+      fixture::install(core, native, initial);
+      check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+            "failed to enter the VISA indexed memory fixture");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 2 &&
+                core.registers().pe[0].data[0][2] == (compact_x << raw_shift) &&
+                core.registers().pe[1].data[0][2] == (mode1 == 0 ? 0 : compact_y << raw_shift),
+            "Type 15b lost the negative offset or implicit SIMD lane");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 4 &&
+                std::ranges::equal(std::span(ram).last(pm_bytes), expected_pm),
+            "Type 15b lost the positive offset, program bus or forced register pair");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 7 &&
+                core.registers().pe[0].data[0][10] == (full_x << raw_shift) &&
+                core.registers().pe[1].data[0][10] == (mode1 == 0 ? 0 : full_y << raw_shift) &&
+                core.registers().dag == initial.dag,
+            "Type 15a lost the full offset or an indexed transfer modified its DAG");
+    }
+  }
+}
+
+void visa_compact_register_memory() {
+  constexpr std::uint32_t visa = 0x120510;
+  constexpr std::uint32_t dm = 0x90b00;
+  constexpr std::uint32_t pm = 0x90c00;
+  constexpr unsigned storage = 11;
+  constexpr unsigned raw_shift = 8;
+  constexpr std::uint32_t minus_one = 0xffffffff;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 4> parcels{
+      0x2468,
+      0xcb3f, // R4 = DM(I2,M1), PM(I11,M9) = R6.
+      0x49c0,
+      0x03bf // IF EQ R7 = DM(M7,I4).
+  };
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+  constexpr unsigned first_data = 0x26;
+  constexpr unsigned second_data = 0x91;
+  constexpr unsigned stored_data = 0x37;
+  constexpr std::array<std::byte, word_bytes> expected_pm{std::byte{stored_data}};
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, parcels);
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(dm, 2, storage));
+  auto program_data = fixture::normal_region(pm, 1, storage);
+  program_data.space = sharc::MemorySpace::program;
+  program_data.byte_offset = 2 * word_bytes;
+  regions.push_back(program_data);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native =
+        sharc::Core::compile(program.code, {.mode = mode, .callbacks = {}, .mode1_context = 0});
+    for (const bool selected : {false, true}) {
+      std::array<std::byte, 3 * word_bytes> ram{};
+      ram[0] = std::byte{first_data};
+      ram[word_bytes] = std::byte{second_data};
+      sharc::Core core(program.memory(storage, ram), mode);
+      sharc::Registers initial;
+      initial.pc = fixture::code_address;
+      initial.dag[0][2].index = dm;
+      initial.dag[0][4].index = selected ? dm + 2 : pm;
+      initial.dag[0][11].index = pm;
+      initial.dag[0][1].modifier = 1;
+      initial.dag[0][7].modifier = minus_one;
+      initial.dag[0][9].modifier = 2;
+      initial.pe[0].astat = static_cast<std::uint32_t>(selected);
+      initial.pe[0].data[0][6] = stored_data << raw_shift;
+      fixture::install(core, native, initial);
+      check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+            "failed to enter the compact register memory fixture");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 2 &&
+                core.registers().pe[0].data[0][4] == (first_data << raw_shift) &&
+                core.registers().pe[0].astat == initial.pe[0].astat &&
+                core.registers().dag[0][2].index == dm + 1 &&
+                core.registers().dag[0][11].index == pm + 2 &&
+                std::ranges::equal(std::span(ram).last(word_bytes), expected_pm),
+            "Type 1b lost a bus, an index update or the unchanged predicate");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 4 &&
+                core.registers().pe[0].data[0][7] == (selected ? second_data << raw_shift : 0U) &&
+                core.registers().dag[0][4].index == initial.dag[0][4].index,
+            "Type 3b lost its predicate, premodification or unchanged index");
+    }
+  }
+}
+
 void mode_data_write() {
   constexpr std::uint32_t circular = 1U << 24;
   constexpr std::uint32_t rounding = 1U << 16;
@@ -2000,6 +2138,8 @@ int main() {
     visa_immediate_offset_memory();
     visa_register_offset_memory();
     visa_parallel_memory_packets();
+    visa_indexed_memory();
+    visa_compact_register_memory();
     mode_data_write();
     mode_lane_and_load_writes();
     mode_simd_successor_guard();

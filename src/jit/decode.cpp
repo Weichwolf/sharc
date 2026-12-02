@@ -216,6 +216,26 @@ MemoryMove conditional_memory_move(const Instruction &instruction) {
           .addressing = update ? MemoryAddressing::postmodified : MemoryAddressing::indexed_offset,
           .address_operand = immediate ? ((offset ^ offset_sign) - offset_sign) : 0U};
 }
+
+MemoryMove compact_indexed_move(std::uint64_t word) {
+  constexpr unsigned index_shift = 41;
+  constexpr unsigned write_shift = 40;
+  constexpr unsigned long_shift = 39;
+  constexpr unsigned space_shift = 38;
+  constexpr unsigned register_shift = 23;
+  constexpr unsigned offset_shift = 16;
+  constexpr unsigned field_mask = 0x7f;
+  constexpr unsigned offset_sign = 0x40;
+  const bool program = ((word >> space_shift) & 1) != 0;
+  const auto offset = static_cast<unsigned>((word >> offset_shift) & field_mask);
+  return {.index = static_cast<unsigned>((word >> index_shift) & 7) + (program ? 8U : 0U),
+          .reg = static_cast<unsigned>((word >> register_shift) & field_mask),
+          .space = program ? MemorySpace::program : MemorySpace::data,
+          .write = ((word >> write_shift) & 1) != 0,
+          .force_long = ((word >> long_shift) & 1) != 0,
+          .addressing = MemoryAddressing::indexed_offset,
+          .address_operand = (offset ^ offset_sign) - offset_sign};
+}
 } // namespace
 
 MemoryMove memory_move(const Instruction &instruction) {
@@ -226,6 +246,9 @@ MemoryMove memory_move(const Instruction &instruction) {
   constexpr std::uint64_t memory_write = std::uint64_t{1} << 40;
   constexpr std::uint64_t forced_long = std::uint64_t{1} << 39;
   if (conditional_memory(instruction)) { return conditional_memory_move(instruction); }
+  if (instruction.type == memory_move_type && instruction.bits == wide_instruction_bits) {
+    return compact_indexed_move(instruction.word);
+  }
   if (instruction.type == immediate_memory_store_type) {
     constexpr unsigned dag_shift = 37;
     constexpr unsigned modifier_shift = 38;

@@ -17,6 +17,7 @@ constexpr unsigned immediate_offset_type = 4;
 constexpr unsigned immediate_shift_type = 6;
 constexpr unsigned register_modify_type = 7;
 constexpr unsigned absolute_memory_type = 14;
+constexpr unsigned indexed_memory_type = 15;
 constexpr unsigned immediate_store_type = 16;
 constexpr unsigned immediate_move_type = 17, index_modify_type = 19, nop_type = 21, idle_type = 22;
 constexpr unsigned flush_cache_type = 20;
@@ -69,11 +70,14 @@ void verify_visa_format(const Format &item, const std::string &name) {
                       item.type == absolute_memory_type || item.type == register_offset_type ||
                       item.type == immediate_offset_type || item.type == immediate_move_type ||
                       standalone_shift;
-  const bool compact_move = item.bits == wide_width &&
-                            (item.type == immediate_move_type || item.type == register_move_type ||
-                             item.type == immediate_offset_type);
-  if (item.type == nop_type || item.type == compute_type || (item.bits == full_width && shared) ||
-      compact_move || (item.type == return_type && item.bits == short_width)) {
+  const bool compact_move =
+      item.bits == wide_width &&
+      (item.type == immediate_move_type || item.type == register_move_type ||
+       item.type == register_offset_type || item.type == immediate_offset_type ||
+       item.type == parallel_memory_type);
+  if (item.type == nop_type || item.type == compute_type || item.type == indexed_memory_type ||
+      (item.bits == full_width && shared) || compact_move ||
+      (item.type == return_type && item.bits == short_width)) {
     check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
     return;
   }
@@ -190,6 +194,12 @@ void dag_transfer_encoding() {
               fault.address == fixture::code_address && fault.instruction_bits == full_width,
           "an indexed transfer involving its address DAG must fail preparation");
   }
+  constexpr std::uint64_t compact_same_dag = 0x960809870000; // I3 = DM(7,I3).
+  const auto fault =
+      refusal(fixture::image(InstructionSet::visa, compact_same_dag, fixture::Width::wide_word));
+  check(fault.reason == FaultReason::invalid_encoding && fault.instruction == compact_same_dag &&
+            fault.address == fixture::code_address && fault.instruction_bits == wide_width,
+        "compact indexed same-DAG transfer lost its parcel width or encoding fault");
 }
 
 void immediate_store_encoding() {
