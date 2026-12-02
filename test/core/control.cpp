@@ -1208,6 +1208,70 @@ void visa_compact_register_moves() {
         "compact register moves changed sign extension, the condition, or the DAG modifier");
 }
 
+void flag_register_moves() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120260;
+  constexpr std::uint64_t classic_write = 0x707f3a800000; // FLAGS = R6.
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 6> moves{
+      0x707e,
+      0xbabf, // FLAGS = R5.
+      0x7041,
+      0xbabf, // IF EQ FLAGS = R7.
+      0x707f,
+      0xbabf // FLAGS = R7.
+  };
+  constexpr std::uint32_t flag0_level = 1U;
+  constexpr std::uint32_t flag0_output = 1U << 1;
+  constexpr std::uint32_t flag1_level = 1U << 2;
+  constexpr std::uint32_t flag2_sample = 1U << 4;
+  constexpr std::uint32_t flag2_output = 1U << 5;
+  constexpr std::uint32_t flag3_output = 1U << 7;
+  constexpr auto new_directions = flag0_output | flag3_output;
+  fixture::Program program(std::array{classic_write, jump | visa});
+  add_visa_code(program, visa, moves);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.flags = flag0_output | flag2_sample;
+    auto &r = initial.pe[0].data[0];
+    r[5] = std::uint64_t{new_directions} << 8;
+    r[6] = std::uint64_t{flag0_output | flag0_level | flag1_level} << 8;
+    r[7] = std::uint64_t{new_directions | flag2_output} << 8;
+    fixture::install(core, native, initial);
+    const auto start = core.save();
+    check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == flag0_output &&
+              core.registers().flag_latches == flag0_level &&
+              core.registers().flags == initial.flags,
+          "ISA FLAGS move changed input samples or drove its output too early");
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa &&
+              core.flag_outputs() == (flag0_output | flag0_level),
+          "ISA FLAGS move failed to drive the selected pin");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 2 &&
+              core.flag_outputs() == (flag0_output | flag0_level) &&
+              core.registers().flag_latches == 0 &&
+              core.registers().flags == (new_directions | flag2_sample),
+          "VISA FLAGS move did not retire its direction and level updates independently");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 4 &&
+              core.flag_outputs() == new_directions &&
+              core.registers().flags == (new_directions | flag2_sample),
+          "false VISA FLAGS move altered the preceding write or checked its inactive operand");
+    const auto settled = core.state();
+    core.restore(start);
+    check(!core.run(4).has_fault && core.state() == settled &&
+              core.flag_outputs() == new_directions,
+          "batched FLAGS moves changed the retired or effective state");
+    const auto refusal = core.run(1);
+    check(refusal.has_fault && refusal.fault.reason == sharc::FaultReason::unsupported_feature &&
+              refusal.fault.address == visa + 4 && refusal.fault.instruction_bits == 32 &&
+              refusal.progress.instructions == 0 && core.flag_outputs() == new_directions &&
+              core.registers() == settled.registers,
+          "FLAGS move changed the same pin's direction and level");
+  }
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -1340,6 +1404,47 @@ void visa_immediate_offset_memory() {
                 core.registers().pc == visa + 4 && core.registers().dag[0][9].index == pm + 3 &&
                 std::ranges::equal(std::span(ram).last(expected.size()), expected),
             "Type 4b store lost its program-space word or postmodify");
+    }
+  }
+}
+
+void visa_register_offset_memory() {
+  constexpr std::uint32_t visa = 0x120420;
+  constexpr std::uint32_t dm = 0x90300;
+  constexpr std::uint32_t storage = 11;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint64_t source = 0x7856341200;
+  constexpr std::uint64_t addend = 0x102030400;
+  constexpr std::uint32_t modifier_minus_one = 0xffffffff;
+  constexpr std::array<std::uint16_t, 3> words{
+      0x54c0, 0x8100, 0x1223 // IF EQ R2 = R2 + R3, DM(I2,M3) = R2.
+  };
+  constexpr std::array<std::byte, 4> stored{
+      std::byte{0x12}, std::byte{0x34}, std::byte{0x56}, std::byte{0x78}};
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, words);
+  program.code.variants.front().layout.regions.push_back(fixture::normal_region(dm, 1, storage));
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    for (const bool selected : {false, true}) {
+      std::array<std::byte, 4> ram{};
+      sharc::Core core(program.memory(storage, ram), mode);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      core.reset(fixture::code_address);
+      auto registers = core.registers();
+      registers.dag[0][2].index = dm + (selected ? 0U : 1U);
+      registers.dag[0][3].modifier = modifier_minus_one;
+      registers.pe[0].astat = static_cast<std::uint32_t>(selected);
+      registers.pe[0].data[0][2] = source;
+      registers.pe[0].data[0][3] = addend;
+      core.set_registers(registers);
+      check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+            "failed to enter VISA Type 3a fixture");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3 &&
+                core.registers().pe[0].data[0][2] == (selected ? source + addend : source) &&
+                core.registers().dag[0][2].index == (selected ? dm - 1 : dm + 1) &&
+                ram == (selected ? stored : std::array<std::byte, 4>{}),
+            "Type 3a lost its old store operand, parallel compute, modifier or predicate");
     }
   }
 }
@@ -1606,9 +1711,11 @@ int main() {
     cache_rejects_program_follower();
     visa_control_flow();
     visa_compact_register_moves();
+    flag_register_moves();
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_offset_memory();
+    visa_register_offset_memory();
     mode_data_write();
     mode_register_moves();
     mode_memory_loads();

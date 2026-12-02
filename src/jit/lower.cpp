@@ -491,9 +491,15 @@ unsigned system_bit_register(const Instruction &op) {
   return sreg_prefix | static_cast<unsigned>((op.word >> register_shift) & 15);
 }
 
-bool writes_flags(const Instruction &op) {
+bool writes_flag_bits(const Instruction &op) {
   return op.type == system_bit_type && system_bit_register(op) == flags_ureg &&
          !tests_system_bits(system_bit_operation(op));
+}
+
+bool writes_flag_value(const Instruction &op) {
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && move.destination == flags_ureg && data_register(move.source);
 }
 
 // Programming Reference rev. 2.4, A-5. Preserve the other bits on full writes.
@@ -975,8 +981,9 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   }
   const bool readable = ordinary_ureg(move.source) || move.source == px_register ||
                         readable_control_register(move.source);
-  if (!readable || (!writable_ureg(move.destination) && !writes_mode_value(instruction)) ||
-      !supported_compute(instruction.compute)) {
+  const bool writable = writable_ureg(move.destination) || writes_mode_value(instruction) ||
+                        writes_flag_value(instruction);
+  if (!readable || !writable || !supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
@@ -1068,7 +1075,7 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
   }
   const auto reg = system_bit_register(op);
   if (writes_mode_bits(op) || writes_interrupt_bits(op) || writes_lirptl_mask(op)) { return; }
-  if (writes_flags(op)) {
+  if (writes_flag_bits(op)) {
     const auto mask = static_cast<std::uint32_t>(op.word);
     const auto levels = mask & flag_level_mask;
     if ((mask & (levels << 1)) != 0) {
@@ -1183,7 +1190,8 @@ bool visa_classic_lowering(const Instruction &op) {
     return !register_count(op) && count >= 2 && (op.word & maximum_pc) == parcels_per_word;
   }
   return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
-         op.type == absolute_memory_type || op.type == immediate_move_type ||
+         op.type == absolute_memory_type || op.type == register_offset_memory_type ||
+         op.type == immediate_move_type ||
          (op.type == immediate_shift_type && !conditional_memory(op)) ||
          op.type == system_bit_type || op.type == nop_type;
 }
@@ -2106,6 +2114,8 @@ private:
   llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
   void
   write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  void
+  write_flag_value(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   void write_mode(const Values &values,
                   const Instruction &op,
                   llvm::Value *stall,
@@ -2627,6 +2637,45 @@ void Lowering::write_flag_bits(const Values &values,
   if (levels != 0) {
     store(change_system_bits(latches, builder_.getInt32(levels), operation), flag_latch_slot);
   }
+}
+
+void Lowering::write_flag_value(const Values &values,
+                                const Instruction &op,
+                                bool partial,
+                                llvm::Value *stall) {
+  auto *selected = scalar_move_condition(values, op);
+  auto *raw = read_register(values, op, register_move(op).source);
+  auto *word = builder_.CreateExtractElement(fixed_word(raw), builder_.getInt32(0));
+  auto *flags = load(32, flags_slot);
+  auto *latches = load(32, flag_latch_slot);
+  auto *direction_mask = builder_.getInt32(flag_direction_mask);
+  auto *old_directions = builder_.CreateAnd(flags, direction_mask);
+  auto *new_directions = builder_.CreateAnd(word, direction_mask);
+  auto *old_outputs = builder_.CreateLShr(old_directions, 1);
+  auto *input_samples = builder_.CreateAnd(flags, builder_.getInt32(flag_level_mask));
+  auto *old_levels =
+      builder_.CreateOr(builder_.CreateAnd(latches, old_outputs),
+                        builder_.CreateAnd(input_samples, builder_.CreateNot(old_outputs)));
+  // PRM A-13 requires separate writes for a direction change and a new pin level.
+  auto *changed_directions =
+      builder_.CreateLShr(builder_.CreateXor(old_directions, new_directions), 1);
+  auto *conflict = builder_.CreateAnd(changed_directions, builder_.CreateXor(old_levels, word));
+  auto *allowed = builder_.CreateOr(builder_.CreateNot(selected), builder_.CreateIsNull(conflict));
+  instruction_guard(values, op, allowed, partial, NativeExit::unsupported_flag_write);
+
+  auto *stable_outputs = builder_.CreateAnd(old_outputs, builder_.CreateLShr(new_directions, 1));
+  auto *new_latches =
+      builder_.CreateOr(builder_.CreateAnd(word, stable_outputs),
+                        builder_.CreateAnd(latches, builder_.CreateNot(stable_outputs)));
+  auto *old_drivers = builder_.CreateOr(old_directions, latches);
+  store(builder_.CreateSelect(selected, old_drivers, load(32, previous_flag_output_slot)),
+        previous_flag_output_slot);
+  store(builder_.CreateSelect(
+            selected, control_effect_deadline(values, stall), load(64, flag_effect_slot)),
+        flag_effect_slot);
+  store(builder_.CreateSelect(selected, builder_.CreateOr(new_directions, input_samples), flags),
+        flags_slot);
+  store(builder_.CreateSelect(selected, new_latches, latches), flag_latch_slot);
 }
 
 void Lowering::system_bit_instruction(Values &values, const Instruction &op) {
@@ -3706,12 +3755,16 @@ void Lowering::instruction(Values &values,
     write_mode(values, op, stall, partial);
     return;
   }
+  if (writes_flag_value(op)) {
+    write_flag_value(values, op, partial, stall);
+    return;
+  }
   if (op.type == immediate_move_type) {
     immediate_instruction(values, op, partial);
     return;
   }
   if (op.type == system_bit_type) {
-    if (writes_flags(op)) {
+    if (writes_flag_bits(op)) {
       write_flag_bits(values, op, partial, stall);
     } else if (writes_interrupt_bits(op)) {
       write_interrupt_control(values, op, stall);
@@ -7895,7 +7948,8 @@ void Lowering::build_instruction_nodes() {
   for (std::size_t i = 0; i < instructions_.size(); ++i) {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
-    if (writes_flags(op) || writes_mode(op) || writes_lirptl_mask(op)) {
+    if (writes_flag_bits(op) || writes_flag_value(op) || writes_mode(op) ||
+        writes_lirptl_mask(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op)) { timed_control_writes_.insert(op.address); }

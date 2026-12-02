@@ -63,7 +63,10 @@ an immediate count of at least two. Its body occupies three short words.
 Uncompressed VISA direct ordinary flow, absolute memory, immediate register
 moves, system bit operations and NOP reuse the classic lowering. Type 5b
 uses the classic conditional register transfer with the compressed no-compute
-tag. Type 4b uses the same signed six-bit offset, predicate and DAG writeback
+tag. Uncompressed Type 3a uses the classic register-offset transfer path.
+An installed fixture verifies a postmodified DM store with parallel compute
+on the source, including its old store operand and a false predicate.
+Type 4b uses the same signed six-bit offset, predicate and DAG writeback
 as Type 4a transfers. Installed images exercise a predicated premodified DM
 read and a postmodified PM write at two-parcel boundaries. Type 17b extends
 its signed 16-bit immediate to the 32-bit register input, following the
@@ -515,6 +518,12 @@ samples. The output latch is independent and writes change effective drives
 one processor clock after retirement. A level write to an input faults before
 retirement. A single operation that selects both the direction and level of
 the same pin is invalid. Level toggle feedback timing remains open.
+Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
+parallel compute. The PEx predicate selects the write. Input samples survive
+the write, and pin levels can change on outputs whose direction is unchanged.
+A direction change preserves the output latch and is refused if the operand
+also changes that pin's level. Installed fixtures check the pending effect,
+a false VISA predicate, a direction change, and a conflicting operand.
 Type 18a SET, CLR and TGL also write MODE1.IRPTEN and MODE1.NESTM. The
 register readback changes at retirement. Interrupt admission sees the new
 mode after one additional processor clock. The Decode hold applies to the
