@@ -1647,6 +1647,140 @@ void mode_data_write() {
         "MODE1 write with a mode-dependent decoded successor did not refuse atomically");
 }
 
+void mode_lane_and_load_writes() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t broadcast_pm = 1U << 22;
+  constexpr std::uint32_t broadcast_dm = 1U << 23;
+  constexpr std::uint32_t short_sign = 1U << 14;
+  constexpr auto lane_modes = simd | broadcast_pm | broadcast_dm;
+  constexpr auto enabled_modes = lane_modes | short_sign;
+  constexpr std::uint64_t set_mode = 0x140200000000;
+  constexpr std::uint64_t clear_mode = 0x142200000000;
+  constexpr std::uint64_t dm_broadcast = 0x52fe02000000; // R4 = DM(I1,M3).
+  constexpr std::uint64_t pm_broadcast = 0x52ff03000000; // R6 = PM(I9,M11).
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint32_t dm = 0x90500;
+  constexpr std::uint32_t pm = 0x90700;
+  constexpr std::uint32_t short_address = 0x100020;
+  constexpr unsigned storage = 37;
+  constexpr unsigned raw_shift = 8;
+  constexpr std::uint64_t dm_raw = 0x135700;
+  constexpr std::uint64_t pm_raw = 0x246800;
+  constexpr std::uint64_t signed_x = 0xffff912300;
+  constexpr std::uint64_t signed_y = 0xffff800500;
+  constexpr std::uint64_t unsigned_x = 0x912300;
+  constexpr std::uint64_t unsigned_y = 0x800500;
+  constexpr std::uint64_t short_r8 = 0x100800000000 | short_address;
+  constexpr std::uint64_t short_r10 = 0x100a00000000 | short_address;
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+  constexpr auto cell_bytes = sizeof(std::uint16_t);
+  constexpr unsigned short_cells = 3;
+  constexpr auto short_offset = 2 * word_bytes;
+  constexpr auto byte_count = short_offset + (short_cells * cell_bytes);
+  constexpr std::array<std::byte, byte_count> seed{std::byte{0x57},
+                                                   std::byte{0x13},
+                                                   {},
+                                                   {},
+                                                   std::byte{0x68},
+                                                   std::byte{0x24},
+                                                   {},
+                                                   {},
+                                                   std::byte{0x23},
+                                                   std::byte{0x91},
+                                                   {},
+                                                   {},
+                                                   std::byte{0x05},
+                                                   std::byte{0x80}};
+  const auto add = fixture::add(0, 0, 2);
+  fixture::Program program(std::array{set_mode | enabled_modes,
+                                      nop,
+                                      add,
+                                      dm_broadcast,
+                                      pm_broadcast,
+                                      short_r8,
+                                      clear_mode | short_sign,
+                                      nop,
+                                      short_r10,
+                                      clear_mode | lane_modes,
+                                      nop,
+                                      add});
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(dm, 1, storage));
+  auto program_data = fixture::normal_region(pm, 1, storage);
+  program_data.space = sharc::MemorySpace::program;
+  program_data.byte_offset = word_bytes;
+  regions.push_back(program_data);
+  regions.push_back({.view = sharc::MemoryView::short_word,
+                     .first = short_address,
+                     .count = short_cells,
+                     .storage_id = storage,
+                     .byte_offset = short_offset,
+                     .byte_stride = cell_bytes,
+                     .initialized = true});
+  for (const auto mode : fixture::numeric_modes) {
+    auto ram = seed;
+    const auto native = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, lane_modes}});
+    sharc::Core core(program.memory(storage, ram), mode);
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.dag[0][1].index = dm;
+    initial.dag[0][9].index = pm;
+    initial.pe[0].data[0][2] = 1U << raw_shift;
+    initial.pe[1].data[0][2] = 3U << raw_shift;
+    fixture::install(core, native, initial);
+    const auto start = core.save();
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().mode1 == enabled_modes,
+          "MODE1 did not expose the new bits at retirement");
+    const auto pending = core.save();
+    check(fixture::completed(core.run_until(3), 1, 2),
+          "MODE1 lane and load enable missed the decode hold");
+    check(fixture::completed(core.run(4), 4, 4), "enabled lane or memory access failed");
+    const auto &x = core.state().registers.pe[0].data[0];
+    const auto &y = core.state().registers.pe[1].data[0];
+    check(x[0] == (1U << raw_shift) && y[0] == (3U << raw_shift) && x[4] == dm_raw &&
+              y[4] == dm_raw && x[6] == pm_raw && y[6] == pm_raw && x[8] == signed_x &&
+              y[8] == signed_y,
+          "MODE1 lane, broadcast or sign effect did not reach the selected unit");
+    check(fixture::completed(core.run(3), 3, 4) && core.registers().mode1 == lane_modes &&
+              x[10] == unsigned_x && y[10] == unsigned_y,
+          "a short-sign-only write was invisible inside the same native context");
+    check(fixture::completed(core.run(3), 3, 4) && core.registers().mode1 == 0 &&
+              x[0] == (2U << raw_shift) && y[0] == (3U << raw_shift),
+          "cleared MODE1 lane bits left PEy active");
+    const auto final = core.state();
+    constexpr unsigned final_cycles = 15;
+    core.restore(pending);
+    check(!core.run_until(final_cycles).has_fault && core.state() == final,
+          "snapshot lost a pending MODE1 lane change");
+    core.restore(start);
+    constexpr unsigned instructions = 12;
+    check(fixture::completed(core.run(instructions), instructions, final_cycles) &&
+              core.state() == final,
+          "grouped MODE1 lane and load writes changed the result");
+  }
+}
+
+void mode_simd_successor_guard() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint64_t set_simd = 0x140200000000 | (1U << 21);
+  constexpr std::uint64_t write_ustat = 0x140000000001;
+  fixture::Program program(std::array{set_simd, write_ustat});
+  const auto native = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  sharc::Registers initial;
+  initial.pc = base;
+  fixture::install(core, native, initial);
+  const auto before = core.registers();
+  const auto refused = core.run(2);
+  check(refused.has_fault && refused.fault.address == base &&
+            refused.fault.instruction == set_simd && refused.progress == sharc::Progress{} &&
+            core.registers() == before,
+        "SIMD MODE1 write admitted a lane-dependent decoded successor");
+}
+
 void mode_register_moves() {
   constexpr std::uint32_t base = fixture::code_address;
   constexpr std::uint32_t mode1 = 0x72;
@@ -1867,6 +2001,8 @@ int main() {
     visa_register_offset_memory();
     visa_parallel_memory_packets();
     mode_data_write();
+    mode_lane_and_load_writes();
+    mode_simd_successor_guard();
     mode_register_moves();
     mode_memory_loads();
     visa_interrupt_return();

@@ -100,7 +100,8 @@ its three-parcel step, mixed-width successor, logical left shift and signed
 arithmetic right shift. The compound Type 6a memory form remains open in VISA.
 
 MODE1 bit operations can update interrupt controls, rounding, circular
-buffer control, register banks and multiplier register selection. Immediate
+buffer control, register banks, multiplier register selection, PEy enable,
+indexed broadcast and short-word sign extension. Immediate
 writes, unconditional USTAT transfers and absolute memory loads preserve
 bits outside the writable register and guard changes to other control fields.
 Type 14a loads use the same timed effect in ISA and VISA. A changed data mode
@@ -108,7 +109,9 @@ requires a declared mode-independent successor outside live loops and delay
 slots. A native grant retires the write, preserves the pending effect and
 resumes in the matching prepared mode. Installed fixtures check bank changes,
 reserved bits, exact clock bounds and snapshot replay, including a refused
-write before a mode-dependent successor. Other MODE1 mutations remain open.
+write before a mode-dependent successor. They also check the transition between
+SISD and SIMD, DM and PM broadcast, and a sign-extension change within the
+same prepared context. Other MODE1 mutations remain open.
 
 LIRPTL BIT SET, CLR and TGL update the ten source masks while preserving
 latches, service pointers and reserved bits. With IRPTEN enabled, the write
