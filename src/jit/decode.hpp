@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <sharc/core.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -96,6 +97,12 @@ struct MemoryMoves {
 
 inline constexpr std::string_view io_read_role = "read";
 inline constexpr std::string_view io_write_role = "write";
+
+[[nodiscard]] inline std::span<const std::uint32_t> mode1_contexts(const CompileOptions &options) {
+  if (options.mode1_contexts) { return *options.mode1_contexts; }
+  return {};
+}
+
 void validate_options(const CompileOptions &options, std::string_view identity);
 
 [[nodiscard]] Compute decode_compute(const Instruction &instruction, std::string_view identity);

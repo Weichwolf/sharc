@@ -191,9 +191,11 @@ struct CompileOptions {
   ExecutionMode mode{ExecutionMode::strict};
   MemoryMode memory_mode{MemoryMode::exact};
   std::vector<CallbackBinding> callbacks;
-  // Compile only the relevant MODE1 bits from this supplied context.
-  // Execution checks those bits at each native entry or resume.
+  // When supplied, compile only the relevant MODE1 bits of these contexts.
+  // A single context is included alongside the list. Execution checks the
+  // relevant bits at each native entry or resume.
   std::optional<std::uint32_t> mode1_context = std::nullopt;
+  std::optional<std::vector<std::uint32_t>> mode1_contexts = std::nullopt;
 };
 
 struct NativeSymbol {
