@@ -506,7 +506,8 @@ bool writes_flag_value(const Instruction &op) {
 constexpr std::uint32_t writable_mode_bits = 0x01e1fcff;
 constexpr std::uint32_t supported_mode_data_bits =
     circular_mode | rounding32_mode | dag1_low_mode | dag1_high_mode | dag2_low_mode |
-    dag2_high_mode | low_bank_mode | high_bank_mode | multiplier_swap_mode;
+    dag2_high_mode | low_bank_mode | high_bank_mode | multiplier_swap_mode | short_sign_mode |
+    simd_mode | broadcast1_mode | broadcast9_mode;
 
 bool writes_mode_bits(const Instruction &op) {
   constexpr auto writable = interrupt_mode_bits | supported_mode_data_bits;
@@ -2594,6 +2595,11 @@ void Lowering::write_mode(const Values &values,
       // The already decoded successor must be independent of the older mode.
       auto *ordinary = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
                                           builder_.CreateIsNull(load(64, delayed_target_slot)));
+      const auto &successor = instructions_[next->second];
+      if (successor.type != nop_type && !writes_mode(successor)) {
+        auto *simd_change = builder_.CreateAnd(changed, builder_.getInt32(simd_mode));
+        ordinary = builder_.CreateAnd(ordinary, builder_.CreateIsNull(simd_change));
+      }
       allowed = builder_.CreateOr(allowed, ordinary);
     }
     instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
@@ -4575,7 +4581,8 @@ llvm::Value *Lowering::load_word(llvm::Value *payload, llvm::Value *view) {
     return normal;
   }
   auto *short_word = builder_.CreateTrunc(payload, builder_.getInt16Ty());
-  auto *mode = builder_.CreateAnd(function_->getArg(unit_mode), builder_.getInt32(short_sign_mode));
+  auto *live_mode = tracks_mode_writes_ ? load(32, mode_slot) : function_->getArg(unit_mode);
+  auto *mode = builder_.CreateAnd(live_mode, builder_.getInt32(short_sign_mode));
   auto *sign = builder_.CreateICmpNE(mode, builder_.getInt32(0));
   auto *short_value = builder_.CreateSelect(sign,
                                             builder_.CreateSExt(short_word, builder_.getInt32Ty()),
