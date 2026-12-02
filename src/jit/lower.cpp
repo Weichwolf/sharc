@@ -164,6 +164,7 @@ constexpr std::uint64_t delayed_branch = std::uint64_t{1} << 26;
 constexpr std::uint64_t else_compute = std::uint64_t{1} << 25;
 constexpr std::uint64_t clear_interrupt_branch = std::uint64_t{1} << 24;
 constexpr std::uint64_t loop_reentry = std::uint64_t{1} << 24;
+constexpr std::uint64_t compact_delayed_return = std::uint64_t{1} << 38;
 constexpr std::uint64_t compact_loop_reentry = std::uint64_t{1} << 32;
 // Programming Reference 2.4, 4-19: three pipeline bubbles on a taken jump.
 constexpr unsigned branch_penalty = 3;
@@ -698,6 +699,9 @@ bool writes_astat(const Instruction &op) {
 }
 
 bool delayed(const Instruction &op) {
+  if (op.type == return_branch_type && op.bits == short_instruction_bits) {
+    return (op.word & compact_delayed_return) != 0;
+  }
   return branch(op) && (op.word & delayed_branch) != 0;
 }
 
@@ -1220,9 +1224,8 @@ void validate_register_modify(const Instruction &instruction, std::string_view i
 bool visa_compact_flow(const Instruction &op) {
   if (op.bits != short_instruction_bits) { return false; }
   if (op.type == nop_type) { return op.word == (std::uint64_t{1} << 32); }
-  constexpr auto compact_delay = std::uint64_t{1} << 38;
-  return op.type == return_branch_type && (op.word & compact_delay) == 0 &&
-         (!interrupt_return(op) || !return_reenters_loop(op));
+  return op.type == return_branch_type &&
+         (!interrupt_return(op) || (!delayed(op) && !return_reenters_loop(op)));
 }
 
 bool visa_classic_lowering(const Instruction &op) {
@@ -1237,7 +1240,8 @@ bool visa_classic_lowering(const Instruction &op) {
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type) { return !delayed(op) && !return_reenters_loop(op); }
   if (op.type == counted_loop_type) { return true; }
-  return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
+  return (op.type == direct_branch_type && !loop_abort(op) &&
+          (!delayed(op) || call_branch_instruction(op))) ||
          (op.type == computed_branch_type && call_branch_instruction(op) && !delayed(op) &&
           op.compute.kind == ComputeKind::none) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||

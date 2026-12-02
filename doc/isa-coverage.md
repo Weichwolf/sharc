@@ -101,6 +101,13 @@ including the tagged final turn and snapshot replay. Interrupts at an unlooped
 VISA boundary enter the declared native vector. The installed P6 fixture
 jumps from that vector to a compact handler and checks the tagged short-word
 frame, false predicate, precise compact fault and restored continuation.
+Type 8a executes delayed direct CALL with decoded VISA slots. An installed
+fixture checks both outcomes of its predicate, the tagged return address and
+the exact transfer boundary with a two-parcel slot followed by a one-parcel
+slot. Compact RTS (DB) follows the return packet's delay bit and executes both
+slots before resuming the caller. The installed tests check ordinary return,
+RTS (DB, LR) within a counted loop, and the saved state after return issue.
+
 Type 9b executes PC-relative and indirect branches without parallel compute.
 Its delayed form follows the two decoded successor instructions and saves the
 address after both slots for CALL. The installed fixtures check a backward
