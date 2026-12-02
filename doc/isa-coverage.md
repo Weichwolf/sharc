@@ -9,7 +9,7 @@ is claimed.
 | Area | Required evidence | Status |
 |---|---|---|
 | Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP and immediate RTS/RTI, selected uncompressed forms and immediate single-body counted DO |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP, immediate RTS including LR, immediate RTI, selected uncompressed forms and immediate single-body counted DO |
 | Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
@@ -90,7 +90,9 @@ its signed 16-bit immediate to the 32-bit register input, following the
 legacy `imm16visa` range in the SHARC+ programming
 reference. The compact register fixture verifies two-parcel PC advances,
 signed boundaries, a false predicate and a DAG modifier write. Compact NOP
-and immediate RTS/RTI use their one-parcel length. Interrupts at an unlooped
+and immediate RTS/RTI use their one-parcel length. Compact RTS with LR restores
+the sampled continuation of a classic counted loop after its VISA callee,
+including the tagged final turn and snapshot replay. Interrupts at an unlooped
 VISA boundary enter the declared native vector. The installed P6 fixture
 jumps from that vector to a compact handler and checks the tagged short-word
 frame, false predicate, precise compact fault and restored continuation.
@@ -116,10 +118,12 @@ validation and arithmetic as classic ISA. An installed VISA image checks
 its three-parcel step, mixed-width successor, logical left shift and signed
 arithmetic right shift. The compound Type 6a memory form remains open in VISA.
 
-MODE1 bit operations can update interrupt controls, rounding, circular
-buffer control, register banks, multiplier register selection, PEy enable,
-indexed broadcast and short-word sign extension. Immediate
-writes, unconditional USTAT transfers and absolute memory loads preserve
+MODE1 bit operations can update interrupt controls, rounding, ALU saturation,
+circular buffer control, register banks, multiplier register selection, PEy enable,
+indexed broadcast and short-word sign extension. An ALUSAT-only change can
+precede a literal register write. Installed ISA and VISA fixtures check the
+Decode hold, positive and negative SIMD overflow, and snapshot replay.
+Immediate writes, unconditional USTAT transfers and absolute memory loads preserve
 bits outside the writable register and guard changes to other control fields.
 Type 14a loads use the same timed effect in ISA and VISA. A changed data mode
 requires a declared mode-independent successor outside live loops and delay

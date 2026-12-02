@@ -163,6 +163,7 @@ constexpr std::uint64_t delayed_branch = std::uint64_t{1} << 26;
 constexpr std::uint64_t else_compute = std::uint64_t{1} << 25;
 constexpr std::uint64_t clear_interrupt_branch = std::uint64_t{1} << 24;
 constexpr std::uint64_t loop_reentry = std::uint64_t{1} << 24;
+constexpr std::uint64_t compact_loop_reentry = std::uint64_t{1} << 32;
 // Programming Reference 2.4, 4-19: three pipeline bubbles on a taken jump.
 constexpr unsigned branch_penalty = 3;
 constexpr unsigned delay_slot_count = 2;
@@ -507,7 +508,7 @@ constexpr std::uint32_t writable_mode_bits = 0x01e1fcff;
 constexpr std::uint32_t supported_mode_data_bits =
     circular_mode | rounding32_mode | dag1_low_mode | dag1_high_mode | dag2_low_mode |
     dag2_high_mode | low_bank_mode | high_bank_mode | multiplier_swap_mode | short_sign_mode |
-    simd_mode | broadcast1_mode | broadcast9_mode;
+    simd_mode | broadcast1_mode | broadcast9_mode | saturation_mode;
 
 bool writes_mode_bits(const Instruction &op) {
   constexpr auto writable = interrupt_mode_bits | supported_mode_data_bits;
@@ -536,12 +537,20 @@ bool writes_mode(const Instruction &op) {
   return writes_mode_bits(op) || writes_mode_value(op) || loads_mode_from_memory(op);
 }
 
-bool mode_write_successor(const Instruction &op) {
-  if (op.type == nop_type || op.type == system_bit_type || writes_mode_value(op)) { return true; }
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+std::uint32_t mode_write_successor_mask(const Instruction &op) {
+  if (op.type == nop_type || writes_mode_bits(op) || writes_mode_value(op)) {
+    return supported_mode_data_bits;
+  }
+  // Literal register writes do not use ALU saturation, but can depend on
+  // other MODE1 bits that select banks or processing elements.
+  if (op.type == immediate_move_type) { return saturation_mode; }
+  constexpr auto compatible_without_simd = supported_mode_data_bits & ~simd_mode;
+  if (op.type == system_bit_type) { return compatible_without_simd; }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return 0; }
   const auto move = register_move(op);
-  return !move.swap && user_status(move.destination) &&
-         (user_status(move.source) || move.source == mode1_ureg);
+  const bool status_move = !move.swap && user_status(move.destination) &&
+                           (user_status(move.source) || move.source == mode1_ureg);
+  return status_move ? compatible_without_simd : 0;
 }
 
 bool writes_interrupt_bits(const Instruction &op) {
@@ -633,6 +642,11 @@ bool program_data_access(const Instruction &op) {
 
 bool interrupt_return(const Instruction &op) {
   return op.type == return_branch_type && (op.word >> flow_opcode_shift) == rti_opcode;
+}
+
+bool return_reenters_loop(const Instruction &op) {
+  const auto bit = op.bits == short_instruction_bits ? compact_loop_reentry : loop_reentry;
+  return (op.word & bit) != 0;
 }
 
 bool call_branch_instruction(const Instruction &op) {
@@ -1187,8 +1201,9 @@ void validate_register_modify(const Instruction &instruction, std::string_view i
 bool visa_compact_flow(const Instruction &op) {
   if (op.bits != short_instruction_bits) { return false; }
   if (op.type == nop_type) { return op.word == (std::uint64_t{1} << 32); }
-  constexpr auto compact_delay_or_lr = (std::uint64_t{1} << 38) | (std::uint64_t{1} << 32);
-  return op.type == return_branch_type && (op.word & compact_delay_or_lr) == 0;
+  constexpr auto compact_delay = std::uint64_t{1} << 38;
+  return op.type == return_branch_type && (op.word & compact_delay) == 0 &&
+         (!interrupt_return(op) || !return_reenters_loop(op));
 }
 
 bool visa_classic_lowering(const Instruction &op) {
@@ -1200,7 +1215,7 @@ bool visa_classic_lowering(const Instruction &op) {
            op.type == parallel_memory_type || op.type == computed_branch_type;
   }
   if (op.bits != full_instruction_bits) { return false; }
-  if (op.type == return_branch_type) { return !delayed(op) && (op.word & loop_reentry) == 0; }
+  if (op.type == return_branch_type) { return !delayed(op) && !return_reenters_loop(op); }
   if (op.type == counted_loop_type) {
     const auto shape = loop_shape(op);
     const auto displacement = static_cast<std::uint32_t>(op.word) & maximum_pc;
@@ -2606,16 +2621,17 @@ void Lowering::write_mode(const Values &values,
                                        builder_.getInt32(supported_mode_data_bits));
     auto *allowed = builder_.CreateIsNull(changed);
     const auto next = addresses_.find(next_pc(op));
-    if (next != addresses_.end() && mode_write_successor(instructions_[next->second])) {
+    if (next != addresses_.end()) {
       // The already decoded successor must be independent of the older mode.
-      auto *ordinary = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
-                                          builder_.CreateIsNull(load(64, delayed_target_slot)));
       const auto &successor = instructions_[next->second];
-      if (successor.type != nop_type && !writes_mode(successor)) {
-        auto *simd_change = builder_.CreateAnd(changed, builder_.getInt32(simd_mode));
-        ordinary = builder_.CreateAnd(ordinary, builder_.CreateIsNull(simd_change));
+      const auto compatible = mode_write_successor_mask(successor);
+      if (compatible != 0) {
+        auto *ordinary = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
+                                            builder_.CreateIsNull(load(64, delayed_target_slot)));
+        auto *sensitive_change = builder_.CreateAnd(changed, builder_.getInt32(~compatible));
+        ordinary = builder_.CreateAnd(ordinary, builder_.CreateIsNull(sensitive_change));
+        allowed = builder_.CreateOr(allowed, ordinary);
       }
-      allowed = builder_.CreateOr(allowed, ordinary);
     }
     instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
   }
@@ -5273,7 +5289,7 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
   auto *tagged = builder_.CreateICmpNE(builder_.CreateAnd(top, builder_.getInt32(pc_sequencer_tag)),
                                        builder_.getInt32(0));
   auto *allowed = builder_.CreateNot(tagged);
-  const bool reentry = (op.word & loop_reentry) != 0;
+  const bool reentry = return_reenters_loop(op);
   if (reentry) {
     auto *call = builder_.CreateICmpNE(builder_.CreateAnd(top, builder_.getInt32(pc_call_tag)),
                                        builder_.getInt32(0));
@@ -5309,7 +5325,7 @@ llvm::Value *Lowering::check_loop_return(const Values &values,
                                          bool partial) {
   auto *slot = loop_cell(loop_call_slot, popped_depth, 64);
   auto *pending = builder_.CreateLoad(builder_.getInt64Ty(), slot);
-  if ((op.word & loop_reentry) == 0) {
+  if (!return_reenters_loop(op)) {
     llvm::Value *ordinary = builder_.CreateICmpEQ(pending, builder_.getInt64(0));
     if (has_plain_loop_returns_) {
       // A CALL before the end word reached Fetch1 has no sampled count
@@ -5819,7 +5835,7 @@ void Lowering::redirect(Values values, const Instruction &op, llvm::Value *targe
     }
   }
   if (op.type == return_branch_type) {
-    if (!reentry_calls_.empty() && ((op.word & loop_reentry) != 0 || has_plain_loop_returns_)) {
+    if (!reentry_calls_.empty() && (return_reenters_loop(op) || has_plain_loop_returns_)) {
       resume_loop_tail(values, target);
     }
     return_to_caller(values, target, partial);
