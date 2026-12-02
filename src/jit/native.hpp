@@ -194,6 +194,7 @@ enum ControlSlot : std::uint8_t {
   io_word,
   cache_flush_latency,
   cache_possible_fill,
+  fault_memory_write,
   control_count
 };
 enum class NativeExit : std::uint8_t {

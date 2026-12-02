@@ -10,6 +10,7 @@
 #include <sharc/memory.hpp>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1855,6 +1856,82 @@ void visa_compact_register_memory() {
   }
 }
 
+void visa_short_dm_transfer() {
+  constexpr std::uint32_t visa = 0x120530;
+  constexpr std::uint32_t dm = 0x90d00;
+  constexpr std::uint32_t unmapped = dm + 6;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t minus_two = 0xfffffffe;
+  constexpr unsigned storage = 11;
+  constexpr unsigned raw_shift = 8;
+  constexpr unsigned parcel_shift = 32;
+  constexpr unsigned short_bits = 16;
+  constexpr std::uint16_t load = 0x9755;  // R5 = DM(I3,M5).
+  constexpr std::uint16_t store = 0x96b5; // DM(I3,M2) = R5.
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+  constexpr std::byte dst_x{0x21};
+  constexpr std::byte dst_y{0x42};
+  constexpr std::byte src_x{0x63};
+  constexpr std::byte src_y{0x84};
+  fixture::Program program(std::array{std::uint64_t{0}});
+  add_visa_code(program, visa, std::array{load, store});
+  auto &variant = program.code.variants.front();
+  variant.entries = {visa, visa + 1};
+  variant.layout.regions.push_back(fixture::normal_region(dm, 4, storage));
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code, {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}});
+    for (const auto mode1 : {0U, simd}) {
+      std::array<std::byte, 4 * word_bytes> ram{};
+      ram[0] = dst_x;
+      ram[word_bytes] = dst_y;
+      ram[2 * word_bytes] = src_x;
+      ram[3 * word_bytes] = src_y;
+      sharc::Core core(program.memory(storage, ram), mode);
+      core.reset(visa, sharc::InstructionSet::visa);
+      sharc::Registers initial;
+      initial.pc = visa;
+      initial.mode1 = mode1;
+      initial.pe[1].astat = 1;
+      initial.dag[0][3].index = dm + 2;
+      initial.dag[0][5].modifier = minus_two;
+      initial.dag[0][2].modifier = 2;
+      fixture::install(core, image, initial);
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 1 &&
+                core.registers().dag[0][3].index == dm &&
+                core.registers().pe[0].data[0][5] ==
+                    (std::to_integer<std::uint64_t>(src_x) << raw_shift) &&
+                core.registers().pe[1].data[0][5] ==
+                    (mode1 == simd ? std::to_integer<std::uint64_t>(src_y) << raw_shift : 0U),
+            "Type 3c load lost a lane, the one-parcel PC, or the negative postmodify");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 2 &&
+                core.registers().dag[0][3].index == dm + 2 && ram[0] == src_x &&
+                ram[word_bytes] == (mode1 == simd ? src_y : dst_y) &&
+                core.registers().pe[0].astat == initial.pe[0].astat &&
+                core.registers().pe[1].astat == initial.pe[1].astat,
+            "Type 3c store lost a lane, the positive postmodify, or unchanged ASTAT");
+
+      initial.dag[0][3].index = unmapped;
+      for (const bool write : {false, true}) {
+        initial.pc = visa + static_cast<unsigned>(write);
+        core.reset(initial.pc, sharc::InstructionSet::visa);
+        core.set_registers(initial);
+        const auto before = core.registers();
+        const auto memory = ram;
+        const auto denied = core.run(1);
+        check(
+            denied.has_fault && denied.progress == sharc::Progress{} &&
+                denied.fault.address == initial.pc && denied.fault.instruction_bits == short_bits &&
+                denied.fault.instruction == (std::uint64_t{write ? store : load} << parcel_shift) &&
+                denied.fault.detail.contains("address " + std::to_string(unmapped)) &&
+                denied.fault.detail.contains(write ? ", write" : ", read") &&
+                core.registers() == before && ram == memory,
+            "unmapped Type 3c transfer lost its operation or changed guest state");
+      }
+    }
+  }
+}
+
 void mode_data_write() {
   constexpr std::uint32_t circular = 1U << 24;
   constexpr std::uint32_t rounding = 1U << 16;
@@ -2263,6 +2340,7 @@ int main() {
     visa_parallel_memory_packets();
     visa_indexed_memory();
     visa_compact_register_memory();
+    visa_short_dm_transfer();
     mode_data_write();
     mode_lane_and_load_writes();
     mode_simd_successor_guard();

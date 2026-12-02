@@ -76,6 +76,9 @@ priority over compute, the old store operand and negative postmodification.
 The two-parcel Type 1b and Type 3b forms use the same transfer fields with the
 no-compute marker. Installed fixtures check both buses, predicated indexed
 access and preservation of ASTAT across a parallel transfer without compute.
+The one-parcel Type 3c form executes unconditional DM data-register transfers
+with register postmodify. Installed fixtures verify both directions in SISD
+and SIMD, signed modifiers, unchanged ASTAT and precise denied accesses.
 Type 4b uses the same signed six-bit offset, predicate and DAG writeback as
 Type 4a. Installed images exercise a predicated premodified DM read and a
 postmodified PM write at two-parcel boundaries. Type 15a and two-parcel Type
