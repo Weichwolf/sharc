@@ -15,6 +15,11 @@ namespace sharc::detail {
 inline constexpr std::uint8_t full_instruction_bits = 48;
 inline constexpr std::uint8_t wide_instruction_bits = 32;
 inline constexpr std::uint8_t short_instruction_bits = 16;
+
+[[nodiscard]] constexpr unsigned fetch_address_units(InstructionSet set) {
+  return set == InstructionSet::visa ? full_instruction_bits / short_instruction_bits : 1U;
+}
+
 inline constexpr std::uint32_t maximum_pc = 0xffffff;
 inline constexpr unsigned interrupt_source_count = 42;
 inline constexpr unsigned parallel_memory_type = 1;

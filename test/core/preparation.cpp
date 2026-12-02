@@ -54,6 +54,7 @@ struct Format {
 
 void verify_visa_format(const Format &item, const std::string &name) {
   constexpr unsigned short_width = 16;
+  constexpr unsigned parallel_memory_type = 1;
   constexpr unsigned compute_type = 2;
   constexpr unsigned register_move_type = 5;
   constexpr unsigned direct_type = 8;
@@ -64,8 +65,9 @@ void verify_visa_format(const Format &item, const std::string &name) {
   constexpr unsigned opcode_shift = 40;
   const bool standalone_shift =
       item.type == immediate_shift_type && (item.word >> opcode_shift) == 2;
-  const bool shared = item.type == direct_type || item.type == absolute_memory_type ||
-                      item.type == register_offset_type || item.type == immediate_move_type ||
+  const bool shared = item.type == parallel_memory_type || item.type == direct_type ||
+                      item.type == absolute_memory_type || item.type == register_offset_type ||
+                      item.type == immediate_offset_type || item.type == immediate_move_type ||
                       standalone_shift;
   const bool compact_move = item.bits == wide_width &&
                             (item.type == immediate_move_type || item.type == register_move_type ||

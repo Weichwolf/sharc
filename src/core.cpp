@@ -269,10 +269,10 @@ struct LoopPipeline {
            (address >> type_shift) != three_word_counted_type;
   }
 
-  void observe(Registers &registers) const {
-    if (observe_short(registers)) { return; }
+  void observe(Registers &registers, unsigned units) const {
+    if (observe_short(registers, units)) { return; }
     const auto pc = registers.pc;
-    const bool refilling = observe_refill(registers, pc);
+    const bool refilling = observe_refill(registers, units);
     for (auto depth = registers.loop_address_depth; depth != 0; --depth) {
       const auto frame = frames[depth - 1];
       if ((frame & detail::loop_repeat_scheduled) == 0) { continue; }
@@ -280,8 +280,9 @@ struct LoopPipeline {
       if (pc_slot + 1 != registers.pc_stack_pointer) { continue; }
       const auto end =
           (retarget != 0 ? retarget : registers.loop_address_stack[depth - 1]) & detail::maximum_pc;
-      const auto distance = (end - pc) & detail::maximum_pc;
-      if (distance >= detail::loop_fetch_distance) { continue; }
+      const auto parcels = (end - pc) & detail::maximum_pc;
+      const auto distance = parcels / units;
+      if (parcels % units != 0 || distance >= detail::loop_fetch_distance) { continue; }
       const auto start = registers.pc_stack[pc_slot];
       if (refilling) {
         // The child owns Decode, but Fetch1 may already have reached
@@ -291,23 +292,24 @@ struct LoopPipeline {
         if (pc == child_end && distance == 1) { registers.faddr = start; }
         return;
       }
-      registers.faddr = (start + detail::loop_fetch_distance - distance - 1) & detail::maximum_pc;
+      registers.faddr =
+          (start + (detail::loop_fetch_distance - distance - 1) * units) & detail::maximum_pc;
       if (distance < detail::loop_decode_distance) {
         registers.daddr =
-            (start + detail::loop_decode_distance - distance - 1) & detail::maximum_pc;
+            (start + (detail::loop_decode_distance - distance - 1) * units) & detail::maximum_pc;
       }
       return;
     }
   }
 
 private:
-  bool observe_short(Registers &registers) const {
+  bool observe_short(Registers &registers, unsigned units) const {
     const auto addresses = short_loop[detail::short_addresses];
     if ((addresses & detail::short_addresses_live) == 0) { return false; }
     const auto end =
         static_cast<std::uint32_t>(short_loop[detail::short_descriptor]) & detail::maximum_pc;
     if (short_loop[detail::short_remaining] == 0 &&
-        registers.pc != ((end + 1) & detail::maximum_pc)) {
+        registers.pc != ((end + units) & detail::maximum_pc)) {
       return false;
     }
     registers.faddr = static_cast<std::uint32_t>(addresses) & detail::maximum_pc;
@@ -316,15 +318,18 @@ private:
     return true;
   }
 
-  bool observe_refill(Registers &registers, std::uint32_t pc) const {
+  bool observe_refill(Registers &registers, unsigned units) const {
     if ((refill & detail::loop_refill_live) == 0) { return false; }
     const auto start = static_cast<std::uint32_t>(refill) & detail::maximum_pc;
     const auto end =
         static_cast<std::uint32_t>(refill >> detail::loop_refill_end_shift) & detail::maximum_pc;
-    const auto distance = (end - pc) & detail::maximum_pc;
-    if (distance >= detail::loop_decode_distance) { return false; }
-    registers.faddr = (end + detail::loop_decode_distance - distance) & detail::maximum_pc;
-    registers.daddr = (start + detail::loop_decode_distance - distance - 1) & detail::maximum_pc;
+    const auto parcels = (end - registers.pc) & detail::maximum_pc;
+    const auto distance = parcels / units;
+    if (parcels % units != 0 || distance >= detail::loop_decode_distance) { return false; }
+    registers.faddr =
+        (end + (detail::loop_decode_distance - distance) * units) & detail::maximum_pc;
+    registers.daddr =
+        (start + (detail::loop_decode_distance - distance - 1) * units) & detail::maximum_pc;
     return true;
   }
 };
@@ -1403,7 +1408,7 @@ void Core::Impl::return_from_interrupt() {
   frame.loops.interrupt_deadline =
       std::max(frame.loops.interrupt_deadline, loops.interrupt_deadline);
   loops = frame.loops;
-  loops.observe(registers);
+  loops.observe(registers, detail::fetch_address_units(state.instruction_set));
   interrupt_frames.pop_back();
   refresh_interrupt_frame();
 }
@@ -1424,16 +1429,16 @@ void Core::Impl::observe_pipeline(Progress retired) {
   if (has_visa) {
     state.instruction_set = instruction_set_at(registers.pc).value_or(state.instruction_set);
   }
+  const auto units = detail::fetch_address_units(state.instruction_set);
   if (state.instruction_set == InstructionSet::visa) {
-    constexpr auto burst = detail::full_instruction_bits / detail::short_instruction_bits;
-    registers.daddr = (registers.pc + burst * detail::loop_decode_distance) & detail::maximum_pc;
-    registers.faddr = (registers.pc + burst * detail::loop_fetch_distance) & detail::maximum_pc;
+    registers.daddr = (registers.pc + units * detail::loop_decode_distance) & detail::maximum_pc;
+    registers.faddr = (registers.pc + units * detail::loop_fetch_distance) & detail::maximum_pc;
   }
   if (!interrupt_frames.empty()) { clear_in_service_latches(registers); }
   if (delayed_target == 0) {
     if (registers.loop_address_depth != 0 || loops.refill != 0 ||
         loops.short_loop[detail::short_addresses] != 0) {
-      loops.observe(registers);
+      loops.observe(registers, units);
     }
     return;
   }

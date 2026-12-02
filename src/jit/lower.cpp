@@ -721,15 +721,19 @@ struct LoopShape {
     return length < loop_fetch_distance || (counted() && length == loop_fetch_distance);
   }
 
+  [[nodiscard]] std::uint32_t before_end(unsigned words) const {
+    return (end - words * address_units) & maximum_pc;
+  }
+
   [[nodiscard]] std::uint32_t condition_pc() const {
     if (length == 1 || length == 2) { return end; }
-    return (end - loop_decode_distance) & maximum_pc;
+    return before_end(loop_decode_distance);
   }
 
   [[nodiscard]] unsigned short_condition_tail() const { return length == 1 ? 3U : length; }
 
   [[nodiscard]] bool contains(std::uint32_t pc) const {
-    return ((pc - start) & maximum_pc) < length;
+    return ((pc - start) & maximum_pc) < length * address_units;
   }
 
   [[nodiscard]] unsigned short_threshold() const {
@@ -838,7 +842,7 @@ struct LoopPlan {
 
 LoopShape loop_shape(const Instruction &op) {
   const auto displacement = static_cast<std::uint32_t>(op.word) & maximum_pc;
-  const unsigned units = op.instruction_set == InstructionSet::visa ? 3 : 1;
+  const auto units = fetch_address_units(op.instruction_set);
   return {.start = next_pc(op),
           .end = (op.address + displacement) & maximum_pc,
           .length = displacement / units,
@@ -1185,12 +1189,17 @@ bool visa_classic_lowering(const Instruction &op) {
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type) { return !delayed(op) && (op.word & loop_reentry) == 0; }
   if (op.type == counted_loop_type) {
-    constexpr unsigned parcels_per_word = full_instruction_bits / short_instruction_bits;
+    const auto shape = loop_shape(op);
+    const auto displacement = static_cast<std::uint32_t>(op.word) & maximum_pc;
+    if (displacement > (maximum_pc >> 1) || displacement % shape.address_units != 0) {
+      return false;
+    }
     const auto count = static_cast<std::uint16_t>(op.word >> immediate_count_shift);
-    return !register_count(op) && count >= 2 && (op.word & maximum_pc) == parcels_per_word;
+    return !shape.short_body() || (shape.length == 1 && !register_count(op) && count >= 2);
   }
   return (op.type == direct_branch_type && !delayed(op) && !loop_abort(op)) ||
-         op.type == absolute_memory_type || op.type == register_offset_memory_type ||
+         op.type == absolute_memory_type || op.type == parallel_memory_type ||
+         op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
          op.type == immediate_move_type ||
          (op.type == immediate_shift_type && !conditional_memory(op)) ||
          op.type == system_bit_type || op.type == nop_type;
@@ -1490,7 +1499,9 @@ struct JumpRefill {
 
 bool overlapping_tail(const LoopShape &child, const LoopShape &parent) {
   const auto gap = (parent.end - child.end) & maximum_pc;
-  return gap != 0 && gap <= loop_fetch_distance && parent.contains((child.start - 1) & maximum_pc);
+  return child.address_units == parent.address_units && gap != 0 &&
+         gap <= loop_fetch_distance * parent.address_units &&
+         parent.contains((child.start - child.address_units) & maximum_pc);
 }
 
 bool overlapping_refill(const LoopShape &child, const LoopShape &parent) {
@@ -5896,14 +5907,14 @@ void Lowering::plan_hardware_loops(const LoopMap &shapes) {
   for (const auto &op : instructions_) {
     if (loop_setup(op)) { loop_setups_.insert(op.address); }
     if (reads_emuclk(op)) { clock_reads_.insert(op.address); }
-    if (loop_address_writes_ && not_lce_.empty() && edits_loop_address(op) &&
-        !delay_boundary(op.address)) {
+    if (op.instruction_set == InstructionSet::isa && loop_address_writes_ && not_lce_.empty() &&
+        edits_loop_address(op) && !delay_boundary(op.address)) {
       loop_address_edits_.insert(op.address);
     }
   }
-  const auto sample_site = [this](std::uint32_t pc) {
+  const auto sample_site = [this](std::uint32_t pc, unsigned units) {
     // An explicitly prepared return entry may exclude the preceding CALL.
-    return addresses_.contains(pc) || addresses_.contains((pc + 1) & maximum_pc);
+    return addresses_.contains(pc) || addresses_.contains((pc + units) & maximum_pc);
   };
   for (const auto &[end, shape] : shapes) {
     if (shape.short_body()) {
@@ -5911,10 +5922,12 @@ void Lowering::plan_hardware_loops(const LoopMap &shapes) {
       continue;
     }
     if (addresses_.contains(end)) { hardware_ends_.emplace(end, shape); }
-    const auto fetch = (end - loop_fetch_distance) & maximum_pc;
-    if (sample_site(fetch)) { loop_fetches_.emplace(fetch, shape); }
+    const auto fetch = shape.before_end(loop_fetch_distance);
+    if (sample_site(fetch, shape.address_units)) { loop_fetches_.emplace(fetch, shape); }
     const auto test = shape.condition_pc();
-    if (shape.arithmetic() && sample_site(test)) { loop_tests_.emplace(test, shape); }
+    if (shape.arithmetic() && sample_site(test, shape.address_units)) {
+      loop_tests_.emplace(test, shape);
+    }
   }
   plan_overlapping_loop_fetches(shapes);
   plan_jump_refills();
@@ -8359,11 +8372,11 @@ void validate_visa_loop_word(const Instruction &setup,
                              std::string_view identity) {
   if (setup.instruction_set == InstructionSet::visa &&
       (body.instruction_set != InstructionSet::visa || body.bits != full_instruction_bits ||
-       branch(body) || loop_setup(body))) {
+       branch(body) || (loop_setup(body) && loop_shape(body).short_body()))) {
     reject(body,
            identity,
            FaultReason::unsupported_instruction,
-           "VISA single-word DO requires a sequential uncompressed body");
+           "VISA DO requires a sequential uncompressed body and long nested loops");
   }
 }
 
@@ -8436,7 +8449,8 @@ void validate_loop_aborts(const InstructionMap &code, LoopPlan &plan, std::strin
 void validate_not_lce(const InstructionMap &code, LoopPlan &plan, std::string_view identity) {
   for (const auto &[pc, op] : code) {
     if (!observes_not_lce(*op)) { continue; }
-    const auto previous = code.find((pc - 1) & maximum_pc);
+    const auto units = fetch_address_units(op->instruction_set);
+    const auto previous = code.find((pc - units) & maximum_pc);
     if (previous != code.end() && loaded_register(*previous->second) == curlcntr_register) {
       reject(*op,
              identity,
@@ -8450,7 +8464,8 @@ void validate_not_lce(const InstructionMap &code, LoopPlan &plan, std::string_vi
       }
     }
     if (owner == nullptr || !owner->counted() ||
-        (pc != owner->start && ((owner->end - pc) & maximum_pc) > loop_fetch_distance)) {
+        (pc != owner->start &&
+         ((owner->end - pc) & maximum_pc) > loop_fetch_distance * owner->address_units)) {
       reject(*op,
              identity,
              FaultReason::unsupported_instruction,
@@ -8502,7 +8517,8 @@ void plan_counted_tails(LoopPlan &plan) {
   for (const auto *shape : ordered) {
     std::array<bool, loop_stack_capacity> used{};
     for (unsigned gap = 1; gap <= loop_fetch_distance; ++gap) {
-      const auto parent = plan.long_tail_indices.find((shape->end + gap) & maximum_pc);
+      const auto parent =
+          plan.long_tail_indices.find((shape->end + gap * shape->address_units) & maximum_pc);
       if (parent != plan.long_tail_indices.end() &&
           overlapping_tail(*shape, plan.shapes.at(parent->first))) {
         used[parent->second] = true;
