@@ -1269,7 +1269,9 @@ bool visa_classic_lowering(const Instruction &op) {
            op.type == computed_branch_type;
   }
   if (op.bits != full_instruction_bits) { return false; }
-  if (op.type == return_branch_type) { return !delayed(op) && !return_reenters_loop(op); }
+  if (op.type == return_branch_type) {
+    return !return_reenters_loop(op) && (!interrupt_return(op) || !delayed(op));
+  }
   if (op.type == counted_loop_type) { return true; }
   return (op.type == direct_branch_type && !loop_abort(op) &&
           (!delayed(op) || call_branch_instruction(op))) ||

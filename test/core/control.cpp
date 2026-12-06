@@ -1201,25 +1201,44 @@ void parallel_rts(bool otherwise, bool slots) {
   }
 }
 
-void visa_parallel_rts() {
+void visa_parallel_rts(bool delayed_return) {
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint32_t first_slot = visa + 3;
+  constexpr std::uint32_t second_slot = first_slot + 1;
+  constexpr unsigned int marker_register = 3;
+  constexpr unsigned int register_shift = 8;
+  constexpr std::uint16_t marker = 0x1234;
   const std::array words{
       jump | visa, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}};
-  const std::array<std::uint16_t, 4> parcels{0x0a00, 0, 0x1012, 1};
+  const std::uint16_t modifier = delayed_return ? 0x0400 : 0;
+  const std::array<std::uint16_t, 7> parcels{
+      0x0a00, modifier, static_cast<std::uint16_t>(rts_add), 0x0001, 0x0f83, marker, 0x0001};
   fixture::Program program(words);
   program.code.variants.front().entries.push_back(parallel_return_target);
   add_visa_code(program, visa, parcels);
   const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
   sharc::Core core(program.memory());
   fixture::install(core, image, parallel_return_registers(1));
-  fixture::check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
-                 "Classic jump missed the full-width VISA return");
-  fixture::check(fixture::completed(core.run(1), 1, 4) &&
-                     core.registers().pc == parallel_return_target &&
-                     core.registers().pe[0].data[0][0] == rts_expected_sum &&
-                     core.registers().pc_stack_pointer == 0,
-                 "VISA return did not apply its compute and resume Classic code");
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+        "Classic jump missed the full-width VISA return");
+  check(fixture::completed(core.run(1), 1, delayed_return ? 1 : 4) &&
+            core.registers().pc == (delayed_return ? first_slot : parallel_return_target) &&
+            core.registers().pe[0].data[0][0] == rts_expected_sum &&
+            core.registers().pc_stack_pointer == 0,
+        "VISA return did not compute and pop at the instruction boundary");
+  if (!delayed_return) { return; }
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == second_slot,
+        "VISA return did not reach the wide delay slot from the short slot");
+  const auto between = core.save();
+  check(fixture::completed(core.run(1), 1, 2) && core.registers().pc == parallel_return_target &&
+            core.registers().pe[0].data[0][marker_register] ==
+                (std::uint64_t{marker} << register_shift),
+        "VISA return did not retire its wide slot before entering Classic code");
+  const auto returned = core.state();
+  core.restore(between);
+  check(fixture::completed(core.run(1), 1, 2) && core.state() == returned,
+        "VISA return lost its Classic continuation on replay");
 }
 
 void cjump_boundaries(bool relative) {
@@ -3572,7 +3591,8 @@ int main() {
     deferred_delay_wake();
     cache_invalidation();
     cache_rejects_program_follower();
-    visa_parallel_rts();
+    visa_parallel_rts(false);
+    visa_parallel_rts(true);
     for (const bool otherwise : {false, true}) {
       for (const bool slots : {false, true}) { parallel_rts(otherwise, slots); }
     }
