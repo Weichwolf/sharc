@@ -1102,7 +1102,10 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
 
 void validate_memory_move(const Instruction &instruction, std::string_view identity) {
   if (instruction.type == immediate_memory_store_type) {
-    constexpr auto reserved = std::uint64_t{31} << 32;
+    constexpr auto classic_reserved = std::uint64_t{31} << 32;
+    constexpr auto compact_reserved = std::uint64_t{3} << 32;
+    const auto reserved =
+        instruction.bits == wide_instruction_bits ? compact_reserved : classic_reserved;
     if ((instruction.word & reserved) != 0) {
       reject(instruction, identity, FaultReason::invalid_encoding, "reserved immediate store bits");
     }
@@ -1240,7 +1243,7 @@ bool visa_compact_flow(const Instruction &op) {
 
 bool visa_classic_lowering(const Instruction &op) {
   if (op.type == conditional_compute_type || compact_dm_transfer(op)) { return true; }
-  if (op.type == memory_move_type) { return true; }
+  if (op.type == memory_move_type || op.type == immediate_memory_store_type) { return true; }
   if (op.bits == wide_instruction_bits) {
     return op.type == immediate_move_type || op.type == register_move_type ||
            op.type == register_modify_type || op.type == register_offset_memory_type ||

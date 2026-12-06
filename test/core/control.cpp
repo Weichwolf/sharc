@@ -2044,6 +2044,69 @@ void visa_immediate_offset_memory() {
   }
 }
 
+void visa_immediate_stores() {
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint32_t dm = 0x90100;
+  constexpr std::uint32_t pm = 0x90200;
+  constexpr std::uint32_t storage = 11;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint32_t dm_words = 4;
+  constexpr std::uint32_t pm_words = 2;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t dm_stride = 2;
+  constexpr std::uint32_t pm_stride = 3;
+  constexpr std::uint32_t pm_modifier = 9;
+  constexpr std::uint32_t pm_index = 8;
+  constexpr std::array<std::uint16_t, 8> words{0x92c4,
+                                               0x8000, // DM(I1,M3) = -32768.
+                                               0x9064,
+                                               0x7fff, // PM(I8,M9) = 32767.
+                                               0x92c0,
+                                               0x7654,
+                                               0x32ab, // DM(I1,M3) = 0x765432ab.
+                                               0x0001};
+  constexpr std::array expected{std::byte{0},    std::byte{0x80}, std::byte{0xff}, std::byte{0xff},
+                                std::byte{0},    std::byte{0x80}, std::byte{0xff}, std::byte{0xff},
+                                std::byte{0xab}, std::byte{0x32}, std::byte{0x54}, std::byte{0x76},
+                                std::byte{0xab}, std::byte{0x32}, std::byte{0x54}, std::byte{0x76},
+                                std::byte{0xff}, std::byte{0x7f}, std::byte{0},    std::byte{0},
+                                std::byte{0xff}, std::byte{0x7f}, std::byte{0},    std::byte{0}};
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, words);
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(dm, dm_words, storage));
+  auto program_data = fixture::normal_region(pm, pm_words, storage);
+  program_data.space = sharc::MemorySpace::program;
+  program_data.byte_offset = dm_words * sizeof(std::uint32_t);
+  regions.push_back(program_data);
+  constexpr std::array parcel_offsets{2U, 4U, 7U, 8U};
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    std::array<std::byte, expected.size()> ram{};
+    sharc::Core core(program.memory(storage, ram), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    core.reset(fixture::code_address);
+    auto registers = core.registers();
+    registers.mode1 = simd;
+    registers.dag[0][1].index = dm;
+    registers.dag[0][3].modifier = dm_stride;
+    registers.dag[0][pm_index].index = pm;
+    registers.dag[0][pm_modifier].modifier = pm_stride;
+    core.set_registers(registers);
+    check(fixture::completed(core.run(1), 1, 4), "failed to enter VISA Type 16 fixture");
+    for (auto offset : parcel_offsets) {
+      const auto result = core.run(1);
+      check(!result.has_fault && result.progress.instructions == 1 &&
+                core.registers().pc == visa + offset,
+            "VISA Type 16 did not retire its full packet");
+    }
+    const auto after = core.registers();
+    check(ram == expected && after.dag[0][1].index == dm + 2 * dm_stride &&
+              after.dag[0][pm_index].index == pm + pm_stride,
+          "VISA Type 16 lost immediate data, SIMD order or DAG update");
+  }
+}
+
 void visa_register_offset_memory() {
   constexpr std::uint32_t visa = 0x120420;
   constexpr std::uint32_t dm = 0x90300;
@@ -3226,6 +3289,7 @@ int main() {
     visa_immediate_shift();
     visa_immediate_shift_memory();
     visa_immediate_offset_memory();
+    visa_immediate_stores();
     visa_register_offset_memory();
     visa_parallel_memory_packets();
     visa_indexed_memory();

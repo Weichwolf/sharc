@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <llvm/ADT/ArrayRef.h>
@@ -264,12 +265,16 @@ MemoryMove memory_move(const Instruction &instruction) {
     constexpr unsigned modifier_shift = 38;
     const bool program = ((instruction.word >> dag_shift) & 1) != 0;
     const auto dag = program ? 8U : 0U;
+    const auto compact = static_cast<std::uint16_t>(instruction.word >> short_instruction_bits);
+    const auto immediate = instruction.bits == wide_instruction_bits
+                               ? static_cast<std::uint32_t>(std::bit_cast<std::int16_t>(compact))
+                               : static_cast<std::uint32_t>(instruction.word);
     return {.index = static_cast<unsigned>((instruction.word >> index_shift) & 7) + dag,
             .modifier = static_cast<unsigned>((instruction.word >> modifier_shift) & 7) + dag,
             .space = program ? MemorySpace::program : MemorySpace::data,
             .write = true,
             .addressing = MemoryAddressing::postmodified,
-            .immediate = static_cast<std::uint32_t>(instruction.word)};
+            .immediate = immediate};
   }
   const bool absolute = instruction.type == absolute_memory_type;
   const auto dag_shift = absolute ? absolute_space_shift : indexed_dag_shift;
