@@ -138,10 +138,14 @@ circular buffer control, register banks, multiplier register selection, PEy enab
 indexed broadcast and short-word sign extension. An ALUSAT-only change can
 precede a literal register write. Installed ISA and VISA fixtures check the
 Decode hold, positive and negative SIMD overflow, and snapshot replay.
+ALUSAT-only bit writes can also run before the end fetch of an owned,
+single long counted loop when the next instruction is independent of ALUSAT.
+ISA and mixed-width VISA fixtures check saturation, wrapping, the hold,
+loop completion, bounded grants and replay with a pending mode effect.
 Immediate writes, unconditional USTAT transfers and absolute memory loads preserve
 bits outside the writable register and guard changes to other control fields.
-Type 14a loads use the same timed effect in ISA and VISA. A changed data mode
-requires a declared mode-independent successor outside live loops and delay
+Type 14a loads use the same timed effect in ISA and VISA. Other data-mode
+changes require a declared mode-independent successor outside live loops and delay
 slots. A native grant retires the write, preserves the pending effect and
 resumes in the matching prepared mode. Installed fixtures check bank changes,
 reserved bits, exact clock bounds and snapshot replay, including a refused
