@@ -1253,8 +1253,7 @@ bool visa_classic_lowering(const Instruction &op) {
          op.type == register_move_type || op.type == register_modify_type ||
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
          op.type == immediate_move_type || op.type == index_modify_type ||
-         (op.type == immediate_shift_type && !conditional_memory(op)) ||
-         op.type == system_bit_type || op.type == nop_type;
+         op.type == immediate_shift_type || op.type == system_bit_type || op.type == nop_type;
 }
 
 void validate_classic_fields(const Instruction &instruction, std::string_view identity) {

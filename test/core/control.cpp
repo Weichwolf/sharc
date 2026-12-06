@@ -1923,6 +1923,74 @@ void visa_immediate_shift() {
         "VISA Type 6a ASHIFT lost the negative immediate, sign, or source");
 }
 
+void visa_immediate_shift_memory() {
+  constexpr std::uint32_t visa = 0x120500;
+  constexpr std::uint32_t dm = 0x90300;
+  constexpr std::uint32_t storage = 11;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint64_t bit_set_opcode = 0x30;
+  constexpr auto packet = (std::uint64_t{8} << 44) | (std::uint64_t{3} << 41) |
+                          (std::uint64_t{2} << 38) | (std::uint64_t{1} << 31) |
+                          (std::uint64_t{6} << 23) | (bit_set_opcode << 16) |
+                          (std::uint64_t{7} << 8) | (std::uint64_t{6} << 4) | 5;
+  constexpr std::array<std::uint16_t, 4> words{static_cast<std::uint16_t>(packet >> 32),
+                                               static_cast<std::uint16_t>(packet >> 16),
+                                               static_cast<std::uint16_t>(packet),
+                                               0x0001};
+  // IF EQ R6 = BSET R5 BY 7, DM(I3,M2) = R6, followed by a compact NOP.
+  constexpr std::uint64_t x_source = 0x1020304000;
+  constexpr std::uint64_t y_source = 0x0102030400;
+  constexpr std::uint64_t x_old = 0x7733221100;
+  constexpr std::uint64_t y_old = 0x8765432100;
+  constexpr std::uint64_t x_result = 0x102030c000;
+  constexpr std::uint64_t y_result = 0x0102038400;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::array stored{std::byte{0x11},
+                              std::byte{0x22},
+                              std::byte{0x33},
+                              std::byte{0x77},
+                              std::byte{0x21},
+                              std::byte{0x43},
+                              std::byte{0x65},
+                              std::byte{0x87}};
+  fixture::Program program(std::array{jump | visa});
+  add_visa_code(program, visa, words);
+  program.code.variants.front().layout.regions.push_back(fixture::normal_region(dm, 2, storage));
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    for (const bool selected : {false, true}) {
+      std::array<std::byte, stored.size()> ram{};
+      sharc::Core core(program.memory(storage, ram), mode);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      core.reset(fixture::code_address);
+      auto registers = core.registers();
+      registers.mode1 = simd;
+      const auto start = selected ? dm : dm + 2;
+      registers.dag[0][3].index = start;
+      registers.dag[0][2].modifier = 5;
+      registers.pe[0].astat = static_cast<std::uint32_t>(selected);
+      registers.pe[1].astat = static_cast<std::uint32_t>(selected);
+      registers.pe[0].data[0][5] = x_source;
+      registers.pe[1].data[0][5] = y_source;
+      registers.pe[0].data[0][6] = x_old;
+      registers.pe[1].data[0][6] = y_old;
+      core.set_registers(registers);
+      check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+            "failed to enter VISA Type 6a compound fixture");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3,
+            "VISA Type 6a compound packet did not retire three parcels");
+      const auto after = core.registers();
+      check(after.pe[0].data[0][6] == (selected ? x_result : x_old) &&
+                after.pe[1].data[0][6] == (selected ? y_result : y_old) &&
+                after.dag[0][3].index == start + (selected ? 5U : 0U) &&
+                ram == (selected ? stored : decltype(ram){}),
+            "VISA Type 6a lost the old store operands, predicate, or postmodify");
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 4,
+            "VISA Type 6a did not continue at the compact successor");
+    }
+  }
+}
+
 void visa_immediate_offset_memory() {
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::uint32_t dm = 0x90100;
@@ -2870,6 +2938,7 @@ int main() {
     flag_register_moves();
     visa_compact_compute();
     visa_immediate_shift();
+    visa_immediate_shift_memory();
     visa_immediate_offset_memory();
     visa_register_offset_memory();
     visa_parallel_memory_packets();

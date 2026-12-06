@@ -64,14 +64,11 @@ void verify_visa_format(const Format &item, const std::string &name) {
   constexpr unsigned counted_type = 12;
   const auto visa =
       fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits));
-  constexpr unsigned opcode_shift = 40;
-  const bool standalone_shift =
-      item.type == immediate_shift_type && (item.word >> opcode_shift) == 2;
   const bool shared = item.type == parallel_memory_type || item.type == direct_type ||
                       item.type == absolute_memory_type || item.type == register_offset_type ||
                       item.type == immediate_offset_type || item.type == immediate_move_type ||
                       item.type == register_move_type || item.type == register_modify_type ||
-                      item.type == index_modify_type || standalone_shift;
+                      item.type == index_modify_type || item.type == immediate_shift_type;
   const bool compact = item.bits == wide_width &&
                        (item.type == immediate_move_type || item.type == register_move_type ||
                         item.type == register_modify_type || item.type == register_offset_type ||
@@ -175,6 +172,16 @@ void formats() {
   fault = refusal(
       fixture::image(InstructionSet::isa, {compact_immediate_head, immediate_high, immediate_low}));
   check(fault.instruction_bits == full_width, "VISA marker must not shorten ISA");
+}
+
+void visa_shift_memory_encoding() {
+  constexpr std::uint64_t compound_shift = 0x800000001123;
+  constexpr std::uint64_t reserved_compute_bit = 1ULL << 22;
+  const auto word = compound_shift | reserved_compute_bit;
+  const auto fault = refusal(fixture::image(InstructionSet::visa, word));
+  check(fault.reason == FaultReason::invalid_encoding && fault.address == fixture::code_address &&
+            fault.instruction_bits == full_width && fault.instruction == word,
+        "reserved VISA Type 6a COMPUTE bit lost its encoding fault");
 }
 
 void register_modify_encoding() {
@@ -571,6 +578,7 @@ void multiple_mode1_contexts() {
 int main() {
   return fixture::run_test([] {
     formats();
+    visa_shift_memory_encoding();
     compact_delayed_branch_encoding();
     compact_interrupt_return_encoding();
     mixed_instruction_set_loop_encoding();
