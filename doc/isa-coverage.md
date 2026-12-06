@@ -136,8 +136,9 @@ numerical modes.
 MODE1 bit operations can update interrupt controls, rounding, ALU saturation,
 circular buffer control, register banks, multiplier register selection, PEy enable,
 indexed broadcast and short-word sign extension. An ALUSAT-only change can
-precede a literal register write. Installed ISA and VISA fixtures check the
-Decode hold, positive and negative SIMD overflow, and snapshot replay.
+precede a literal register write or an absolute memory transfer. Installed
+ISA and VISA fixtures check raw absolute loads and stores, the Decode hold,
+positive and negative SIMD overflow, and snapshot replay.
 ALUSAT-only bit writes can also run before the end fetch of an owned,
 single long counted loop when the next instruction is independent of ALUSAT.
 ISA and mixed-width VISA fixtures check saturation, wrapping, the hold,

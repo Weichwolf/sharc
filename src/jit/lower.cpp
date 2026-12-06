@@ -698,9 +698,9 @@ std::uint32_t mode_write_successor_mask(const Instruction &op) {
       op.compute.kind == ComputeKind::none) {
     return supported_mode_data_bits;
   }
-  // Literal register writes do not use ALU saturation, but can depend on
-  // other MODE1 bits that select banks or processing elements.
-  if (op.type == immediate_move_type) { return saturation_mode; }
+  // Literal register writes and absolute transfers do not use ALU saturation.
+  // Other MODE1 bits can still select banks, lanes or transfer widths.
+  if (op.type == immediate_move_type || op.type == absolute_memory_type) { return saturation_mode; }
   constexpr auto compatible_without_simd = supported_mode_data_bits & ~simd_mode;
   if (op.type == system_bit_type) { return compatible_without_simd; }
   if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return 0; }

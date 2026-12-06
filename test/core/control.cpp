@@ -2526,6 +2526,66 @@ void mode_lane_and_load_writes() {
   }
 }
 
+void mode_alu_saturation_absolute_successor() {
+  constexpr std::uint32_t alusat = 1U << 13;
+  constexpr std::uint32_t dm = 0x90300;
+  constexpr std::uint32_t storage = 11;
+  constexpr std::uint32_t visa = 0x120700;
+  constexpr std::uint64_t positive_limit = 0x7fffffff00;
+  constexpr std::uint64_t negative_limit = 0x8000000000;
+  constexpr std::uint64_t set_saturation = 0x140200000000 | alusat;
+  constexpr std::uint64_t clear_saturation = 0x142200000000 | alusat;
+  constexpr std::uint64_t store_r0 = 0x110000000000 | (dm + 1);
+  constexpr std::uint64_t load_i5 = 0x101500000000 | dm;
+  constexpr std::array instructions{set_saturation,
+                                    store_r0,
+                                    fixture::add(4, 0, 1),
+                                    clear_saturation,
+                                    load_i5,
+                                    fixture::add(5, 0, 1)};
+  constexpr std::uint32_t loaded_index = 0x123456;
+  constexpr std::array<std::byte, 8> initial{
+      std::byte{0x56}, std::byte{0x34}, std::byte{0x12}, std::byte{0}};
+  constexpr std::array stored{std::byte{0x56},
+                              std::byte{0x34},
+                              std::byte{0x12},
+                              std::byte{0},
+                              std::byte{0xff},
+                              std::byte{0xff},
+                              std::byte{0xff},
+                              std::byte{0x7f}};
+  fixture::Program program(instructions);
+  sharc::CodeSpan packed;
+  for (const auto word : instructions) { fixture::append(packed, word); }
+  add_visa_code(program, visa, packed.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  program.code.variants.front().layout.regions.push_back(fixture::normal_region(dm, 2, storage));
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      const bool short_words = set == sharc::InstructionSet::visa;
+      const auto entry = short_words ? visa : fixture::code_address;
+      const unsigned stride = short_words ? 3 : 1;
+      auto memory = initial;
+      sharc::Core core(program.memory(storage, memory), mode);
+      core.reset(entry, set);
+      auto registers = core.registers();
+      registers.pe[0].data[0][0] = positive_limit;
+      registers.pe[0].data[0][1] = 0x100;
+      fixture::install(core, image, registers);
+      check(fixture::completed(core.run(3), 3, 4) && core.registers().pc == entry + (3 * stride) &&
+                core.registers().mode1 == alusat &&
+                core.registers().pe[0].data[0][4] == positive_limit && memory == stored,
+            "ALUSAT change before an absolute store lost the hold, transfer, or saturation");
+      check(fixture::completed(core.run(3), 3, 4) && core.registers().pc == entry + (6 * stride) &&
+                core.registers().mode1 == 0 &&
+                core.registers().pe[0].data[0][5] == negative_limit &&
+                core.registers().dag[0][5].index == loaded_index && memory == stored,
+            "ALUSAT change before an absolute load lost the hold, transfer, or wrapping");
+    }
+  }
+}
+
 void mode_alu_saturation_counted_loop() {
   constexpr std::uint32_t simd = 1U << 21;
   constexpr std::uint32_t alusat = 1U << 13;
@@ -3057,6 +3117,7 @@ int main() {
     mode_lane_and_load_writes();
     mode_alu_saturation_write();
     mode_alu_saturation_counted_loop();
+    mode_alu_saturation_absolute_successor();
     mode_simd_successor_guard();
     mode_register_moves();
     mode_memory_loads();
