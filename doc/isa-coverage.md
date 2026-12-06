@@ -15,7 +15,7 @@ is claimed.
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | Parallel operations | Old operands, memory aliases, register exchanges and ordered partial effects | Partial: raw register moves/swaps, type 1a PM/DM, and predicated single-bus transfers with data or DAG register operands |
 | Address generation and memory | Both DAGs, modulo/reverse addressing, PM/DM and physical view aliases | Partial: absolute and indexed transfers, physical DAG banks and long-word pairs, circular and bit-reverse addressing, and DAG load dependencies |
-| Sequencer and control | Delayed flow, DO/loop endpoints, LR, stacks, reset and interrupts | Partial: classic direct/indirect transfers, hardware DO and admitted reentry, reset, declared maskable vectors, admitted RTI and IDLE |
+| Sequencer and control | Delayed flow, DO/loop endpoints, LR, stacks, reset and interrupts | Partial: classic direct/indirect transfers, hardware DO and admitted reentry, reset, declared maskable vectors, admitted RTI and IDLE, full and compact RFRAME |
 | Chip-profile boundaries | ADSP-21489 memory/vector parameters and explicit I/O ownership | Partial: declared layouts, vectors and I/O. Timer and unresolved exceptions remain open |
 | JIT coherence and hosts | Self-modifying aliases, natural loops, precise exits, x86-64 and ARM64 | Partial: cached IR, native loops, precise exits and declared code-write handoffs on Linux x86-64. macOS ARM64 remains untested |
 
@@ -119,6 +119,13 @@ The visible sequential pipeline addresses use nominal three-parcel fetch
 bursts and the admitted loop's short buffer state. Mixed-width IAB timing,
 VISA delay-slot transitions between variants, VISA loop interrupt entry and
 remaining compact and hardware-loop forms are open.
+
+Type 25a RFRAME in ISA and VISA and Type 25c compact RFRAME in VISA read
+the saved frame pointer from DM at I6 and set I7 to the previous I6.
+Installed images cover each instruction width, both numerical modes, an I7
+source interlock, snapshot replay and a denied read that preserves both
+pointers. CJUMP remains open. See Programming Reference rev. 2.4, 4-120 and
+9-73.
 
 VISA Type 2a retains its encoded predicate. Type 2b and Type 2c use the
 unconditional compute path with two- and one-parcel PC steps respectively

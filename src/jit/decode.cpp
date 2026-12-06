@@ -250,6 +250,12 @@ MemoryMove compact_indexed_move(std::uint64_t word) {
 } // namespace
 
 MemoryMove memory_move(const Instruction &instruction) {
+  if (frame_restore(instruction)) {
+    return {.index = frame_pointer_index,
+            .reg = frame_pointer_ureg,
+            .space = MemorySpace::data,
+            .addressing = MemoryAddressing::indexed_offset};
+  }
   constexpr unsigned index_shift = 41;
   constexpr unsigned indexed_dag_shift = 44;
   constexpr unsigned absolute_space_shift = 41;
@@ -291,7 +297,7 @@ MemoryMove memory_move(const Instruction &instruction) {
 }
 
 MemoryMoves memory_moves(const Instruction &instruction) {
-  if (single_memory_transfer(instruction.type) || conditional_memory(instruction)) {
+  if (single_memory_transfer(instruction) || conditional_memory(instruction)) {
     return {.transfers = {memory_move(instruction), {}}, .count = 1};
   }
   if (instruction.type != parallel_memory_type) { return {}; }

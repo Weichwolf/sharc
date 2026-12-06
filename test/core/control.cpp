@@ -2044,6 +2044,82 @@ void visa_immediate_offset_memory() {
   }
 }
 
+enum class FrameEncoding : std::uint8_t { classic, visa_full, visa_short };
+
+void rframe_boundaries(FrameEncoding form) {
+  constexpr std::uint32_t old_frame = 0x90100;
+  constexpr std::uint32_t restored_frame = 0x90200;
+  constexpr std::uint32_t old_stack = 0x90300;
+  constexpr std::uint32_t storage = 11;
+  constexpr std::uint64_t rframe = 0x190000000000;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint64_t read_i7 = 0x717f80000000; // R0 = I7.
+  constexpr std::uint16_t visa_full_rframe = 0x1900;
+  constexpr std::uint16_t visa_short_rframe = 0x1901;
+  const bool visa_form = form != FrameEncoding::classic;
+  const std::uint32_t extent = form == FrameEncoding::visa_full ? 3U : 1U;
+  const std::array<std::uint64_t, 3> words{
+      visa_form ? jump | visa : rframe, visa_form ? 0 : read_i7, 0};
+  fixture::Program program(words);
+  if (visa_form) {
+    if (form == FrameEncoding::visa_short) {
+      add_visa_code(program, visa, std::array<std::uint16_t, 2>{visa_short_rframe, 0x0001});
+    } else {
+      add_visa_code(program, visa, std::array<std::uint16_t, 4>{visa_full_rframe, 0, 0, 0x0001});
+    }
+  }
+  program.code.variants.front().layout.regions.push_back(
+      fixture::normal_region(old_frame, 1, storage));
+  for (const auto mode : fixture::numeric_modes) {
+    std::array<std::byte, 4> ram{std::byte{0}, std::byte{2}, std::byte{9}, std::byte{0}};
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(storage, ram), mode);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    core.reset(fixture::code_address);
+    auto regs = core.registers();
+    regs.dag[0][6].index = old_frame;
+    regs.dag[0][7].index = old_stack;
+    core.set_registers(regs);
+    if (visa_form) {
+      check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+            "enter VISA RFRAME fixture");
+    }
+    const auto address = core.registers().pc;
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == address + extent &&
+              core.registers().dag[0][6].index == restored_frame &&
+              core.registers().dag[0][7].index == old_frame,
+          "RFRAME changes both pointers atomically at its architectural width");
+    const auto resumed = core.save();
+    const auto next = core.run(1);
+    if (visa_form) {
+      check(fixture::completed(next, 1, 1) && core.registers().pc == visa + extent + 1,
+            "VISA RFRAME continued at the next instruction");
+    } else {
+      check(fixture::completed(next, 1, 3) &&
+                core.registers().pe[0].data[0][0] == (std::uint64_t{old_frame} << 8),
+            "reading I7 immediately after RFRAME has the two-cycle interlock");
+    }
+    const auto expected = core.state();
+    core.restore(resumed);
+    (void)core.run(1);
+    check(core.state() == expected, "RFRAME interlock lost snapshot continuation");
+
+    constexpr std::uint32_t unmapped_frame = old_frame + 1;
+    core.reset(fixture::code_address);
+    regs = core.registers();
+    regs.dag[0][6].index = unmapped_frame;
+    regs.dag[0][7].index = old_stack;
+    core.set_registers(regs);
+    if (visa_form) { (void)core.run(1); }
+    const auto denied = core.run(1);
+    check(denied.has_fault && denied.progress.instructions == 0 && core.registers().pc == address &&
+              core.registers().dag[0][6].index == unmapped_frame &&
+              core.registers().dag[0][7].index == old_stack,
+          "Denied RFRAME load must preserve both pointers and the instruction boundary");
+  }
+}
+
 void visa_idle_boundaries() {
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::uint32_t return_from_irq = fixture::code_address + 0x10;
@@ -3343,6 +3419,9 @@ int main() {
     visa_immediate_shift_memory();
     visa_immediate_offset_memory();
     visa_idle_boundaries();
+    rframe_boundaries(FrameEncoding::classic);
+    rframe_boundaries(FrameEncoding::visa_full);
+    rframe_boundaries(FrameEncoding::visa_short);
     visa_immediate_stores();
     visa_register_offset_memory();
     visa_parallel_memory_packets();

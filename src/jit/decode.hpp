@@ -65,8 +65,25 @@ struct Instruction {
   InstructionSet instruction_set{InstructionSet::isa};
 };
 
-constexpr bool single_memory_transfer(unsigned type) {
-  return type >= absolute_memory_type && type <= immediate_memory_store_type;
+constexpr unsigned frame_instruction_type = 25;
+constexpr unsigned frame_pointer_index = 6;
+constexpr unsigned stack_pointer_index = 7;
+constexpr unsigned frame_pointer_ureg = 0x16;
+constexpr unsigned stack_pointer_ureg = 0x17;
+
+constexpr bool frame_restore(const Instruction &instruction) {
+  constexpr std::uint64_t full_rframe = 0x190000000000;
+  constexpr std::uint64_t short_rframe = 0x190100000000;
+  return instruction.type == frame_instruction_type &&
+         ((instruction.bits == full_instruction_bits && instruction.word == full_rframe) ||
+          (instruction.instruction_set == InstructionSet::visa &&
+           instruction.bits == short_instruction_bits && instruction.word == short_rframe));
+}
+
+constexpr bool single_memory_transfer(const Instruction &instruction) {
+  return (instruction.type >= absolute_memory_type &&
+          instruction.type <= immediate_memory_store_type) ||
+         frame_restore(instruction);
 }
 
 constexpr bool compact_dm_transfer(const Instruction &instruction) {
