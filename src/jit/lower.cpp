@@ -139,6 +139,7 @@ constexpr unsigned history_loop_setup = 1U << 16;
 constexpr unsigned history_astat_write = 1U << 17, history_astat_effect = 1U << 18;
 constexpr unsigned history_astat_mask = history_astat_write | history_astat_effect;
 constexpr unsigned history_dag_pair = 1U << 7;
+constexpr unsigned history_frame_restore = 1U << 6;
 constexpr unsigned conditional_compute_type = 2;
 constexpr unsigned register_move_type = 5;
 constexpr unsigned register_modify_type = 7;
@@ -580,7 +581,7 @@ unsigned loaded_register(const Instruction &op) {
   if (op.type == immediate_move_type) {
     return static_cast<unsigned>((op.word >> immediate_register_shift) & ureg_mask);
   }
-  if (single_memory_transfer(op.type) || conditional_memory(op)) {
+  if (single_memory_transfer(op) || conditional_memory(op)) {
     const auto move = memory_move(op);
     if (!move.write) { return move.reg; }
   }
@@ -599,7 +600,7 @@ std::uint32_t immediate_register_value(const Instruction &op) {
 bool writes_stack_pointer(const Instruction &op) {
   const auto reg = loaded_register(op);
   if (reg == pcstkp_register) { return true; }
-  return reg == pcstk_register && (single_memory_transfer(op.type) || conditional_memory(op)) &&
+  return reg == pcstk_register && (single_memory_transfer(op) || conditional_memory(op)) &&
          memory_move(op).addressing != MemoryAddressing::absolute;
 }
 
@@ -943,7 +944,7 @@ unsigned source_register(const Instruction &op) {
 }
 
 unsigned data_source_register(const Instruction &op) {
-  if (single_memory_transfer(op.type) || conditional_memory(op)) {
+  if (single_memory_transfer(op) || conditional_memory(op)) {
     const auto move = memory_move(op);
     return move.write ? move.reg : 0U;
   }
@@ -1296,7 +1297,7 @@ void validate_classic_fields(const Instruction &instruction, std::string_view id
     validate_loop(instruction, identity);
     return;
   }
-  if (single_memory_transfer(instruction.type)) {
+  if (single_memory_transfer(instruction)) {
     validate_memory_move(instruction, identity);
     return;
   }
@@ -1340,6 +1341,13 @@ void validate_classic_fields(const Instruction &instruction, std::string_view id
 }
 
 void validate(const Instruction &instruction, std::string_view identity) {
+  if (instruction.type == frame_instruction_type) {
+    if (frame_restore(instruction)) { return; }
+    reject(instruction,
+           identity,
+           FaultReason::unsupported_instruction,
+           "unqualified compiler frame operation");
+  }
   if (instruction.instruction_set == InstructionSet::visa) {
     if (visa_compact_flow(instruction)) {
       if (branch(instruction)) { validate_condition(instruction, identity); }
@@ -3149,7 +3157,8 @@ llvm::Value *Lowering::loaded_tag(const Values &values, const Instruction &op) {
   const auto reg = loaded_register(op);
   if (!dag_register(reg)) { return builder_.getInt32(0); }
   const auto slot = dag_number(reg);
-  if (single_memory_transfer(op.type) || conditional_memory(op)) {
+  if (frame_restore(op)) { return builder_.getInt32(dag_access_tag(slot) | history_frame_restore); }
+  if (single_memory_transfer(op) || conditional_memory(op)) {
     // Decode reserves the encoded destination before the memory predicate is known.
     return builder_.getInt32(dag_access_tag(slot, memory_move(op).force_long));
   }
@@ -3198,6 +3207,20 @@ llvm::Value *Lowering::pipeline_stall(const Values &values, const Instruction &o
     };
     recent_match = builder_.CreateOr(recent_match, matches(previous));
     earlier_match = builder_.CreateOr(earlier_match, matches(earlier));
+  }
+  const auto frame_input = [](unsigned reg) {
+    return reg == frame_pointer_ureg || reg == stack_pointer_ureg;
+  };
+  if (frame_input(source_register(op)) ||
+      std::ranges::any_of(memory_moves(op),
+                          [&](const auto &move) { return move.write && frame_input(move.reg); }) ||
+      std::ranges::any_of(dependencies, [](unsigned reg) {
+        return reg == frame_pointer_index || reg == stack_pointer_index;
+      })) {
+    auto *const tag =
+        builder_.getInt32(dag_access_tag(frame_pointer_index) | history_frame_restore);
+    recent_match = builder_.CreateOr(recent_match, builder_.CreateICmpEQ(previous, tag));
+    earlier_match = builder_.CreateOr(earlier_match, builder_.CreateICmpEQ(earlier, tag));
   }
   stall = builder_.CreateSelect(recent_match,
                                 builder_.getInt64(2),
@@ -3873,8 +3896,7 @@ void Lowering::instruction(Values &values,
     values[hazard_value] = builder_.getIntN(hazard_bits, 0);
     return;
   }
-  if (single_memory_transfer(op.type) || conditional_memory(op) ||
-      op.type == parallel_memory_type) {
+  if (single_memory_transfer(op) || conditional_memory(op) || op.type == parallel_memory_type) {
     data_transfer(values, op, partial, stall);
     return;
   }
@@ -4192,6 +4214,9 @@ void Lowering::memory_instruction(Values &values,
   if (op.compute.kind != ComputeKind::none) {
     const auto before = values;
     compute_instruction(values, before, op.compute, selected);
+  }
+  if (frame_restore(op)) {
+    values[index_value + stack_pointer_index] = values[index_value + frame_pointer_index];
   }
   memory_writeback(values, move, operands, read);
   if (move.force_long) { observe_memory_alignment(values, operands); }
@@ -4846,7 +4871,7 @@ void Lowering::guard_pc_stack_write(const Values &values, const Instruction &op,
 }
 
 void Lowering::guard_loop_counter_write(const Values &values, const Instruction &op, bool partial) {
-  if (single_memory_transfer(op.type) || conditional_memory(op)) {
+  if (single_memory_transfer(op) || conditional_memory(op)) {
     const auto next_fetch = loop_fetches_.find(next_pc(op));
     if (next_fetch != loop_fetches_.end() && next_fetch->second.counted() &&
         memory_move(op).space == MemorySpace::program) {
@@ -7714,6 +7739,7 @@ void Lowering::load_indices() {
   for (const auto &op : instructions_) {
     const auto destination = loaded_register(op);
     if (dag_register(destination)) { plan_dag_write(destination); }
+    if (frame_restore(op)) { plan_dag_write(stack_pointer_ureg); }
     const auto source = source_register(op);
     if (dag_register(source)) { load_dag(dag_number(source)); }
     if (indirect_branch(op)) {
@@ -7933,7 +7959,7 @@ std::vector<bool> Lowering::dead_alu_status() const {
     const auto i = end - 1;
     const auto &op = instructions_[i];
     if (costs_[i].instructions == 1 || writes_astat(op) ||
-        (single_memory_transfer(op.type) && astat_register(memory_move(op).reg))) {
+        (single_memory_transfer(op) && astat_register(memory_move(op).reg))) {
       overwritten = false;
     }
     if (op.type == conditional_compute_type && op.compute.kind == ComputeKind::alu &&
@@ -7945,7 +7971,7 @@ std::vector<bool> Lowering::dead_alu_status() const {
       overwritten = opcode != alu::add_carry && opcode != alu::subtract_carry &&
                     opcode != alu::add_carry_only && opcode != alu::subtract_borrow;
     } else if (op.type != nop_type && op.type != immediate_move_type &&
-               op.type != index_modify_type && !single_memory_transfer(op.type)) {
+               op.type != index_modify_type && !single_memory_transfer(op)) {
       overwritten = false;
     }
   }

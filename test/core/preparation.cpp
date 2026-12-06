@@ -22,6 +22,7 @@ constexpr unsigned immediate_store_type = 16;
 constexpr unsigned immediate_move_type = 17, index_modify_type = 19, nop_type = 21, idle_type = 22;
 constexpr unsigned flush_cache_type = 20;
 constexpr std::uint64_t classic_branch = 0xc00000001123;
+constexpr std::uint64_t full_rframe = 0x190000000000, short_rframe = 0x190100000000;
 constexpr std::uint16_t compact_immediate_head = 0x0f81;
 constexpr std::uint16_t immediate_high = 0x1234, immediate_low = 0xabcd;
 constexpr std::uint16_t conditional_compute_head = 0x013e, add_operands = 0x1123;
@@ -74,9 +75,10 @@ void verify_visa_format(const Format &item, const std::string &name) {
                         item.type == register_modify_type || item.type == register_offset_type ||
                         item.type == immediate_offset_type || item.type == parallel_memory_type ||
                         item.type == computed_branch_type);
-  if (item.type == nop_type || item.type == compute_type || item.type == indexed_memory_type ||
-      item.type == idle_type || item.type == immediate_store_type ||
-      (item.bits == full_width && shared) || compact ||
+  const bool rframe = item.word == full_rframe || item.word == short_rframe;
+  if (rframe || item.type == nop_type || item.type == compute_type ||
+      item.type == indexed_memory_type || item.type == idle_type ||
+      item.type == immediate_store_type || (item.bits == full_width && shared) || compact ||
       (item.bits == short_width &&
        (item.type == return_type || item.type == register_offset_type))) {
     check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
@@ -133,7 +135,8 @@ void formats() {
                              Format{.word = 0x008000000000, .type = 22, .bits = 48},
                              Format{.word = 0x008100000000, .type = 22, .bits = 16},
                              Format{.word = 0x180400000123, .type = 25, .bits = 48},
-                             Format{.word = 0x190100000000, .type = 25, .bits = 16}};
+                             Format{.word = full_rframe, .type = 25, .bits = 48},
+                             Format{.word = short_rframe, .type = 25, .bits = 16}};
   for (const auto &item : cases) {
     char suffix = 'c';
     if (item.bits == full_width) { suffix = 'a'; }
@@ -148,7 +151,8 @@ void formats() {
           item.type == register_modify_type || item.type == absolute_memory_type ||
           item.type == 15 || item.type == immediate_store_type ||
           item.type == immediate_move_type || item.type == index_modify_type ||
-          item.type == flush_cache_type || item.type == nop_type || item.type == idle_type) {
+          item.type == flush_cache_type || item.type == nop_type || item.type == idle_type ||
+          item.word == full_rframe) {
         const auto semantic = Core::lower(image);
         check(!semantic.bitcode().empty() && !semantic.exports().empty(),
               "supported classic form has no semantic image");
