@@ -700,7 +700,12 @@ std::uint32_t mode_write_successor_mask(const Instruction &op) {
   }
   // Literal register writes and absolute transfers do not use ALU saturation.
   // Other MODE1 bits can still select banks, lanes or transfer widths.
-  if (op.type == immediate_move_type || op.type == absolute_memory_type) { return saturation_mode; }
+  if (op.type == immediate_move_type) { return saturation_mode; }
+  if (op.type == absolute_memory_type) {
+    // An unconditional absolute DAG load has no implicit SIMD lane.
+    if (dag_memory_read(memory_move(op))) { return saturation_mode | simd_mode; }
+    return saturation_mode;
+  }
   constexpr auto compatible_without_simd = supported_mode_data_bits & ~simd_mode;
   if (op.type == system_bit_type) { return compatible_without_simd; }
   if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return 0; }
@@ -2644,7 +2649,8 @@ llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
                                              std::uint32_t write_mask) {
   auto *depth = load(8, loop_address_depth_slot);
   auto *loop_free = builder_.CreateIsNull(depth);
-  if (op.type != system_bit_type || write_mask != saturation_mode) { return loop_free; }
+  constexpr auto loop_modes = saturation_mode | simd_mode;
+  if (op.type != system_bit_type || (write_mask & ~loop_modes) != 0) { return loop_free; }
   const auto successor = next_pc(op);
   const auto loop = std::ranges::find_if(loop_shapes_, [successor, &op](const auto &entry) {
     const auto &shape = entry.second;

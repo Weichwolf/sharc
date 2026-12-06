@@ -139,10 +139,12 @@ indexed broadcast and short-word sign extension. An ALUSAT-only change can
 precede a literal register write or an absolute memory transfer. Installed
 ISA and VISA fixtures check raw absolute loads and stores, the Decode hold,
 positive and negative SIMD overflow, and snapshot replay.
-ALUSAT-only bit writes can also run before the end fetch of an owned,
-single long counted loop when the next instruction is independent of ALUSAT.
-ISA and mixed-width VISA fixtures check saturation, wrapping, the hold,
-loop completion, bounded grants and replay with a pending mode effect.
+Bit writes limited to ALUSAT and PEYEN can also run before the end fetch of an
+owned, single long counted loop when the successor is independent of the changed
+bits. An unconditional absolute DAG load has the same word selection with
+PEy enabled or disabled. ISA and mixed-width VISA fixtures check the Decode
+hold, saturation and wrapping, inactive-lane preservation, loop completion,
+bounded grants and replay with a pending mode effect.
 Immediate writes, unconditional USTAT transfers and absolute memory loads preserve
 bits outside the writable register and guard changes to other control fields.
 Type 14a loads use the same timed effect in ISA and VISA. Other data-mode
