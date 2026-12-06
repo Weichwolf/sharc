@@ -1111,6 +1111,117 @@ void add_visa_code(fixture::Program &program,
   }
 }
 
+constexpr auto parallel_return_entry = fixture::code_address;
+constexpr auto parallel_return_target = parallel_return_entry + 4;
+constexpr unsigned parallel_return_simd = 1U << 21;
+constexpr std::uint64_t rts_on_equal = 0x0a0000000000;
+constexpr std::uint64_t rts_else_compute = std::uint64_t{1} << 25;
+constexpr std::uint64_t rts_delayed = std::uint64_t{1} << 26;
+constexpr std::uint64_t rts_add = 0x1012;
+constexpr std::uint64_t rts_initial_result = 0x800;
+constexpr std::uint64_t rts_left_operand = 0x300;
+constexpr std::uint64_t rts_expected_sum = 0x700;
+
+sharc::Registers parallel_return_registers(unsigned row) {
+  sharc::Registers regs;
+  regs.pc = parallel_return_entry;
+  regs.pc_stack[0] = parallel_return_target;
+  regs.pc_stack_pointer = 1;
+  regs.mode1 = (row & 4) != 0 ? parallel_return_simd : 0;
+  regs.pe[0].astat = row & 1;
+  regs.pe[1].astat = (row & 2) >> 1;
+  for (auto &pe : regs.pe) {
+    pe.data[0][0] = rts_initial_result;
+    pe.data[0][1] = rts_left_operand;
+    pe.data[0][2] = 0x400;
+  }
+  return regs;
+}
+
+void verify_parallel_rts(sharc::Core &core, unsigned row, bool otherwise, bool slots) {
+  const auto start = parallel_return_registers(row);
+  const bool dual = start.mode1 == parallel_return_simd;
+  const bool x = (row & 1) != 0;
+  const bool y = (row & 2) != 0;
+  const bool taken = x && (!dual || y);
+  core.set_registers(start);
+  const auto before = core.save();
+  const auto result = core.run(1);
+  fixture::check(fixture::completed(result, 1, taken && !slots ? 4 : 1),
+                 "RTS retired with an incorrect prefix or cycle count");
+  const auto state = core.registers();
+  fixture::check(state.pc ==
+                         (taken && !slots ? parallel_return_target : parallel_return_entry + 1) &&
+                     state.pc_stack_pointer == (taken ? 0U : 1U),
+                 "RTS used compute flags or changed the untaken PC stack");
+  for (unsigned int lane = 0; lane < (dual ? 2U : 1U); ++lane) {
+    const bool predicate = lane == 0 ? x : y;
+    const bool selected = otherwise ? !predicate : !dual || predicate;
+    fixture::check(state.pe[lane].data[0][0] == (selected ? rts_expected_sum : rts_initial_result),
+                   "RTS selected the wrong compute lane");
+  }
+  core.restore(before);
+  fixture::check(!core.run(1).has_fault && core.registers() == state,
+                 "RTS parallel effects changed on replay");
+  if (slots && taken) {
+    const auto pending = core.save();
+    fixture::check(fixture::completed(core.run(2), 2, 3) &&
+                       core.registers().pc == parallel_return_target,
+                   "parallel RTS lost its delayed return target");
+    const auto returned = core.registers();
+    core.restore(pending);
+    fixture::check(fixture::completed(core.run(2), 2, 3) && core.registers() == returned,
+                   "parallel RTS lost its pending transfer on replay");
+  }
+}
+
+void parallel_rts(bool otherwise, bool slots) {
+  const auto word =
+      rts_on_equal | rts_add | (otherwise ? rts_else_compute : 0) | (slots ? rts_delayed : 0);
+  const std::array words{
+      word, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}};
+  fixture::Program program(words);
+  program.code.variants.front().entries.push_back(parallel_return_target);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, parallel_return_simd}});
+    sharc::Core core(program.memory(), mode);
+    fixture::install(core, image, parallel_return_registers(0));
+    for (unsigned int row = 0; row < 8; ++row) { verify_parallel_rts(core, row, otherwise, slots); }
+    auto invalid = parallel_return_registers(1);
+    invalid.pc_stack_pointer = 0;
+    core.set_registers(invalid);
+    const auto before = core.registers();
+    const auto refusal = core.run(1);
+    fixture::check(refusal.has_fault && refusal.progress.instructions == 0 &&
+                       core.registers().pe[0].data == before.pe[0].data &&
+                       core.registers().pc == parallel_return_entry,
+                   "empty-stack RTS published parallel compute before faulting");
+  }
+}
+
+void visa_parallel_rts() {
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  const std::array words{
+      jump | visa, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}};
+  const std::array<std::uint16_t, 4> parcels{0x0a00, 0, 0x1012, 1};
+  fixture::Program program(words);
+  program.code.variants.front().entries.push_back(parallel_return_target);
+  add_visa_code(program, visa, parcels);
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  sharc::Core core(program.memory());
+  fixture::install(core, image, parallel_return_registers(1));
+  fixture::check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+                 "Classic jump missed the full-width VISA return");
+  fixture::check(fixture::completed(core.run(1), 1, 4) &&
+                     core.registers().pc == parallel_return_target &&
+                     core.registers().pe[0].data[0][0] == rts_expected_sum &&
+                     core.registers().pc_stack_pointer == 0,
+                 "VISA return did not apply its compute and resume Classic code");
+}
+
 void cjump_boundaries(bool relative) {
   constexpr std::uint64_t cjump = 0x180400000000;
   constexpr std::uint64_t enter_visa = 0x063e00000000;
@@ -3461,6 +3572,10 @@ int main() {
     deferred_delay_wake();
     cache_invalidation();
     cache_rejects_program_follower();
+    visa_parallel_rts();
+    for (const bool otherwise : {false, true}) {
+      for (const bool slots : {false, true}) { parallel_rts(otherwise, slots); }
+    }
     visa_control_flow();
     visa_loop_reentry_return();
     visa_delayed_indirect_call();
