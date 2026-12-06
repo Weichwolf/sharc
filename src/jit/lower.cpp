@@ -148,6 +148,7 @@ constexpr unsigned stack_cache_type = 20;
 constexpr unsigned nop_type = 21;
 constexpr unsigned idle_type = 22;
 constexpr std::uint64_t idle_word = std::uint64_t{1} << 39;
+constexpr auto compact_idle_word = idle_word | (std::uint64_t{1} << 32);
 constexpr std::uint64_t flush_cache_word = 0x170200000000;
 constexpr unsigned direct_branch_type = 8;
 constexpr unsigned computed_branch_type = 9;
@@ -614,7 +615,8 @@ bool branch(const Instruction &op) {
 }
 
 bool idle(const Instruction &op) {
-  return op.type == idle_type && op.word == idle_word;
+  return op.type == idle_type &&
+         op.word == (op.bits == short_instruction_bits ? compact_idle_word : idle_word);
 }
 
 bool flush_cache(const Instruction &op) {
@@ -1242,7 +1244,7 @@ bool visa_compact_flow(const Instruction &op) {
 }
 
 bool visa_classic_lowering(const Instruction &op) {
-  if (op.type == conditional_compute_type || compact_dm_transfer(op)) { return true; }
+  if (op.type == conditional_compute_type || compact_dm_transfer(op) || idle(op)) { return true; }
   if (op.type == memory_move_type || op.type == immediate_memory_store_type) { return true; }
   if (op.bits == wide_instruction_bits) {
     return op.type == immediate_move_type || op.type == register_move_type ||

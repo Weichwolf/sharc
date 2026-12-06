@@ -9,7 +9,7 @@ is claimed.
 | Area | Required evidence | Status |
 |---|---|---|
 | Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute, register moves and indexed immediate stores, 16-bit NOP, immediate RTS including LR, immediate RTI, selected uncompressed forms and counted DO with qualified mixed-width bodies |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute, register moves and indexed immediate stores, 16-bit NOP, full and compact IDLE, immediate RTS including LR, immediate RTI, selected uncompressed forms and counted DO with qualified mixed-width bodies |
 | Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
@@ -289,7 +289,10 @@ protected-page fixtures exercise ordering and terminal fault attribution on
 both buses through the default and consumer-linked image providers.
 
 Classic `IDLE` stops at retirement under either run bound. Tests cover both
-numerical modes, frozen progression, reset and snapshot replay. IDLE in either
+numerical modes, frozen progression, reset and snapshot replay. VISA Type 22a
+and Type 22c retire their full packet before entering the same sleep state.
+The installed mixed-width fixture checks both IRQ return PCs and snapshot
+replay. VISA EMUIDLE retains its separate preparation refusal. IDLE in either
 slot of a taken delayed branch keeps the delayed transfer pending. An eligible
 declared interrupt wakes ordinary IDLE. Public installed-image tests cover
 vector entry, masks, nesting, RTI and RTI (DB), absolute deadlines, a suspended

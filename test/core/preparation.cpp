@@ -75,7 +75,8 @@ void verify_visa_format(const Format &item, const std::string &name) {
                         item.type == immediate_offset_type || item.type == parallel_memory_type ||
                         item.type == computed_branch_type);
   if (item.type == nop_type || item.type == compute_type || item.type == indexed_memory_type ||
-      item.type == immediate_store_type || (item.bits == full_width && shared) || compact ||
+      item.type == idle_type || item.type == immediate_store_type ||
+      (item.bits == full_width && shared) || compact ||
       (item.bits == short_width &&
        (item.type == return_type || item.type == register_offset_type))) {
     check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
@@ -321,6 +322,18 @@ void immediate_store_encoding() {
   verify(InstructionSet::isa, store, fixture::Width::full_word, classic_reserved);
   verify(InstructionSet::visa, store, fixture::Width::full_word, visa_reserved);
   verify(InstructionSet::visa, compact, fixture::Width::wide_word, visa_reserved);
+}
+
+void visa_emulator_idle_encoding() {
+  constexpr std::array forms{Format{.word = 0x004000000000, .type = idle_type, .bits = full_width},
+                             Format{.word = 0x004100000000, .type = idle_type, .bits = 16}};
+  for (const auto &form : forms) {
+    const auto fault = refusal(
+        fixture::image(InstructionSet::visa, form.word, static_cast<fixture::Width>(form.bits)));
+    check(fault.reason == FaultReason::unsupported_instruction && fault.instruction == form.word &&
+              fault.instruction_bits == form.bits,
+          "VISA EMUIDLE was confused with ordinary IDLE");
+  }
 }
 
 void boundaries() {
@@ -596,6 +609,7 @@ int main() {
     visa_register_compute_encoding();
     dag_transfer_encoding();
     immediate_store_encoding();
+    visa_emulator_idle_encoding();
     boundaries();
     declarations();
     transitions();

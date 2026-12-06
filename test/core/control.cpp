@@ -2044,6 +2044,59 @@ void visa_immediate_offset_memory() {
   }
 }
 
+void visa_idle_boundaries() {
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint32_t return_from_irq = fixture::code_address + 0x10;
+  constexpr sharc::InterruptRequest irq{.source = 8, .vector = return_from_irq};
+  constexpr auto irq_enable = 1U << 12;
+  constexpr auto irq_mask = 1U << irq.source;
+  constexpr std::uint32_t irq_tag = 1U << 25;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  constexpr unsigned visa_parcels = 5;
+  constexpr std::uint64_t sleeping_cycles = 100;
+  constexpr std::array<std::uint16_t, visa_parcels> words{0x0081, 0x0080, 0, 0, 0x0001};
+  fixture::Program program(std::array{jump | visa});
+  program.add_span(return_from_irq, std::array{rti});
+  program.code.variants.front().interrupt_vectors = {irq};
+  add_visa_code(program, visa, words);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    core.reset(fixture::code_address);
+    auto registers = core.registers();
+    registers.mode1 = irq_enable;
+    registers.imask |= irq_mask;
+    core.set_registers(registers);
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+          "did not enter mixed-width VISA IDLE fixture");
+    for (auto after_idle : {visa + 1, visa + 4}) {
+      const auto slept = core.run(10);
+      check(fixture::completed(slept, 1, 1) && slept.execution == sharc::ExecutionState::sleeping &&
+                core.registers().pc == after_idle && core.interrupt_ready(irq),
+            "VISA IDLE did not retire exactly its own parcel width");
+      const auto saved = core.save();
+      const auto slept_state = core.state();
+      check(fixture::completed(
+                core.run_until(slept_state.progress.base_cycles + sleeping_cycles), 0, 0) &&
+                core.state() == slept_state,
+            "a later deadline advanced a VISA IDLE");
+      core.interrupt(irq);
+      check(core.registers().pc_stack[0] == (irq_tag | after_idle) &&
+                fixture::completed(core.run(1), 1, 4) && core.registers().pc == after_idle,
+            "interrupt did not resume at the VISA parcel after IDLE");
+      const auto woken = core.state();
+      core.restore(saved);
+      core.interrupt(irq);
+      check(fixture::completed(core.run(1), 1, 4) && core.state() == woken,
+            "VISA IDLE snapshot changed interrupt resumption");
+    }
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + visa_parcels,
+          "VISA instruction after IDLE did not execute");
+  }
+}
+
 void visa_immediate_stores() {
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::uint32_t dm = 0x90100;
@@ -3289,6 +3342,7 @@ int main() {
     visa_immediate_shift();
     visa_immediate_shift_memory();
     visa_immediate_offset_memory();
+    visa_idle_boundaries();
     visa_immediate_stores();
     visa_register_offset_memory();
     visa_parallel_memory_packets();
