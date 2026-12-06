@@ -324,12 +324,13 @@ reentry uses RTS (LR), and admitted interrupt return uses RTI. Architectural
 stack exceptions remain open.
 
 Type 11a RTS accepts single-function fixed ALU computation in Classic and
-full-width VISA. Classic also admits the delayed form. The return tests the old
+full-width VISA, with immediate and delayed transfers. The return tests the old
 flags. Without ELSE, SISD computes unconditionally and SIMD computes in lanes
 that satisfy the condition. ELSE selects active lanes with the inverse
 condition. A refused stack pop publishes no arithmetic effect. Installed
 fixtures cover the lane predicates, split delays, snapshot replay, and a
-return from VISA to Classic. Parallel RTI and RTS (LR) remain open.
+return from VISA to Classic with a short and a wide delay slot. Parallel RTI and
+RTS (LR) remain open.
 
 Classic type 9 adds non-delayed DAG2-indirect and signed six-bit PC-relative
 jumps and calls, optionally with supported single-function fixed ALU computation.

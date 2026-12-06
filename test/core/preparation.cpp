@@ -170,6 +170,12 @@ void formats() {
       }
     }
   }
+  constexpr std::uint64_t delayed_rts = 0x0a0004001012;
+  const auto missing_slot = refusal(fixture::image(InstructionSet::visa, delayed_rts));
+  check(missing_slot.reason == FaultReason::undeclared_entry &&
+            missing_slot.instruction_bits == full_width &&
+            missing_slot.detail.contains("undeclared slot"),
+        "full-width VISA delayed return did not require its delay slots");
   auto fault = refusal(fixture::image(InstructionSet::isa, classic_branch));
   check(fault.reason == FaultReason::unsupported_instruction &&
             fault.detail.starts_with("type 10a"),
