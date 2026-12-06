@@ -128,7 +128,10 @@ results and lane selection in both SISD and SIMD.
 The uncompressed Type 6a standalone immediate shifter uses the same operand
 validation and arithmetic as classic ISA. An installed VISA image checks
 its three-parcel step, mixed-width successor, logical left shift and signed
-arithmetic right shift. The compound Type 6a memory form remains open in VISA.
+arithmetic right shift. The full-width compound form also accepts the parallel
+data-register transfer. Installed VISA fixtures check the old store operand,
+lane predicates, postmodification and the next compact instruction in both
+numerical modes.
 
 MODE1 bit operations can update interrupt controls, rounding, ALU saturation,
 circular buffer control, register banks, multiplier register selection, PEy enable,
