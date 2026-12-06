@@ -9,7 +9,7 @@ is claimed.
 | Area | Required evidence | Status |
 |---|---|---|
 | Classic 48-bit ISA | Every documented instruction class, condition, legal operand and parallel form | Partial: installed arithmetic, data/DAG transfers, direct/indirect flow, normal-word memory, register MODIFY and immediate MODIFY/BITREV |
-| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute and register moves, 16-bit NOP, immediate RTS including LR, immediate RTI, selected uncompressed forms and counted DO with qualified mixed-width bodies |
+| VISA 16/32/48 | All compact encodings, fetch boundaries, PC units and mode transitions | Partial: mixed ISA/VISA execution, compact compute, register moves and indexed immediate stores, 16-bit NOP, immediate RTS including LR, immediate RTI, selected uncompressed forms and counted DO with qualified mixed-width bodies |
 | Arithmetic and SIMD | PEx/PEy, fixed point, 32-/40-bit float, rounding, modes, flags and exceptions | Partial: fixed and floating arithmetic and multifunction compute, shifter and FIFO, physical banks and lane predicates |
 | Strict numerical mode (default) | Exact guest 32-/40-bit behavior, RND32, conversion exceptions and native-path identity | Partial, see [single-function floating compute](#single-function-floating-compute) |
 | FastFP32 numerical mode (opt-in) | Independent approximation expectations, rounding/flags, unchanged raw moves/integer behavior, separate translations | Partial, see [single-function floating compute](#single-function-floating-compute) |
@@ -692,6 +692,11 @@ fixtures compare complete registers and padded storage in both numerical
 modes. The Exact callback fixture checks explicit-before-implicit stores,
 the retained first write on refusal, and retirement before yield with the
 single shared index update.
+VISA Types 16a and 16b share these indexed store semantics. Type 16a supplies
+all 32 data bits and Type 16b sign-extends the 16-bit payload. The mixed-width
+installed fixture checks signed bounds, a full immediate, both memory spaces,
+SIMD lane order and post-modification. Preparation checks the reserved fields
+and reports the original width in each encoding.
 
 Classic type 15 transfers use direct normal-word PM/DM layouts, pre-indexed
 32-bit displacements, physical DAG/data banks, explicit R/S registers, SIMD and

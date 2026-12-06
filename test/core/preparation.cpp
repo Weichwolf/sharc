@@ -75,7 +75,7 @@ void verify_visa_format(const Format &item, const std::string &name) {
                         item.type == immediate_offset_type || item.type == parallel_memory_type ||
                         item.type == computed_branch_type);
   if (item.type == nop_type || item.type == compute_type || item.type == indexed_memory_type ||
-      (item.bits == full_width && shared) || compact ||
+      item.type == immediate_store_type || (item.bits == full_width && shared) || compact ||
       (item.bits == short_width &&
        (item.type == return_type || item.type == register_offset_type))) {
     check(!Core::lower(visa).exports().empty(), "qualified VISA form failed preparation");
@@ -303,15 +303,24 @@ void dag_transfer_encoding() {
 
 void immediate_store_encoding() {
   constexpr std::uint64_t store = 0x92c0765432ab;
+  constexpr std::uint64_t compact = 0x92c480000000;
   constexpr unsigned first_reserved = 32;
-  constexpr unsigned reserved_count = 5;
-  for (unsigned bit = first_reserved; bit < first_reserved + reserved_count; ++bit) {
-    const auto word = store | (std::uint64_t{1} << bit);
-    const auto fault = refusal(fixture::image(InstructionSet::isa, word));
-    check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
-              fault.address == fixture::code_address && fault.instruction_bits == full_width,
-          "reserved immediate-store bit lost its encoding fault");
-  }
+  constexpr unsigned classic_reserved = 5;
+  constexpr unsigned visa_reserved = 2;
+  const auto verify =
+      [](InstructionSet set, std::uint64_t opcode, fixture::Width width, unsigned reserved_count) {
+        for (unsigned bit = first_reserved; bit < first_reserved + reserved_count; ++bit) {
+          const auto word = opcode | (std::uint64_t{1} << bit);
+          const auto fault = refusal(fixture::image(set, word, width));
+          check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
+                    fault.address == fixture::code_address &&
+                    fault.instruction_bits == static_cast<std::uint8_t>(width),
+                "reserved immediate-store bit lost its encoding fault");
+        }
+      };
+  verify(InstructionSet::isa, store, fixture::Width::full_word, classic_reserved);
+  verify(InstructionSet::visa, store, fixture::Width::full_word, visa_reserved);
+  verify(InstructionSet::visa, compact, fixture::Width::wide_word, visa_reserved);
 }
 
 void boundaries() {
