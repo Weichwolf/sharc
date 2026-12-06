@@ -124,8 +124,11 @@ Type 25a RFRAME in ISA and VISA and Type 25c compact RFRAME in VISA read
 the saved frame pointer from DM at I6 and set I7 to the previous I6.
 Installed images cover each instruction width, both numerical modes, an I7
 source interlock, snapshot replay and a denied read that preserves both
-pointers. CJUMP remains open. See Programming Reference rev. 2.4, 4-120 and
-9-73.
+pointers. Type 25a CJUMP prepares absolute and relative targets with two delay
+slots, saves the old I6 in R2 (and S2 in SIMD mode), and copies I7 to I6
+without pushing the PC stack. Installed fixtures cover an absolute Classic
+target, a relative VISA target, the I7 source interlock and snapshot replay.
+See Programming Reference rev. 2.4, 4-119 to 4-120, 9-73 to 9-74 and 10-28.
 
 VISA Type 2a retains its encoded predicate. Type 2b and Type 2c use the
 unconditional compute path with two- and one-parcel PC steps respectively

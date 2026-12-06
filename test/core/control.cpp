@@ -1111,6 +1111,66 @@ void add_visa_code(fixture::Program &program,
   }
 }
 
+void cjump_boundaries(bool relative) {
+  constexpr std::uint64_t cjump = 0x180400000000;
+  constexpr std::uint64_t enter_visa = 0x063e00000000;
+  constexpr std::uint64_t read_i7 = 0x717f80000000;
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint32_t isa = fixture::code_address;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t old_frame = 0x90340;
+  constexpr std::uint32_t old_stack = 0x92080;
+  constexpr std::uint64_t other_lane = 0x1234567800;
+
+  const auto entry = relative ? visa : isa;
+  const auto width = relative ? 3U : 1U;
+  const auto target = entry + (relative ? 8 : 4);
+  const std::array<std::uint64_t, 5> words{
+      relative ? enter_visa | visa : cjump | target, relative ? 0 : read_i7, 0, 0, 0};
+  fixture::Program program(words);
+  if (relative) {
+    constexpr std::array<std::uint16_t, 9> parcels{0x1844, 0, 8, 0x717f, 0x8000, 0, 1, 1, 1};
+    add_visa_code(program, visa, parcels);
+  }
+  for (const auto numeric : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code, {.mode = numeric, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}});
+    for (const auto context : {0U, simd}) {
+      sharc::Core core(program.memory(), numeric);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      core.reset(isa);
+      auto state = core.registers();
+      state.mode1 = context;
+      state.dag[0][6].index = old_frame;
+      state.dag[0][7].index = old_stack;
+      state.pe[1].data[0][2] = other_lane;
+      core.set_registers(state);
+      if (relative) {
+        check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+              "entry from ISA into the relative CJUMP fixture");
+      }
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == entry + width &&
+                core.registers().dag[0][6].index == old_stack &&
+                core.registers().dag[0][7].index == old_stack &&
+                core.registers().pe[0].data[0][2] == (std::uint64_t{old_frame} << 8) &&
+                core.registers().pe[1].data[0][2] ==
+                    (context == simd ? std::uint64_t{old_frame} << 8 : other_lane) &&
+                core.registers().pc_stack_pointer == 0,
+            "CJUMP must preserve the old frame register and enter the first slot");
+      check(fixture::completed(core.run(1), 1, 3) && core.registers().pc == entry + 2 * width &&
+                core.registers().pe[0].data[0][0] == (std::uint64_t{old_stack} << 8),
+            "CJUMP must interlock a direct I7 source in the first delay slot");
+      const auto delayed = core.save();
+      check(!core.run(1).has_fault && core.registers().pc == target,
+            "CJUMP must enter its originally encoded target after both delay slots");
+      const auto expected = core.state();
+      core.restore(delayed);
+      static_cast<void>(core.run(1));
+      check(core.state() == expected, "CJUMP lost its delayed target on snapshot replay");
+    }
+  }
+}
+
 void visa_control_flow() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120031;
@@ -3419,6 +3479,8 @@ int main() {
     visa_immediate_shift_memory();
     visa_immediate_offset_memory();
     visa_idle_boundaries();
+    cjump_boundaries(false);
+    cjump_boundaries(true);
     rframe_boundaries(FrameEncoding::classic);
     rframe_boundaries(FrameEncoding::visa_full);
     rframe_boundaries(FrameEncoding::visa_short);
