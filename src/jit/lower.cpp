@@ -140,6 +140,8 @@ constexpr unsigned history_astat_write = 1U << 17, history_astat_effect = 1U << 
 constexpr unsigned history_astat_mask = history_astat_write | history_astat_effect;
 constexpr unsigned history_dag_pair = 1U << 7;
 constexpr unsigned history_frame_restore = 1U << 6;
+constexpr unsigned history_frame_jump = history_frame_restore | (1U << 5);
+constexpr unsigned frame_save_register = 2;
 constexpr unsigned conditional_compute_type = 2;
 constexpr unsigned register_move_type = 5;
 constexpr unsigned register_modify_type = 7;
@@ -577,6 +579,7 @@ bool supported_memory_view(const MemoryMove &move, MemoryView view) {
 }
 
 unsigned loaded_register(const Instruction &op) {
+  if (frame_jump(op)) { return frame_pointer_ureg; }
   if (op.type == register_move_type) { return register_move(op).destination; }
   if (op.type == immediate_move_type) {
     return static_cast<unsigned>((op.word >> immediate_register_shift) & ureg_mask);
@@ -610,9 +613,12 @@ bool edits_loop_address(const Instruction &op) {
           (op.type == register_move_type && op.compute.kind == ComputeKind::none));
 }
 
+bool transfer_branch(const Instruction &op) {
+  return op.type == direct_branch_type || op.type == computed_branch_type || frame_jump(op);
+}
+
 bool branch(const Instruction &op) {
-  return op.type == direct_branch_type || op.type == computed_branch_type ||
-         op.type == return_branch_type;
+  return transfer_branch(op) || op.type == return_branch_type;
 }
 
 bool idle(const Instruction &op) {
@@ -644,8 +650,7 @@ bool call_branch_instruction(const Instruction &op) {
 }
 
 bool jump_instruction(const Instruction &op) {
-  return (op.type == direct_branch_type || op.type == computed_branch_type) &&
-         !call_branch_instruction(op);
+  return transfer_branch(op) && !call_branch_instruction(op);
 }
 
 bool loop_abort(const Instruction &op) {
@@ -659,7 +664,7 @@ bool indirect_branch(const Instruction &op) {
 
 unsigned branch_condition(const Instruction &op) {
   if ((op.type == conditional_compute_type && op.bits != full_instruction_bits) ||
-      compact_dm_transfer(op)) {
+      compact_dm_transfer(op) || frame_jump(op)) {
     return true_condition;
   }
   return static_cast<unsigned>((op.word >> condition_shift) & true_condition);
@@ -686,6 +691,7 @@ bool writes_astat(const Instruction &op) {
 }
 
 bool delayed(const Instruction &op) {
+  if (frame_jump(op)) { return true; }
   if (op.type == return_branch_type && op.bits == short_instruction_bits) {
     return (op.word & compact_delayed_return) != 0;
   }
@@ -938,6 +944,7 @@ void validate_condition(const Instruction &instruction, std::string_view identit
 }
 
 unsigned source_register(const Instruction &op) {
+  if (frame_jump(op)) { return stack_pointer_ureg; }
   if (op.type == register_move_type) { return register_move(op).source; }
   if (register_count(op)) { return count_register(op); }
   return 0;
@@ -1015,7 +1022,9 @@ std::uint32_t branch_target(const Instruction &instruction) {
         static_cast<std::uint32_t>(instruction.word >> displacement_shift) & displacement_mask;
     return (instruction.address + (field ^ sign_bit) - sign_bit) & maximum_pc;
   }
-  const auto base = (instruction.word & relative_branch) != 0 ? instruction.address : 0;
+  constexpr std::uint64_t relative_frame_jump = std::uint64_t{1} << 38;
+  const auto relative = frame_jump(instruction) ? relative_frame_jump : relative_branch;
+  const auto base = (instruction.word & relative) != 0 ? instruction.address : 0;
   return (base + static_cast<std::uint32_t>(instruction.word)) & maximum_pc;
 }
 
@@ -1342,7 +1351,7 @@ void validate_classic_fields(const Instruction &instruction, std::string_view id
 
 void validate(const Instruction &instruction, std::string_view identity) {
   if (instruction.type == frame_instruction_type) {
-    if (frame_restore(instruction)) { return; }
+    if (frame_restore(instruction) || frame_jump(instruction)) { return; }
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
@@ -3158,6 +3167,7 @@ llvm::Value *Lowering::loaded_tag(const Values &values, const Instruction &op) {
   if (!dag_register(reg)) { return builder_.getInt32(0); }
   const auto slot = dag_number(reg);
   if (frame_restore(op)) { return builder_.getInt32(dag_access_tag(slot) | history_frame_restore); }
+  if (frame_jump(op)) { return builder_.getInt32(dag_access_tag(slot) | history_frame_jump); }
   if (single_memory_transfer(op) || conditional_memory(op)) {
     // Decode reserves the encoded destination before the memory predicate is known.
     return builder_.getInt32(dag_access_tag(slot, memory_move(op).force_long));
@@ -3211,17 +3221,22 @@ llvm::Value *Lowering::pipeline_stall(const Values &values, const Instruction &o
   const auto frame_input = [](unsigned reg) {
     return reg == frame_pointer_ureg || reg == stack_pointer_ureg;
   };
-  if (frame_input(source_register(op)) ||
-      std::ranges::any_of(memory_moves(op),
-                          [&](const auto &move) { return move.write && frame_input(move.reg); }) ||
-      std::ranges::any_of(dependencies, [](unsigned reg) {
-        return reg == frame_pointer_index || reg == stack_pointer_index;
-      })) {
-    auto *const tag =
-        builder_.getInt32(dag_access_tag(frame_pointer_index) | history_frame_restore);
+  const bool uses_frame_data = frame_input(source_register(op)) ||
+                               std::ranges::any_of(memory_moves(op), [&](const auto &move) {
+                                 return move.write && frame_input(move.reg);
+                               });
+  const bool uses_frame_address =
+      std::ranges::find(dependencies, frame_pointer_index) != dependencies.end();
+  const auto frame_match = [&](unsigned effect) {
+    auto *const tag = builder_.getInt32(dag_access_tag(frame_pointer_index) | effect);
     recent_match = builder_.CreateOr(recent_match, builder_.CreateICmpEQ(previous, tag));
     earlier_match = builder_.CreateOr(earlier_match, builder_.CreateICmpEQ(earlier, tag));
+  };
+  if (uses_frame_data || uses_frame_address ||
+      std::ranges::find(dependencies, stack_pointer_index) != dependencies.end()) {
+    frame_match(history_frame_restore);
   }
+  if (uses_frame_data || uses_frame_address) { frame_match(history_frame_jump); }
   stall = builder_.CreateSelect(recent_match,
                                 builder_.getInt64(2),
                                 builder_.CreateSelect(earlier_match, builder_.getInt64(1), stall));
@@ -3875,15 +3890,25 @@ void Lowering::instruction(Values &values,
                            llvm::Value *stall) {
   values[astat_written_value] = builder_.getFalse();
   loop_count_written_ = nullptr;
-  if (loaded_register(op) == pcstk_register) { guard_pc_stack_write(values, op, partial); }
-  if (loaded_register(op) == pcstkp_register) {
-    guard_pc_stack_pointer_write(values, op, scalar_move_condition(values, op), partial);
+  if (frame_jump(op)) {
+    auto *raw = read_register(values, op, frame_pointer_ureg);
+    write_register(values, frame_save_register, raw, condition(values, true_condition));
+    values[index_value + frame_pointer_index] = values[index_value + stack_pointer_index];
+    return;
   }
-  const bool address_edit = partial && loop_address_edits_.contains(op.address);
-  if (loaded_register(op) == laddr_register && !address_edit) {
-    guard_loop_address_write(values, op, scalar_move_condition(values, op), partial);
+  switch (loaded_register(op)) {
+    case pcstk_register: guard_pc_stack_write(values, op, partial); break;
+    case pcstkp_register:
+      guard_pc_stack_pointer_write(values, op, scalar_move_condition(values, op), partial);
+      break;
+    case laddr_register:
+      if (!partial || !loop_address_edits_.contains(op.address)) {
+        guard_loop_address_write(values, op, scalar_move_condition(values, op), partial);
+      }
+      break;
+    case curlcntr_register: guard_loop_counter_write(values, op, partial); break;
+    default: break;
   }
-  if (loaded_register(op) == curlcntr_register) { guard_loop_counter_write(values, op, partial); }
   if (clock_reads_.contains(op.address)) {
     // Clock readers run after the preceding instructions have been charged.
     // Their own decode and address stalls precede the sampled execute cycle.
@@ -7678,10 +7703,7 @@ std::vector<BlockCost> Lowering::block_costs() const {
   for (const auto &vector : variant_.interrupt_vectors) { leaders.insert(vector.vector); }
   std::vector<BlockCost> result(instructions_.size());
   for (const auto &op : instructions_) {
-    if ((op.type == direct_branch_type || op.type == computed_branch_type) &&
-        !indirect_branch(op)) {
-      leaders.insert(branch_target(op));
-    }
+    if (transfer_branch(op) && !indirect_branch(op)) { leaders.insert(branch_target(op)); }
   }
   for (std::size_t i = instructions_.size(); i != 0; --i) {
     const auto index = i - 1;
@@ -7902,9 +7924,7 @@ void Lowering::plan_memory(const Instruction &op, const MemoryMove &move) {
 std::set<std::uint32_t> grant_successors(const Instruction &op) {
   const bool is_branch = branch(op);
   std::set<std::uint32_t> next;
-  if ((op.type == direct_branch_type || op.type == computed_branch_type) && !indirect_branch(op)) {
-    next.insert(branch_target(op));
-  }
+  if (transfer_branch(op) && !indirect_branch(op)) { next.insert(branch_target(op)); }
   // A taken return ends this grant. Its checked continuation admits a new one.
   if ((!is_branch && !idle(op)) || (is_branch && branch_condition(op) != true_condition)) {
     next.insert(next_pc(op));
@@ -8264,6 +8284,7 @@ void Lowering::emit() {
 
 std::uint32_t register_context(const Instruction &instruction) {
   std::uint32_t mask = simd_mode;
+  if (frame_jump(instruction)) { mask |= low_bank_mode; }
   for (const auto reg : {source_register(instruction), loaded_register(instruction)}) {
     if (dag_register(reg)) { mask |= dag_bank_mode(reg & 15); }
     if (data_register(reg)) { mask |= ((reg & 15) < 8 ? low_bank_mode : high_bank_mode); }
@@ -8859,10 +8880,7 @@ std::vector<Instruction> connected_code(const InstructionMap &code,
       slots.insert(sequence->second.second);
       if (call_branch_instruction(op)) { pending.push_back(sequence->second.resume); }
     }
-    if ((op.type == direct_branch_type || op.type == computed_branch_type) &&
-        !indirect_branch(op)) {
-      pending.push_back(branch_target(op));
-    }
+    if (transfer_branch(op) && !indirect_branch(op)) { pending.push_back(branch_target(op)); }
     if (has_sequential_successor(op)) { pending.push_back(next_pc(op)); }
   }
   visited.merge(slots);

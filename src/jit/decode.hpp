@@ -80,6 +80,15 @@ constexpr bool frame_restore(const Instruction &instruction) {
            instruction.bits == short_instruction_bits && instruction.word == short_rframe));
 }
 
+constexpr bool frame_jump(const Instruction &instruction) {
+  constexpr std::uint64_t prefix_mask = 0xffffff000000;
+  constexpr std::uint64_t direct = 0x180400000000;
+  constexpr std::uint64_t relative = 0x184400000000;
+  const auto prefix = instruction.word & prefix_mask;
+  return instruction.type == frame_instruction_type && instruction.bits == full_instruction_bits &&
+         (prefix == direct || prefix == relative);
+}
+
 constexpr bool single_memory_transfer(const Instruction &instruction) {
   return (instruction.type >= absolute_memory_type &&
           instruction.type <= immediate_memory_store_type) ||

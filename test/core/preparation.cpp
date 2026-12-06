@@ -134,7 +134,7 @@ void formats() {
                              Format{.word = 0x000100000000, .type = 21, .bits = 16},
                              Format{.word = 0x008000000000, .type = 22, .bits = 48},
                              Format{.word = 0x008100000000, .type = 22, .bits = 16},
-                             Format{.word = 0x180400000123, .type = 25, .bits = 48},
+                             Format{.word = 0x180500000123, .type = 25, .bits = 48},
                              Format{.word = full_rframe, .type = 25, .bits = 48},
                              Format{.word = short_rframe, .type = 25, .bits = 16}};
   for (const auto &item : cases) {
@@ -506,10 +506,10 @@ void identities() {
   const auto seed = Core::lower(seed_image);
   check(seed.identity() == Core::load(seed_image, {}, seed.artifact()).identity(),
         "floating seed table failed artifact load");
-  constexpr std::uint64_t compiler_jump = 0x180400000123;
+  constexpr std::uint64_t reserved_compiler_jump = 0x180500000123;
   fixture::throws<sharc::PreparationError>(
-      [&] { (void)Core::compile(fixture::image(InstructionSet::isa, compiler_jump)); },
-      "compile bypassed unsupported lowering");
+      [&] { (void)Core::compile(fixture::image(InstructionSet::isa, reserved_compiler_jump)); },
+      "compile admitted a reserved compiler transfer");
   fixture::throws<sharc::PreparationError>([&] { (void)Core::load(image, {}, {}); },
                                            "empty artifact accepted");
 }
