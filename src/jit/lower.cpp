@@ -1074,9 +1074,15 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   if ((instruction.word & ~allowed) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved return bits");
   }
-  const auto supported = delayed_branch | (interrupt_return(instruction) ? 0 : loop_reentry);
-  if ((instruction.word & (modifiers & ~supported)) != 0 ||
-      instruction.compute.kind != ComputeKind::none) {
+  const bool parallel = instruction.compute.kind != ComputeKind::none;
+  const bool qualified_compute =
+      !interrupt_return(instruction) && !return_reenters_loop(instruction) &&
+      instruction.compute.kind == ComputeKind::alu &&
+      std::ranges::find(fixed_operations, instruction.compute.opcode) != fixed_operations.end();
+  const auto supported = delayed_branch | (interrupt_return(instruction) ? 0 : loop_reentry) |
+                         (qualified_compute ? else_compute : 0);
+  if ((instruction.word & (modifiers & ~supported)) != 0 || (parallel && !qualified_compute) ||
+      ((instruction.word & else_compute) != 0 && branch_condition(instruction) == true_condition)) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
@@ -3855,7 +3861,7 @@ void Lowering::compute_instruction(Values &values,
 llvm::Value *Lowering::compute_condition(const Values &values, const Instruction &op) {
   if (op.type == parallel_memory_type) { return condition(values, true_condition); }
   auto *selected = condition(values, op);
-  if (op.type != computed_branch_type) { return selected; }
+  if (op.type != computed_branch_type && op.type != return_branch_type) { return selected; }
   if ((op.word & else_compute) != 0) {
     return builder_.CreateAnd(builder_.CreateNot(selected), condition(values, true_condition));
   }
@@ -3956,7 +3962,7 @@ void Lowering::instruction(Values &values,
   }
   const auto before = values;
   const auto &compute = op.compute;
-  if (compute.kind == ComputeKind::none) {
+  if (compute.kind == ComputeKind::none || op.type == return_branch_type) {
     if (op.type == register_move_type) { register_instruction(values, op, before, partial); }
     return;
   }
@@ -5897,7 +5903,16 @@ void Lowering::complete(Values values,
     call(branch_values, op, partial);
   }
   if (loop_abort(op)) { retire_loop_abort(branch_values, aborts_.at(op.address)); }
+  const bool parallel_return =
+      op.type == return_branch_type && op.compute.kind != ComputeKind::none;
   auto *target = op.type == return_branch_type ? pop(branch_values, op, partial) : nullptr;
+  if (parallel_return) {
+    // Stack refusal leaves both compute lanes unchanged. Its successful pop
+    // shares old operands with the computation, then publishes PC stack flags.
+    const auto &before = values;
+    compute_instruction(branch_values, before, op.compute, compute_condition(before, op));
+    stack_status(branch_values);
+  }
   retire_short_observation(op.address);
   if (indirect_branch(op)) { target = jump_target(values, op); }
   auto *cycles = builder_.CreateAdd(builder_.CreateAdd(count, branch_values[extra_cycles_value]),
@@ -5932,6 +5947,10 @@ void Lowering::complete(Values values,
     redirect(branch_values, op, target, partial);
   }
   builder_.SetInsertPoint(fallthrough);
+  if (parallel_return) {
+    const auto before = values;
+    compute_instruction(values, before, op.compute, compute_condition(before, op));
+  }
   retire_short_observation(op.address);
   retire_pipeline(values, pipeline);
   values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));

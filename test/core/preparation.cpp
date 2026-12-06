@@ -20,7 +20,7 @@ constexpr unsigned absolute_memory_type = 14;
 constexpr unsigned indexed_memory_type = 15;
 constexpr unsigned immediate_store_type = 16;
 constexpr unsigned immediate_move_type = 17, index_modify_type = 19, nop_type = 21, idle_type = 22;
-constexpr unsigned flush_cache_type = 20;
+constexpr unsigned return_type = 11, flush_cache_type = 20;
 constexpr std::uint64_t classic_branch = 0xc00000001123;
 constexpr std::uint64_t full_rframe = 0x190000000000, short_rframe = 0x190100000000;
 constexpr std::uint16_t compact_immediate_head = 0x0f81;
@@ -61,7 +61,6 @@ void verify_visa_format(const Format &item, const std::string &name) {
   constexpr unsigned register_move_type = 5;
   constexpr unsigned direct_type = 8;
   constexpr unsigned computed_branch_type = 9;
-  constexpr unsigned return_type = 11;
   constexpr unsigned counted_type = 12;
   const auto visa =
       fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits));
@@ -69,7 +68,8 @@ void verify_visa_format(const Format &item, const std::string &name) {
                       item.type == absolute_memory_type || item.type == register_offset_type ||
                       item.type == immediate_offset_type || item.type == immediate_move_type ||
                       item.type == register_move_type || item.type == register_modify_type ||
-                      item.type == index_modify_type || item.type == immediate_shift_type;
+                      item.type == index_modify_type || item.type == immediate_shift_type ||
+                      item.type == return_type;
   const bool compact = item.bits == wide_width &&
                        (item.type == immediate_move_type || item.type == register_move_type ||
                         item.type == register_modify_type || item.type == register_offset_type ||
@@ -149,7 +149,7 @@ void formats() {
           item.type == immediate_offset_type || item.type == 5 ||
           item.type == immediate_shift_type || item.type == 8 || item.type == 9 ||
           item.type == register_modify_type || item.type == absolute_memory_type ||
-          item.type == 15 || item.type == immediate_store_type ||
+          item.type == return_type || item.type == 15 || item.type == immediate_store_type ||
           item.type == immediate_move_type || item.type == index_modify_type ||
           item.type == flush_cache_type || item.type == nop_type || item.type == idle_type ||
           item.word == full_rframe) {
