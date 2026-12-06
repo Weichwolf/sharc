@@ -2526,6 +2526,114 @@ void mode_lane_and_load_writes() {
   }
 }
 
+void mode_alu_saturation_counted_loop() {
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t alusat = 1U << 13;
+  constexpr std::uint64_t positive_limit = 0x7fffffff00;
+  constexpr std::uint64_t negative_limit = 0x8000000000;
+  constexpr std::uint64_t negative_one = 0xffffffff00;
+  constexpr auto set_saturation = std::uint64_t{0x140200000000} | alusat;
+  constexpr auto clear_saturation = std::uint64_t{0x142200000000} | alusat;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint32_t marker = 0x5391;
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120500;
+  constexpr unsigned body_size = 12;
+  constexpr unsigned turns = 3;
+  constexpr unsigned parcels = 3;
+  constexpr unsigned compact_saving = 2;
+  constexpr std::uint64_t do_counted = 0x0c0003000000;
+  constexpr std::array body{fixture::add(6, 0, 1),
+                            set_saturation,
+                            fixture::immediate(3, marker),
+                            fixture::add(4, 0, 1),
+                            nop,
+                            clear_saturation,
+                            nop,
+                            fixture::add(5, 0, 1),
+                            fixture::add(8, 8, 2),
+                            nop,
+                            nop,
+                            nop};
+  static_assert(body.size() == body_size);
+  std::array<std::uint64_t, body_size + 2> classic{};
+  classic[0] = do_counted | body_size;
+  std::ranges::copy(body, classic.begin() + 1);
+  fixture::Program program(classic);
+  sharc::CodeSpan mixed;
+  fixture::append(mixed, do_counted | (body_size * parcels - compact_saving));
+  constexpr std::size_t clear_successor = 6;
+  for (std::size_t index = 0; index < body.size(); ++index) {
+    if (index == clear_successor) {
+      fixture::append(mixed, compact_nop, fixture::Width::short_word);
+    } else {
+      fixture::append(mixed, body[index]);
+    }
+  }
+  fixture::append(mixed, compact_nop, fixture::Width::short_word);
+  add_visa_code(program, visa, mixed.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{simd, simd | alusat}});
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      const bool mixed_width = set == sharc::InstructionSet::visa;
+      const auto start = mixed_width ? visa : base;
+      const unsigned stride = mixed_width ? parcels : 1;
+      const auto after_loop =
+          start + (stride * (body_size + 1)) - (mixed_width ? compact_saving : 0);
+      sharc::Core core(program.memory(), mode);
+      core.reset(start, set);
+      auto registers = core.registers();
+      registers.mode1 = simd;
+      registers.pe[0].data[0][0] = positive_limit;
+      registers.pe[0].data[0][1] = 0x100;
+      registers.pe[0].data[0][2] = 0x100;
+      registers.pe[1].data[0][0] = negative_limit;
+      registers.pe[1].data[0][1] = negative_one;
+      registers.pe[1].data[0][2] = 0x200;
+      fixture::install(core, image, registers);
+      const auto begin = core.save();
+      check(fixture::completed(core.run(3), 3, 3) && core.registers().pc == start + (3 * stride) &&
+                core.registers().mode1 == (simd | alusat) &&
+                core.registers().loop_address_depth == 1 &&
+                core.registers().loop_counter_stack[0] == turns &&
+                core.registers().pe[0].data[0][6] == negative_limit,
+            "ALUSAT write did not preserve the early counted-loop frame");
+      const auto held = core.save();
+      check(fixture::completed(core.run(1), 1, 2) &&
+                core.registers().pe[0].data[0][3] == (marker << 8) &&
+                core.registers().pe[1].data[0][3] == (marker << 8),
+            "mode-independent successor lost the literal write or Decode hold");
+      constexpr unsigned total_words = 1 + (body_size * turns);
+      constexpr unsigned total_clocks = total_words + (2 * turns);
+      check(fixture::completed(core.run(total_words - 4), total_words - 4, total_clocks - 5) &&
+                core.registers().pc == after_loop && core.registers().mode1 == simd &&
+                core.registers().loop_address_depth == 0 &&
+                core.registers().loop_counter_depth == 0 &&
+                core.registers().pc_stack_pointer == 0 &&
+                core.registers().pe[0].data[0][4] == positive_limit &&
+                core.registers().pe[1].data[0][4] == negative_limit &&
+                core.registers().pe[0].data[0][5] == negative_limit &&
+                core.registers().pe[1].data[0][5] == positive_limit &&
+                core.registers().pe[0].data[0][8] == turns * std::uint64_t{0x100} &&
+                core.registers().pe[1].data[0][8] == turns * std::uint64_t{0x200},
+            "saturating and wrapping loop turns lost their result, cycles or backedge");
+      const auto complete = core.state();
+      core.restore(held);
+      check(fixture::completed(core.run(total_words - 3), total_words - 3, total_clocks - 3) &&
+                core.state() == complete,
+            "snapshot lost an in-loop pending MODE1 effect");
+      core.restore(begin);
+      check(fixture::completed(core.run(total_words), total_words, total_clocks) &&
+                core.state() == complete,
+            "grouped grant changed the long-loop MODE1 effects");
+    }
+  }
+}
+
 void mode_alu_saturation_write() {
   constexpr std::uint32_t alusat = 1U << 13;
   constexpr std::uint32_t simd = 1U << 21;
@@ -2948,6 +3056,7 @@ int main() {
     mode_data_write();
     mode_lane_and_load_writes();
     mode_alu_saturation_write();
+    mode_alu_saturation_counted_loop();
     mode_simd_successor_guard();
     mode_register_moves();
     mode_memory_loads();

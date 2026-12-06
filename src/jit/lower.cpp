@@ -2185,6 +2185,8 @@ private:
                   llvm::Value *stall,
                   bool partial,
                   llvm::Value *replacement = nullptr);
+  llvm::Value *
+  mode_write_loop_ready(const Values &values, const Instruction &op, std::uint32_t write_mask);
   std::optional<std::uint32_t> mode_write_jump_target(const Instruction &op) const;
   void finish_mode_write(Values values, std::uint32_t next, bool partial);
   llvm::Value *updated_mode(const Instruction &op,
@@ -2637,6 +2639,27 @@ std::optional<std::uint32_t> Lowering::mode_write_jump_target(const Instruction 
   return target;
 }
 
+llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
+                                             const Instruction &op,
+                                             std::uint32_t write_mask) {
+  auto *depth = load(8, loop_address_depth_slot);
+  auto *loop_free = builder_.CreateIsNull(depth);
+  if (op.type != system_bit_type || write_mask != saturation_mode) { return loop_free; }
+  const auto successor = next_pc(op);
+  const auto loop = std::ranges::find_if(loop_shapes_, [successor, &op](const auto &entry) {
+    const auto &shape = entry.second;
+    return shape.counted() && !shape.short_body() && shape.contains(op.address) &&
+           ((successor - shape.start) & maximum_pc) <
+               ((shape.fetch_pc() - shape.start) & maximum_pc);
+  });
+  if (loop == loop_shapes_.end()) { return loop_free; }
+  // Redispatch has its original long-loop state. Limit the supported write
+  // to an owned frame before its end fetch and outside nested loops.
+  auto *single = builder_.CreateICmpEQ(depth, builder_.getInt8(1));
+  auto *owned = active_loop(values, loop->second).matches;
+  return builder_.CreateOr(loop_free, builder_.CreateAnd(single, owned));
+}
+
 void Lowering::write_mode(const Values &values,
                           const Instruction &op,
                           llvm::Value *stall,
@@ -2676,9 +2699,9 @@ void Lowering::write_mode(const Values &values,
       auto *expected = builder_.getInt64(before_second_delay_slot | *target);
       qualified = builder_.CreateOr(qualified, builder_.CreateICmpEQ(position, expected));
     }
-    auto *loop_free = builder_.CreateIsNull(load(8, loop_address_depth_slot));
-    auto *allowed =
-        builder_.CreateOr(builder_.CreateIsNull(changed), builder_.CreateAnd(loop_free, qualified));
+    auto *loop_ready = mode_write_loop_ready(values, op, write_mask);
+    auto *allowed = builder_.CreateOr(builder_.CreateIsNull(changed),
+                                      builder_.CreateAnd(loop_ready, qualified));
     instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
   }
   store(previous, previous_interrupt_mode_slot);
