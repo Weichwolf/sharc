@@ -2586,6 +2586,124 @@ void mode_alu_saturation_absolute_successor() {
   }
 }
 
+void mode_simd_absolute_dag_loop() {
+  constexpr std::uint32_t alusat = 1U << 13;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr auto data_mode = simd | alusat;
+  constexpr std::uint32_t dm = 0x90300;
+  constexpr std::uint32_t storage = 11;
+  constexpr std::uint32_t visa = 0x120900;
+  constexpr std::uint32_t loaded_index = 0x345678;
+  constexpr std::array dag_word{std::byte{0x78}, std::byte{0x56}, std::byte{0x34}, std::byte{0}};
+  constexpr std::uint32_t adjacent_index = 0x456780;
+  constexpr std::uint64_t positive_limit = 0x7fffffff00;
+  constexpr std::uint64_t negative_limit = 0x8000000000;
+  constexpr std::uint64_t negative_one = 0xffffffff00;
+  constexpr std::uint64_t y_sentinel = 0x32100;
+  constexpr std::uint64_t unit = 0x100;
+  constexpr std::uint64_t clear_mode = 0x142200000000 | data_mode;
+  constexpr std::uint64_t set_mode = 0x140200000000 | data_mode;
+  constexpr std::uint64_t load_i5 = 0x101500000000 | dm;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr unsigned body_size = 12;
+  constexpr unsigned turns = 3;
+  constexpr unsigned parcels = 3;
+  constexpr unsigned compact_saving = 2;
+  constexpr std::uint64_t do_counted = 0x0c0003000000;
+  constexpr std::array body{fixture::add(6, 0, 1),
+                            clear_mode,
+                            load_i5,
+                            fixture::add(4, 0, 1),
+                            fixture::add(8, 8, 2),
+                            set_mode,
+                            nop,
+                            fixture::add(7, 0, 1),
+                            fixture::add(9, 9, 2),
+                            nop,
+                            nop,
+                            nop};
+  static_assert(body.size() == body_size);
+  std::array<std::uint64_t, body_size + 2> classic{};
+  classic[0] = do_counted | body_size;
+  std::ranges::copy(body, classic.begin() + 1);
+  fixture::Program program(classic);
+  sharc::CodeSpan packed;
+  fixture::append(packed, do_counted | (body_size * parcels - compact_saving));
+  constexpr std::size_t enable_successor = 6;
+  for (std::size_t index = 0; index < body.size(); ++index) {
+    if (index == enable_successor) {
+      fixture::append(packed, compact_nop, fixture::Width::short_word);
+    } else {
+      fixture::append(packed, body[index]);
+    }
+  }
+  fixture::append(packed, compact_nop, fixture::Width::short_word);
+  add_visa_code(program, visa, packed.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  program.code.variants.front().layout.regions.push_back(fixture::normal_region(dm, 1, storage));
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, data_mode}});
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      const bool compact = set == sharc::InstructionSet::visa;
+      const auto entry = compact ? visa : fixture::code_address;
+      const unsigned stride = compact ? parcels : 1;
+      const auto after_loop = entry + (stride * (body_size + 1)) - (compact ? compact_saving : 0);
+      auto memory = dag_word;
+      sharc::Core core(program.memory(storage, memory), mode);
+      core.reset(entry, set);
+      auto registers = core.registers();
+      registers.mode1 = data_mode;
+      registers.dag[0][4].index = adjacent_index;
+      registers.pe[0].data[0][0] = positive_limit;
+      registers.pe[0].data[0][1] = unit;
+      registers.pe[0].data[0][2] = unit;
+      registers.pe[1].data[0][0] = negative_limit;
+      registers.pe[1].data[0][1] = negative_one;
+      registers.pe[1].data[0][2] = 2 * unit;
+      registers.pe[1].data[0][4] = y_sentinel;
+      registers.pe[1].data[0][8] = y_sentinel;
+      fixture::install(core, image, registers);
+      const auto begin = core.save();
+      check(fixture::completed(core.run(3), 3, 3) && core.registers().mode1 == 0 &&
+                core.registers().loop_address_depth == 1 &&
+                core.registers().loop_counter_stack[0] == turns,
+            "SIMD and ALUSAT clear did not preserve the live counted loop");
+      const auto held = core.save();
+      check(fixture::completed(core.run(1), 1, 2) &&
+                core.registers().dag[0][5].index == loaded_index &&
+                core.registers().dag[0][4].index == adjacent_index,
+            "absolute DAG load lost its word, adjacent register, or Decode hold");
+      check(fixture::completed(core.run(3), 3, 3) && core.registers().mode1 == data_mode &&
+                core.registers().pe[0].data[0][4] == negative_limit &&
+                core.registers().pe[1].data[0][4] == y_sentinel,
+            "the scalar interval wrote PEy or kept the earlier saturation mode");
+      constexpr unsigned total_words = 1 + (body_size * turns);
+      constexpr unsigned total_clocks = total_words + (2 * turns);
+      check(fixture::completed(core.run(total_words - 7), total_words - 7, total_clocks - 8) &&
+                core.registers().pc == after_loop && core.registers().loop_address_depth == 0 &&
+                core.registers().pe[0].data[0][7] == positive_limit &&
+                core.registers().pe[1].data[0][7] == negative_limit &&
+                core.registers().pe[0].data[0][8] == turns * unit &&
+                core.registers().pe[1].data[0][8] == y_sentinel &&
+                core.registers().pe[0].data[0][9] == turns * unit &&
+                core.registers().pe[1].data[0][9] == turns * (2 * unit),
+            "the restored SIMD loop lost lane state, saturation, or counted turns");
+      const auto complete = core.state();
+      core.restore(held);
+      check(fixture::completed(core.run(total_words - 3), total_words - 3, total_clocks - 3) &&
+                core.state() == complete,
+            "pending loop mode did not survive snapshot replay");
+      core.restore(begin);
+      check(fixture::completed(core.run(total_words), total_words, total_clocks) &&
+                core.state() == complete,
+            "grouped grant changed the SIMD loop transition");
+    }
+  }
+}
+
 void mode_alu_saturation_counted_loop() {
   constexpr std::uint32_t simd = 1U << 21;
   constexpr std::uint32_t alusat = 1U << 13;
@@ -3118,6 +3236,7 @@ int main() {
     mode_alu_saturation_write();
     mode_alu_saturation_counted_loop();
     mode_alu_saturation_absolute_successor();
+    mode_simd_absolute_dag_loop();
     mode_simd_successor_guard();
     mode_register_moves();
     mode_memory_loads();
