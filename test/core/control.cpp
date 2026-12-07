@@ -3546,8 +3546,14 @@ void visa_parallel_rti(const fixture::ReturnArithmetic &arith) {
         "VISA arithmetic RTI did not restore the Classic continuation and acknowledge P6");
 }
 
-void indexed_mode_load(bool postmodified, sharc::MemorySpace bus) {
-  constexpr auto base = fixture::code_address;
+enum class IndexedModeForm : std::uint8_t { isa, visa_full, visa_compact };
+
+void indexed_mode_load(bool postmodified, sharc::MemorySpace bus, IndexedModeForm form) {
+  constexpr auto classic = fixture::code_address;
+  constexpr std::uint32_t visa = 0x130500;
+  constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t no_compute = 0x003f0000;
   constexpr std::uint32_t mode_cell = 0x80740;
   constexpr std::uint32_t storage = 79;
   constexpr std::uint32_t alternate_bank = 1U << 10;
@@ -3564,18 +3570,33 @@ void indexed_mode_load(bool postmodified, sharc::MemorySpace bus) {
   const bool program = bus == sharc::MemorySpace::program;
   const auto dag = program ? 8U : 0U;
   const auto loaded_mode = alternate_bank | (program ? alternate_dag2 : alternate_dag1);
-  // Type 3a selects I1/M3 on DM and I9/M11 on PM.
+  // Types 3a and 3b select I1/M3 on DM and I9/M11 on PM.
   const std::uint64_t mode_load = 0x42c000000000 | unconditional | mode_register |
                                   (program ? program_bus : 0) | (postmodified ? modify_index : 0);
-  const std::array words{mode_load, std::uint64_t{}, fixture::immediate(2, result), idle};
+  const bool use_visa = form != IndexedModeForm::isa;
+  const bool compact = form == IndexedModeForm::visa_compact;
+  const auto width = compact ? fixture::Width::wide_word : fixture::Width::full_word;
+  const auto base = use_visa ? visa : classic;
+  const auto parcel_count = compact ? 2U : 3U;
+  const auto following = base + (use_visa ? parcel_count : 1U);
+  const auto marker = fixture::immediate(2, result);
+  const std::array words{use_visa ? jump_to_visa : mode_load, std::uint64_t{}, marker, idle};
   fixture::Program fixture_program(words);
+  if (use_visa) {
+    sharc::CodeSpan body;
+    fixture::append(body, mode_load | (compact ? no_compute : 0), width);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    fixture::append(body, marker);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    add_visa_code(fixture_program, visa, body.parcels);
+  }
   auto region = fixture::normal_region(mode_cell, 1, storage);
   region.space = bus;
   fixture_program.code.variants.front().layout.regions.push_back(region);
   std::array saved_mode{
       program ? std::byte{0x40} : std::byte{0x10}, std::byte{4}, std::byte{0}, std::byte{0}};
   sharc::Registers initial;
-  initial.pc = base;
+  initial.pc = classic;
   initial.mode1 = postmodified ? circular_buffer : 0;
   initial.dag[0][dag + 1].index = postmodified ? mode_cell : mode_cell - displacement;
   initial.dag[0][dag + 1].base = mode_cell - (buffer_length - 1);
@@ -3590,13 +3611,19 @@ void indexed_mode_load(bool postmodified, sharc::MemorySpace bus) {
         {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{initial.mode1, loaded_mode}});
     sharc::Core core(fixture_program.memory(storage, saved_mode), mode);
     fixture::install(core, image, initial);
+    if (use_visa) {
+      check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == base &&
+                core.state().instruction_set == sharc::InstructionSet::visa,
+            "Classic entry did not reach the declared VISA MODE1 load");
+    }
     const auto before = core.save();
-    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == base + 1 &&
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == following &&
               core.registers().mode1 == loaded_mode && core.registers().dag == expected_dag,
           "Indexed MODE1 load lost the old address, bank or circular index update");
     const auto after = core.state();
     core.restore(before);
-    check(fixture::completed(core.run_until(1), 1, 1) && core.state() == after,
+    check(fixture::completed(core.run_until(initial.emuclk + (use_visa ? 5 : 1)), 1, 1) &&
+              core.state() == after,
           "Indexed MODE1 load changed at a one-clock deadline or during replay");
     check(fixture::completed(core.run(2), 2, 3) && core.registers().pe[0].data[0][2] == 0 &&
               core.registers().pe[0].data[1][2] == (result << 8),
@@ -3815,8 +3842,11 @@ int main() {
     visa_interrupt_return();
     for (const auto &arith : fixture::return_arithmetic) { visa_parallel_rti(arith); }
     for (const auto bus : {sharc::MemorySpace::data, sharc::MemorySpace::program}) {
-      indexed_mode_load(false, bus);
-      indexed_mode_load(true, bus);
+      for (const auto form :
+           {IndexedModeForm::isa, IndexedModeForm::visa_full, IndexedModeForm::visa_compact}) {
+        indexed_mode_load(false, bus, form);
+        indexed_mode_load(true, bus, form);
+      }
     }
     mode_load_before_interrupt_return();
     visa_code_alias();
