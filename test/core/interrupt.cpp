@@ -2,6 +2,7 @@
 #include "../support/check.hpp"
 #include "../support/isa.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <sharc/core.hpp>
@@ -589,14 +590,16 @@ void irq_conditional_return() {
         "taken RTI failed to restore the frame after the compute interlock");
 }
 
-void irq_parallel_return(sharc::InterruptRequest request, bool slots) {
+void irq_parallel_return(sharc::InterruptRequest request,
+                         bool slots,
+                         const fixture::ReturnArithmetic &arith) {
   constexpr std::uint32_t az = 1;
-  constexpr unsigned int byte_shift = 8;
-  constexpr std::uint64_t return_add = 0x0b0000001012;
+  constexpr std::uint64_t return_equal = 0x0b0000000000;
   constexpr std::uint64_t delay_modifier = std::uint64_t{1} << 26;
   const std::array main{std::uint64_t{0}};
-  const std::array handler{
-      return_add | (slots ? delay_modifier : 0), std::uint64_t{0}, std::uint64_t{0}};
+  const std::array handler{return_equal | arith.compute | (slots ? delay_modifier : 0),
+                           std::uint64_t{0},
+                           std::uint64_t{0}};
   fixture::Program program(main);
   program.add_span(request.vector, handler);
   program.code.variants.front().interrupt_vectors = {request};
@@ -609,8 +612,7 @@ void irq_parallel_return(sharc::InterruptRequest request, bool slots) {
   initial.irptl = irq2_mask;
   initial.lirptl = p6_enable | p6_latch;
   initial.pe[0].astat = az;
-  initial.pe[0].data[0][1] = 3U << byte_shift;
-  initial.pe[0].data[0][2] = 4U << byte_shift;
+  std::ranges::copy(arith.input, initial.pe[0].data[0].begin());
   fixture::install(core, native, initial);
   core.interrupt(request);
   const auto entered = core.save();
@@ -622,7 +624,7 @@ void irq_parallel_return(sharc::InterruptRequest request, bool slots) {
         "an invalid interrupt frame published parallel arithmetic");
   core.restore(entered);
   check(fixture::completed(core.run(1), 1, slots ? 1 : 4) &&
-            core.registers().pe[0].data[0][0] == (7U << byte_shift) &&
+            core.registers().pe[0].data[0][0] == arith.sum &&
             core.registers().pc_stack_pointer == 0,
         "RTI did not commit its parallel arithmetic and stack pop together");
   const auto returned = core.state();
@@ -893,9 +895,11 @@ int main() {
     irq_stack_limits();
     irq_during_pc_stack_write();
     irq_conditional_return();
-    irq_parallel_return(irq2, false);
-    irq_parallel_return(p6, false);
-    irq_parallel_return(p6, true);
+    for (const auto &arith : fixture::return_arithmetic) {
+      irq_parallel_return(irq2, false, arith);
+      irq_parallel_return(p6, false, arith);
+      irq_parallel_return(p6, true, arith);
+    }
     irq_shadow_after_do();
     irq_shadow_after_short_count_expires();
     irq_shadow_after_nested_refill();

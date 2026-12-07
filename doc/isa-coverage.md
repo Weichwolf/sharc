@@ -323,15 +323,15 @@ at the instruction boundary, retaining the preceding completed prefix. Admitted
 reentry uses RTS (LR), and admitted interrupt return uses RTI. Architectural
 stack exceptions remain open.
 
-Type 11a RTS accepts single-function fixed ALU computation in Classic and
-full-width VISA, with immediate and delayed transfers. The return tests the old
-flags. Without ELSE, SISD computes unconditionally and SIMD computes in lanes
+Type 11a RTS accepts single-function fixed and floating-point ALU computation
+in Classic and full-width VISA, with immediate and delayed transfers. The return
+tests the old flags. Without ELSE, SISD computes unconditionally and SIMD computes in lanes
 that satisfy the condition. ELSE selects active lanes with the inverse
 condition. A refused stack pop publishes no arithmetic effect. Installed
 fixtures cover the lane predicates, split delays, snapshot replay, and a
 return from VISA to Classic with a short and a wide delay slot.
 
-Type 11a RTI accepts the same fixed ALU subset in Classic and immediate
+Type 11a RTI accepts the same ALU subset in Classic and immediate
 full-width VISA. Installed tests exercise IRQ2 status restore, P6 immediate and
 Classic delayed return, and refusal before compute for an invalid frame.
 RTI with delayed restoration of a saved status frame remains open.

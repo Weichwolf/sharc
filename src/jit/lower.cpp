@@ -1075,9 +1075,11 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved return bits");
   }
   const bool parallel = instruction.compute.kind != ComputeKind::none;
+  const auto opcode = instruction.compute.opcode;
+  const bool fixed = std::ranges::find(fixed_operations, opcode) != fixed_operations.end();
+  const bool floating = !return_reenters_loop(instruction) && floating_alu(opcode);
   const bool qualified_compute =
-      instruction.compute.kind == ComputeKind::alu &&
-      std::ranges::find(fixed_operations, instruction.compute.opcode) != fixed_operations.end();
+      instruction.compute.kind == ComputeKind::alu && (fixed || floating);
   const auto supported = delayed_branch | (interrupt_return(instruction) ? 0 : loop_reentry) |
                          (qualified_compute ? else_compute : 0);
   if ((instruction.word & (modifiers & ~supported)) != 0 || (parallel && !qualified_compute) ||
