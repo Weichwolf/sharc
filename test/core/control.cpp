@@ -3447,6 +3447,57 @@ void mode_memory_loads() {
   }
 }
 
+void mode_load_from_data_register() {
+  constexpr std::uint32_t visa = 0x130630;
+  constexpr std::uint32_t alternate = 1U << 10;
+  constexpr std::uint32_t preserved = 1U << 29;
+  constexpr std::uint32_t marker = 0x5631;
+  constexpr std::uint64_t read_r4 = 0x707e39000000; // MODE1 = R4.
+  constexpr std::array visa_words{std::uint16_t{0x757e},
+                                  std::uint16_t{0x393f}, // MODE1 = S4.
+                                  std::uint16_t{1},      // Compact NOP.
+                                  std::uint16_t{0x0f02},
+                                  std::uint16_t{0},
+                                  std::uint16_t{marker},
+                                  std::uint16_t{1}};
+  fixture::Program program(
+      std::array{read_r4, std::uint64_t{}, fixture::immediate(2, marker), std::uint64_t{}});
+  add_visa_code(program, visa, visa_words);
+  program.code.variants.front().entries.push_back(visa);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, alternate}});
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      const bool compact = set == sharc::InstructionSet::visa;
+      const auto entry = compact ? visa : fixture::code_address;
+      sharc::Core core(program.memory(), mode);
+      core.reset(entry, set);
+      auto initial = core.registers();
+      initial.mode1 = preserved | alternate;
+      constexpr auto wrong_bank = std::uint64_t{alternate} << 8;
+      for (auto &lane : initial.pe) {
+        lane.data[0][4] = wrong_bank;
+        lane.data[1][4] = wrong_bank;
+      }
+      initial.pe[compact ? 1 : 0].data[1][4] = 0;
+      fixture::install(core, native, initial);
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().mode1 == preserved &&
+                core.registers().pc == entry + (compact ? 2U : 1U),
+            "Data register MODE1 transfer used the wrong old data bank, lane or instruction size");
+      const auto pending = core.save();
+      check(fixture::completed(core.run(2), 2, 3) &&
+                core.registers().pe[0].data[0][2] == (std::uint64_t{marker} << 8) &&
+                core.registers().pe[0].data[1][2] == 0,
+            "Data register MODE1 transfer lost its Decode hold or following bank");
+      const auto finished = core.state();
+      core.restore(pending);
+      check(fixture::completed(core.run(2), 2, 3) && core.state() == finished,
+            "Data register MODE1 transfer changed on replay");
+    }
+  }
+}
+
 void disabled_core_timer_registers() {
   constexpr unsigned period_ureg = 0x6e;
   constexpr std::uint32_t period = 0x74638192;
@@ -3934,6 +3985,7 @@ int main() {
     mode_simd_successor_guard();
     mode_register_moves();
     mode_memory_loads();
+    mode_load_from_data_register();
     disabled_core_timer_registers();
     visa_interrupt_return();
     for (const auto &arith : fixture::return_arithmetic) { visa_parallel_rti(arith); }
