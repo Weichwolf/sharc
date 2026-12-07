@@ -2264,6 +2264,104 @@ void flag_absolute_memory_loads() {
   }
 }
 
+void flag_indexed_memory_loads() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x1202d0;
+  constexpr std::uint32_t dm = 0x80420;
+  constexpr std::uint32_t pm = 0x90500;
+  constexpr std::uint32_t ram_id = 89;
+  constexpr std::uint32_t output = 1U << 1;
+  constexpr std::uint32_t level = 1;
+  constexpr std::uint32_t input_sample = 1U << 2;
+  constexpr std::uint32_t circular = 1U << 24;
+  constexpr std::uint32_t modifier = 2;
+  constexpr std::uint32_t length = 4;
+  constexpr std::uint32_t wrapped = dm + modifier - length;
+  constexpr std::uint32_t compact_displacement = 64;
+  constexpr unsigned int pm_index = 9;
+  constexpr unsigned int pm_modifier = 11;
+  constexpr std::uint64_t classic_load = 0x52fe3a800000; // FLAGS = DM(I1,M3).
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 8> words{
+      0x42ff,
+      0x3a80,
+      0x0000, // FLAGS = PM(M11,I9).
+      0x9208,
+      0x3ac0, // FLAGS = DM(-64,I1).
+      0x0001, // NOP.
+      0x9208,
+      0x3ac1 // FLAGS = DM(-63,I1). Changes direction and level.
+  };
+  fixture::Program program(std::array{classic_load, jump | visa});
+  add_visa_code(program, visa, words);
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(wrapped - compact_displacement, 2, ram_id));
+  auto classic = fixture::normal_region(dm, 1, ram_id);
+  constexpr std::uint32_t classic_offset = 8;
+  classic.byte_offset = classic_offset;
+  regions.push_back(classic);
+  constexpr std::uint32_t pm_offset = 16;
+  regions.push_back({.space = sharc::MemorySpace::program,
+                     .view = sharc::MemoryView::long_word,
+                     .first = pm,
+                     .count = 1,
+                     .storage_id = ram_id,
+                     .byte_offset = pm_offset,
+                     .byte_stride = 8,
+                     .initialized = true});
+  constexpr auto upper_word_byte = std::byte{0xff};
+  std::array<std::byte, pm_offset + sizeof(std::uint64_t)> storage{};
+  storage.front() = std::byte{output | level};
+  storage[classic_offset] = storage.front();
+  storage[pm_offset] = std::byte{output};
+  storage[pm_offset + sizeof(std::uint32_t)] = upper_word_byte;
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = sharc::Core::compile(
+        program.code, {.mode = mode, .callbacks = {}, .mode1_context = circular});
+    sharc::Core core(program.memory(ram_id, storage), mode);
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.mode1 = circular;
+    initial.flags = output | input_sample;
+    initial.dag[0][1].index = dm;
+    initial.dag[0][1].base = dm - (length - 1);
+    initial.dag[0][1].length = length;
+    initial.dag[0][3].modifier = modifier;
+    initial.dag[0][pm_index].index = pm - modifier;
+    initial.dag[0][pm_modifier].modifier = modifier;
+    fixture::install(core, native, initial);
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == base + 1 &&
+              core.registers().dag[0][1].index == wrapped &&
+              core.registers().flag_latches == level && core.flag_outputs() == output,
+          "Classic indexed FLAGS load lost circular DAG writeback or published its driver early");
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa &&
+              core.flag_outputs() == (output | level),
+          "Classic indexed FLAGS load lost its pending driver at VISA entry");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3 &&
+              core.registers().dag[0][pm_index].index == pm - modifier &&
+              core.registers().flag_latches == 0 && core.registers().mode2 == initial.mode2 &&
+              core.flag_outputs() == (output | level),
+          "VISA full FLAGS load lost the low PM word, its address or its deadline");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 5 &&
+              core.registers().flags == initial.flags && core.registers().flag_latches == level &&
+              core.registers().dag[0][1].index == wrapped && core.flag_outputs() == output,
+          "VISA compact FLAGS load lost the signed offset, parcel width or prior driver");
+    check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == (output | level),
+          "VISA compact FLAGS load failed to publish its driver after one clock");
+    const auto settled = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(2), 2, 2) && core.state() == settled &&
+              core.flag_outputs() == (output | level),
+          "VISA indexed FLAGS load changed driver or DAG state under replay");
+    const auto fault = core.run(1);
+    check(fault.has_fault && fault.fault.reason == sharc::FaultReason::unsupported_feature &&
+              fault.fault.address == visa + 6 && fault.progress.instructions == 0 &&
+              core.registers() == settled.registers,
+          "VISA indexed FLAGS load accepted a conflicting direction and level change");
+  }
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -4110,6 +4208,7 @@ int main() {
     flag_register_moves();
     flag_immediate_moves();
     flag_absolute_memory_loads();
+    flag_indexed_memory_loads();
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_shift_memory();

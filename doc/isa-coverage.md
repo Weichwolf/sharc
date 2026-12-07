@@ -633,6 +633,10 @@ unchanged input samples, effective driver order, refusal and snapshot replay.
 Classic and VISA Type 14a also load FLAGS from absolute DM or PM. Installed
 fixtures cover the scalar SIMD transfer, high word selection in a PM long
 word, the driver deadline and precise refusal of a conflicting update.
+Types 3a/3b and 15a/15b accept unconditional indexed FLAGS loads at natural
+width with no parallel compute. The installed program checks the circular
+DM post-modifier, the low word of an indexed PM long word, a signed compact
+offset, mixed instruction widths, driver timing, refusal and snapshot replay.
 Type 18a SET, CLR and TGL also write MODE1.IRPTEN and MODE1.NESTM. The
 register readback changes at retirement. Interrupt admission sees the new
 mode after one additional processor clock. The Decode hold applies to the
