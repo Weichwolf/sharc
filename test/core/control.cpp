@@ -1358,7 +1358,24 @@ void visa_control_flow() {
         "grouped VISA execution changed the mixed-width result");
 }
 
-void loop_reentry_return(sharc::InstructionSet callee_set, bool arithmetic) {
+void finish_loop_return_delay(sharc::Core &core,
+                              std::uint32_t first_slot,
+                              sharc::InstructionSet callee_set) {
+  constexpr std::uint64_t raw_one = 1U << 8;
+  check(core.registers().pc == first_slot && core.state().instruction_set == callee_set &&
+            core.registers().pe[0].data[0][6] == 0 && fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pc == first_slot + 1,
+        "RTS (DB, LR) did not reach its second delay slot before resuming the loop");
+  const auto between = core.save();
+  check(fixture::completed(core.run(1), 1, 2) && core.registers().pe[0].data[0][6] == raw_one,
+        "RTS (DB, LR) did not retire the second slot before the loop reentry");
+  const auto resumed = core.state();
+  core.restore(between);
+  check(fixture::completed(core.run(1), 1, 2) && core.state() == resumed,
+        "RTS (DB, LR) lost the delay and loop state on replay");
+}
+
+void loop_reentry_return(sharc::InstructionSet callee_set, bool arithmetic, bool delayed_return) {
   constexpr auto base = fixture::code_address;
   const bool visa = callee_set == sharc::InstructionSet::visa;
   const std::uint32_t routine = visa ? 0x120820 : base + 16;
@@ -1369,9 +1386,12 @@ void loop_reentry_return(sharc::InstructionSet callee_set, bool arithmetic) {
   constexpr std::uint64_t do_twice = 0x0c0002000005;
   constexpr std::uint64_t call = 0x06be00000000;
   constexpr std::uint64_t compact_rts_lr = 0x0abf00000000;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint64_t full_rts_lr = 0x0a3e01000000;
   constexpr std::uint64_t compute_mask = 0x7fffff;
-  const auto computed_rts_lr = full_rts_lr | (fixture::add(5, 5, 1) & compute_mask);
+  const auto computed_rts_lr =
+      full_rts_lr | (fixture::add(5, 5, 1) & compute_mask) | (delayed_return ? rts_delayed : 0);
+  const auto slot_marker = fixture::add(6, 6, 1);
   constexpr std::uint64_t raw_one = 1U << 8;
   fixture::Program program(std::array{do_twice,
                                       fixture::add(4, 4, 1),
@@ -1387,7 +1407,13 @@ void loop_reentry_return(sharc::InstructionSet callee_set, bool arithmetic) {
     fixture::append(callee,
                     arithmetic ? computed_rts_lr : compact_rts_lr,
                     arithmetic ? fixture::Width::full_word : fixture::Width::short_word);
+    if (delayed_return) {
+      fixture::append(callee, compact_nop, fixture::Width::short_word);
+      fixture::append(callee, slot_marker);
+    }
     add_visa_code(program, routine, callee.parcels);
+  } else if (delayed_return) {
+    program.add_span(routine, std::array{increment, computed_rts_lr, std::uint64_t{}, slot_marker});
   } else {
     program.add_span(routine, std::array{increment, computed_rts_lr});
   }
@@ -1404,25 +1430,32 @@ void loop_reentry_return(sharc::InstructionSet callee_set, bool arithmetic) {
         "classic DO did not enter its declared loop callee");
   const auto pending = core.save();
   const auto sum_per_return = arithmetic ? raw_one : 0;
-  check(core.run(2).progress.instructions == 2 && core.registers().pc == continuation &&
-            core.state().instruction_set == sharc::InstructionSet::isa &&
-            core.registers().loop_counter_stack[0] == 1 &&
+  check(core.run(2).progress.instructions == 2 &&
             core.registers().pe[0].data[0][5] == sum_per_return,
+        "RTS (LR) did not publish the parallel arithmetic with the return");
+  if (delayed_return) { finish_loop_return_delay(core, routine + (visa ? 6 : 2), callee_set); }
+  check(core.registers().pc == continuation &&
+            core.state().instruction_set == sharc::InstructionSet::isa &&
+            core.registers().loop_counter_stack[0] == 1,
         "RTS (LR) lost the previously sampled classic loop count");
   check(core.run(5).progress.instructions == 5 && core.registers().pc == routine &&
             core.registers().pc_stack[0] == (sequencer_tag | call_tag | continuation),
         "steady classic DO did not pass its termination tag to the return");
-  check(core.run(5).progress.instructions == 5 && core.registers().pc == endpoint + 1 &&
-            core.registers().pc_stack_pointer == 0 && core.registers().loop_address_depth == 0 &&
-            core.registers().loop_counter_depth == 0 &&
+  const unsigned return_and_tail = delayed_return ? 7 : 5;
+  check(core.run(return_and_tail).progress.instructions == return_and_tail &&
+            core.registers().pc == endpoint + 1 && core.registers().pc_stack_pointer == 0 &&
+            core.registers().loop_address_depth == 0 && core.registers().loop_counter_depth == 0 &&
             core.registers().pe[0].data[0][0] == 2 * raw_one &&
             core.registers().pe[0].data[0][3] == 2 * raw_one &&
             core.registers().pe[0].data[0][4] == 2 * raw_one &&
-            core.registers().pe[0].data[0][5] == 2 * sum_per_return,
+            core.registers().pe[0].data[0][5] == 2 * sum_per_return &&
+            core.registers().pe[0].data[0][6] == (delayed_return ? 2 * raw_one : 0),
         "RTS (LR) repeated or skipped a classic iteration or its callee");
   const auto completed = core.state();
   core.restore(pending);
-  check(core.run(12).progress.instructions == 12 && core.state() == completed,
+  const unsigned replay_instructions = delayed_return ? 16 : 12;
+  check(core.run(replay_instructions).progress.instructions == replay_instructions &&
+            core.state() == completed,
         "RTS (LR) replay lost classic loop continuation state");
 }
 
@@ -3643,9 +3676,11 @@ int main() {
       for (const bool slots : {false, true}) { parallel_rts(otherwise, slots); }
     }
     visa_control_flow();
-    loop_reentry_return(sharc::InstructionSet::visa, false);
-    loop_reentry_return(sharc::InstructionSet::visa, true);
-    loop_reentry_return(sharc::InstructionSet::isa, true);
+    loop_reentry_return(sharc::InstructionSet::visa, false, false);
+    for (const bool delayed_return : {false, true}) {
+      loop_reentry_return(sharc::InstructionSet::visa, true, delayed_return);
+      loop_reentry_return(sharc::InstructionSet::isa, true, delayed_return);
+    }
     visa_delayed_indirect_call();
     visa_relative_jump();
     visa_delayed_direct_call_and_return();
