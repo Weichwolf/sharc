@@ -513,12 +513,6 @@ bool writes_flag_bits(const Instruction &op) {
          !tests_system_bits(system_bit_operation(op));
 }
 
-bool writes_flag_value(const Instruction &op) {
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
-  const auto move = register_move(op);
-  return !move.swap && move.destination == flags_ureg && data_register(move.source);
-}
-
 // Programming Reference rev. 2.4, A-5. Preserve the other bits on full writes.
 constexpr std::uint32_t writable_mode_bits = 0x01e1fcff;
 constexpr std::uint32_t supported_mode_data_bits =
@@ -613,6 +607,13 @@ std::uint32_t immediate_register_value(const Instruction &op) {
     return (value ^ sign) - sign;
   }
   return static_cast<std::uint32_t>(op.word);
+}
+
+bool writes_flag_value(const Instruction &op) {
+  if (op.type == immediate_move_type) { return loaded_register(op) == flags_ureg; }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && move.destination == flags_ureg && data_register(move.source);
 }
 
 bool writes_stack_pointer(const Instruction &op) {
@@ -1155,7 +1156,7 @@ void validate_immediate_move(const Instruction &instruction, std::string_view id
   }
   const auto reg = loaded_register(instruction);
   if (writable_ureg(reg) || reg == interrupt_latch_ureg || reg == interrupt_mask_ureg ||
-      writes_mode_value(instruction)) {
+      writes_mode_value(instruction) || writes_flag_value(instruction)) {
     return;
   }
   reject(instruction,
@@ -2815,8 +2816,13 @@ void Lowering::write_flag_value(const Values &values,
                                 bool partial,
                                 llvm::Value *stall) {
   auto *selected = scalar_move_condition(values, op);
-  auto *raw = read_register(values, op, register_move(op).source);
-  auto *word = builder_.CreateExtractElement(fixed_word(raw), builder_.getInt32(0));
+  llvm::Value *word{};
+  if (op.type == immediate_move_type) {
+    word = builder_.getInt32(immediate_register_value(op));
+  } else {
+    auto *raw = read_register(values, op, register_move(op).source);
+    word = builder_.CreateExtractElement(fixed_word(raw), builder_.getInt32(0));
+  }
   auto *flags = load(32, flags_slot);
   auto *latches = load(32, flag_latch_slot);
   auto *direction_mask = builder_.getInt32(flag_direction_mask);
