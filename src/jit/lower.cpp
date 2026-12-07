@@ -1076,8 +1076,7 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   }
   const bool parallel = instruction.compute.kind != ComputeKind::none;
   const bool qualified_compute =
-      !interrupt_return(instruction) && !return_reenters_loop(instruction) &&
-      instruction.compute.kind == ComputeKind::alu &&
+      !return_reenters_loop(instruction) && instruction.compute.kind == ComputeKind::alu &&
       std::ranges::find(fixed_operations, instruction.compute.opcode) != fixed_operations.end();
   const auto supported = delayed_branch | (interrupt_return(instruction) ? 0 : loop_reentry) |
                          (qualified_compute ? else_compute : 0);
