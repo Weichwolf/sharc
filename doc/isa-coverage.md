@@ -627,6 +627,9 @@ the write, and pin levels can change on outputs whose direction is unchanged.
 A direction change preserves the output latch and is refused if the operand
 also changes that pin's level. Installed fixtures check the pending effect,
 a false VISA predicate, a direction change, and a conflicting operand.
+Classic and full-width VISA Type 17a and compact Type 17b use the same
+timed FLAGS write. Installed fixtures check mixed-width PC advance,
+unchanged input samples, effective driver order, refusal and snapshot replay.
 Type 18a SET, CLR and TGL also write MODE1.IRPTEN and MODE1.NESTM. The
 register readback changes at retirement. Interrupt admission sees the new
 mode after one additional processor clock. The Decode hold applies to the

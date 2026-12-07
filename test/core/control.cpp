@@ -2116,6 +2116,66 @@ void flag_register_moves() {
   }
 }
 
+void flag_immediate_moves() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120280;
+  constexpr std::uint32_t level = 1;
+  constexpr std::uint32_t output = 1U << 1;
+  constexpr std::uint32_t input_sample = 1U << 2;
+  constexpr std::uint32_t high_output = 1U << 31;
+  constexpr auto directions = output | high_output;
+  constexpr std::uint64_t classic_write = 0x0f7580000003; // FLAGS = 0x80000003.
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 8> words{
+      0x0f75,
+      0x8000,
+      0x0002, // FLAGS = 0x80000002.
+      0x0ff5,
+      0x0003, // FLAGS = 3.
+      0x0001, // NOP.
+      0x0ff5,
+      0x0000 // FLAGS = 0. Changes FLAG0 direction and level.
+  };
+  fixture::Program program(std::array{classic_write, jump | visa});
+  add_visa_code(program, visa, words);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.flags = directions | input_sample;
+    fixture::install(core, native, initial);
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == base + 1 &&
+              core.registers().flag_latches == level && core.flag_outputs() == directions,
+          "Classic FLAGS immediate lost the pending driver effect");
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa &&
+              core.flag_outputs() == (directions | level),
+          "Classic FLAGS immediate lost the upper direction bit");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3 &&
+              core.registers().flag_latches == 0 && core.flag_outputs() == (directions | level),
+          "full-width VISA FLAGS immediate applied too early or advanced the wrong width");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 5 &&
+              core.registers().flags == (output | input_sample) &&
+              core.registers().flag_latches == level && core.flag_outputs() == directions,
+          "compact VISA FLAGS immediate lost the older drive or the owner's input sample");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 6 &&
+              core.flag_outputs() == (output | level),
+          "compact VISA FLAGS immediate did not settle after the next processor clock");
+    const auto settled = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(2), 2, 2) && core.state() == settled &&
+              core.flag_outputs() == (output | level),
+          "FLAGS immediate snapshot lost its pending driver order");
+    const auto refusal = core.run(1);
+    check(refusal.has_fault && refusal.fault.reason == sharc::FaultReason::unsupported_feature &&
+              refusal.fault.address == visa + 6 && refusal.fault.instruction_bits == 32 &&
+              refusal.progress.instructions == 0 && core.registers() == settled.registers &&
+              core.flag_outputs() == (output | level),
+          "FLAGS immediate changed the same pin's direction and level");
+  }
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -3960,6 +4020,7 @@ int main() {
     visa_register_compute();
     visa_register_modify();
     flag_register_moves();
+    flag_immediate_moves();
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_shift_memory();
