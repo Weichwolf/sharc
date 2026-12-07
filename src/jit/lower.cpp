@@ -538,14 +538,18 @@ bool writes_mode_value(const Instruction &op) {
          ((op.word >> condition_shift) & true_condition) == true_condition;
 }
 
-bool loads_mode_from_memory(const Instruction &op) {
+bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
   const bool absolute = op.type == absolute_memory_type;
   const bool register_offset = op.type == register_offset_memory_type;
   if (!absolute && !register_offset && op.type != memory_move_type) { return false; }
   const auto move = memory_move(op);
-  if (move.write || move.reg != mode1_ureg || (!absolute && move.force_long)) { return false; }
+  if (move.write || move.reg != reg || (!absolute && move.force_long)) { return false; }
   return !register_offset || (op.compute.kind == ComputeKind::none &&
                               ((op.word >> condition_shift) & true_condition) == true_condition);
+}
+
+bool loads_mode_from_memory(const Instruction &op) {
+  return loads_scalar_from_memory(op, mode1_ureg);
 }
 
 bool writes_mode(const Instruction &op) {
@@ -553,9 +557,7 @@ bool writes_mode(const Instruction &op) {
 }
 
 bool loads_flags_from_memory(const Instruction &op) {
-  if (op.type != absolute_memory_type) { return false; }
-  const auto move = memory_move(op);
-  return !move.write && move.reg == flags_ureg;
+  return loads_scalar_from_memory(op, flags_ureg);
 }
 
 bool writes_interrupt_bits(const Instruction &op) {
