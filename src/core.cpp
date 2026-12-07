@@ -525,6 +525,8 @@ struct Core::Impl {
     pointers[detail::interrupt_mode_effect_slot] = &interrupt_mode_effect.deadline;
     pointers[detail::lirptl_mask_effect_slot] = &lirptl_mask_effect;
     pointers[detail::cache_follower_slot] = &cache.forbid_program_access;
+    pointers[detail::timer_period_slot] = &state.registers.tperiod;
+    pointers[detail::timer_count_slot] = &state.registers.tcount;
     pointers[detail::io_slot] = &memory.io;
     pointers[detail::owner_events_slot] = &owner_events;
     pointers[detail::code_owner_slot] = this;

@@ -3447,6 +3447,71 @@ void mode_memory_loads() {
   }
 }
 
+void disabled_core_timer_registers() {
+  constexpr unsigned period_ureg = 0x6e;
+  constexpr std::uint32_t period = 0x74638192;
+  constexpr std::uint32_t initial_count = 0xfedcba98;
+  constexpr std::uint32_t new_count = 0x81234567;
+  constexpr std::uint32_t memory_address = 0x80520;
+  constexpr std::uint32_t storage = 89;
+  constexpr std::uint64_t read_period = 0x76ff01000000; // R2 = TPERIOD
+  constexpr std::uint64_t read_count = 0x76ff81800000;  // R3 = TCOUNT
+  constexpr std::uint64_t skip_count = 0x7041b7800000;  // IF EQ TCOUNT = R7
+  constexpr std::uint64_t store_count = 0x116f00000000 | memory_address;
+  constexpr std::uint64_t load_count = 0x106f00000000 | (memory_address + 1);
+  constexpr std::array code{fixture::immediate(period_ureg, period),
+                            read_period,
+                            skip_count,
+                            store_count,
+                            load_count,
+                            read_count,
+                            std::uint64_t{0}};
+  constexpr std::array input{std::byte{},
+                             std::byte{},
+                             std::byte{},
+                             std::byte{},
+                             std::byte{0x67},
+                             std::byte{0x45},
+                             std::byte{0x23},
+                             std::byte{0x81}};
+  constexpr std::array output{std::byte{0x98},
+                              std::byte{0xba},
+                              std::byte{0xdc},
+                              std::byte{0xfe},
+                              std::byte{0x67},
+                              std::byte{0x45},
+                              std::byte{0x23},
+                              std::byte{0x81}};
+  fixture::Program program(code);
+  program.code.variants.front().layout.regions.push_back(
+      fixture::normal_region(memory_address, 2, storage));
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.tcount = initial_count;
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    auto memory = input;
+    sharc::Core core(program.memory(storage, memory), mode);
+    fixture::install(core, native, initial);
+    check(fixture::completed(core.run(3), 3, 3) && core.registers().tperiod == period &&
+              core.registers().tcount == initial_count &&
+              core.registers().pe[0].data[0][2] == (std::uint64_t{period} << 8),
+          "Disabled timer register transfer changed the count or immediate readback");
+    check(fixture::completed(core.run(1), 1, 1) && memory == output,
+          "Disabled timer count lost its full normal-word store");
+    const auto before_load = core.save();
+    check(fixture::completed(core.run(2), 2, 2) && core.registers().tperiod == period &&
+              core.registers().tcount == new_count &&
+              core.registers().pe[0].data[0][3] == (std::uint64_t{new_count} << 8) &&
+              core.registers().irptl == 0,
+          "Disabled timer load changed the period, register readback, or interrupt latch");
+    const auto after_load = core.state();
+    core.restore(before_load);
+    check(fixture::completed(core.run(2), 2, 2) && core.state() == after_load,
+          "Disabled timer register state changed between replays");
+  }
+}
+
 void visa_interrupt_return() {
   constexpr std::uint32_t foreground = 0x120114;
   constexpr std::uint32_t handler = 0x120241;
@@ -3869,6 +3934,7 @@ int main() {
     mode_simd_successor_guard();
     mode_register_moves();
     mode_memory_loads();
+    disabled_core_timer_registers();
     visa_interrupt_return();
     for (const auto &arith : fixture::return_arithmetic) { visa_parallel_rti(arith); }
     for (const auto bus : {sharc::MemorySpace::data, sharc::MemorySpace::program}) {
