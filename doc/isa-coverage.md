@@ -1057,11 +1057,11 @@ and the observations on [loop preload](numeric-reference.md#loop-preload-writes)
 and [sticky status writes](numeric-reference.md#explicit-sticky-status-writes).
 
 Classic Type 3a admits unconditional MODE1 loads from pre-indexed and
-post-modified DM through the prepared-mode transition. The installed fixtures
-check the old index and modifier, unchanged DAG state for pre-indexing, and
-circular writeback to the old DAG bank for post-modification. Both verify the
-one-clock deadline, replay, Decode hold and following data bank in Strict and
-FastFP32.
+post-modified DM and PM through the prepared-mode transition. The installed
+fixtures check the access space, old index and modifier, unchanged DAG state
+for pre-indexing, and circular writeback to the old DAG bank for
+post-modification. They verify the one-clock deadline, replay, Decode hold
+and following data bank in Strict and FastFP32.
 
 Remaining system UREG transfers, DAG addressing variants and silicon
 confirmation of contended register writeback are tracked in #26. Remaining

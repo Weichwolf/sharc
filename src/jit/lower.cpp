@@ -538,8 +538,8 @@ bool loads_mode_from_memory(const Instruction &op) {
   const auto move = memory_move(op);
   if (move.write || move.reg != mode1_ureg) { return false; }
   if (op.type == absolute_memory_type) { return true; }
-  return op.instruction_set == InstructionSet::isa && move.space == MemorySpace::data &&
-         !move.force_long && op.compute.kind == ComputeKind::none &&
+  return op.instruction_set == InstructionSet::isa && !move.force_long &&
+         op.compute.kind == ComputeKind::none &&
          ((op.word >> condition_shift) & true_condition) == true_condition;
 }
 

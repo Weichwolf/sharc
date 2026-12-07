@@ -3546,46 +3546,49 @@ void visa_parallel_rti(const fixture::ReturnArithmetic &arith) {
         "VISA arithmetic RTI did not restore the Classic continuation and acknowledge P6");
 }
 
-void indexed_mode_load(bool postmodified) {
+void indexed_mode_load(bool postmodified, sharc::MemorySpace bus) {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t mode_cell = 0x80740;
   constexpr std::uint32_t storage = 79;
   constexpr std::uint32_t alternate_bank = 1U << 10;
-  constexpr std::uint32_t alternate_dag = 1U << 4;
+  constexpr std::uint32_t alternate_dag1 = 1U << 4;
+  constexpr std::uint32_t alternate_dag2 = 1U << 6;
   constexpr std::uint32_t circular_buffer = 1U << 24;
-  constexpr std::uint32_t loaded_mode = alternate_bank | alternate_dag;
   constexpr std::uint32_t displacement = 2;
   constexpr std::uint32_t buffer_length = 4;
   constexpr std::uint32_t result = 0x5631;
   constexpr std::uint64_t unconditional = 0x003e00000000;
   constexpr std::uint64_t mode_register = std::uint64_t{0x72} << 23;
+  constexpr std::uint64_t program_bus = std::uint64_t{1} << 32;
   constexpr std::uint64_t modify_index = std::uint64_t{1} << 44;
-  // Type 3a: MODE1 = DM(M3, I1) or MODE1 = DM(I1, M3).
-  const std::uint64_t mode_load =
-      0x42c000000000 | unconditional | mode_register | (postmodified ? modify_index : 0);
+  const bool program = bus == sharc::MemorySpace::program;
+  const auto dag = program ? 8U : 0U;
+  const auto loaded_mode = alternate_bank | (program ? alternate_dag2 : alternate_dag1);
+  // Type 3a selects I1/M3 on DM and I9/M11 on PM.
+  const std::uint64_t mode_load = 0x42c000000000 | unconditional | mode_register |
+                                  (program ? program_bus : 0) | (postmodified ? modify_index : 0);
   const std::array words{mode_load, std::uint64_t{}, fixture::immediate(2, result), idle};
-  fixture::Program program(words);
-  program.code.variants.front().layout.regions.push_back({.first = mode_cell,
-                                                          .count = 1,
-                                                          .storage_id = storage,
-                                                          .byte_stride = 4,
-                                                          .initialized = true});
-  std::array saved_mode{std::byte{16}, std::byte{4}, std::byte{0}, std::byte{0}};
+  fixture::Program fixture_program(words);
+  auto region = fixture::normal_region(mode_cell, 1, storage);
+  region.space = bus;
+  fixture_program.code.variants.front().layout.regions.push_back(region);
+  std::array saved_mode{
+      program ? std::byte{0x40} : std::byte{0x10}, std::byte{4}, std::byte{0}, std::byte{0}};
   sharc::Registers initial;
   initial.pc = base;
   initial.mode1 = postmodified ? circular_buffer : 0;
-  initial.dag[0][1].index = postmodified ? mode_cell : mode_cell - displacement;
-  initial.dag[0][1].base = mode_cell - (buffer_length - 1);
-  initial.dag[0][1].length = buffer_length;
-  initial.dag[0][3].modifier = displacement;
-  initial.dag[1][1].index = mode_cell + buffer_length;
+  initial.dag[0][dag + 1].index = postmodified ? mode_cell : mode_cell - displacement;
+  initial.dag[0][dag + 1].base = mode_cell - (buffer_length - 1);
+  initial.dag[0][dag + 1].length = buffer_length;
+  initial.dag[0][dag + 3].modifier = displacement;
+  initial.dag[1][dag + 1].index = mode_cell + buffer_length;
   auto expected_dag = initial.dag;
-  if (postmodified) { expected_dag[0][1].index = mode_cell + displacement - buffer_length; }
+  if (postmodified) { expected_dag[0][dag + 1].index = mode_cell + displacement - buffer_length; }
   for (const auto mode : fixture::numeric_modes) {
     const auto image = sharc::Core::compile(
-        program.code,
+        fixture_program.code,
         {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{initial.mode1, loaded_mode}});
-    sharc::Core core(program.memory(storage, saved_mode), mode);
+    sharc::Core core(fixture_program.memory(storage, saved_mode), mode);
     fixture::install(core, image, initial);
     const auto before = core.save();
     check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == base + 1 &&
@@ -3811,8 +3814,10 @@ int main() {
     mode_memory_loads();
     visa_interrupt_return();
     for (const auto &arith : fixture::return_arithmetic) { visa_parallel_rti(arith); }
-    indexed_mode_load(false);
-    indexed_mode_load(true);
+    for (const auto bus : {sharc::MemorySpace::data, sharc::MemorySpace::program}) {
+      indexed_mode_load(false, bus);
+      indexed_mode_load(true, bus);
+    }
     mode_load_before_interrupt_return();
     visa_code_alias();
   });
