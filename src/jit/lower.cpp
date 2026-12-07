@@ -534,9 +534,14 @@ bool writes_mode_value(const Instruction &op) {
 }
 
 bool loads_mode_from_memory(const Instruction &op) {
-  if (op.type != absolute_memory_type) { return false; }
+  if (op.type != absolute_memory_type && op.type != register_offset_memory_type) { return false; }
   const auto move = memory_move(op);
-  return !move.write && move.reg == mode1_ureg;
+  if (move.write || move.reg != mode1_ureg) { return false; }
+  if (op.type == absolute_memory_type) { return true; }
+  return op.instruction_set == InstructionSet::isa && move.space == MemorySpace::data &&
+         move.addressing == MemoryAddressing::indexed_offset && !move.force_long &&
+         op.compute.kind == ComputeKind::none &&
+         ((op.word >> condition_shift) & true_condition) == true_condition;
 }
 
 bool writes_mode(const Instruction &op) {
