@@ -539,8 +539,7 @@ bool loads_mode_from_memory(const Instruction &op) {
   if (move.write || move.reg != mode1_ureg) { return false; }
   if (op.type == absolute_memory_type) { return true; }
   return op.instruction_set == InstructionSet::isa && move.space == MemorySpace::data &&
-         move.addressing == MemoryAddressing::indexed_offset && !move.force_long &&
-         op.compute.kind == ComputeKind::none &&
+         !move.force_long && op.compute.kind == ComputeKind::none &&
          ((op.word >> condition_shift) & true_condition) == true_condition;
 }
 
@@ -4245,6 +4244,9 @@ void Lowering::memory_instruction(Values &values,
     auto *word = builder_.CreateTrunc(
         builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)), builder_.getInt32Ty());
     write_mode(values, op, stall, partial, word);
+    if (move.addressing == MemoryAddressing::postmodified) {
+      postmodify_memory(values, move, builder_.getTrue());
+    }
     return;
   }
   if (op.compute.kind != ComputeKind::none) {
