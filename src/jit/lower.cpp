@@ -115,6 +115,8 @@ constexpr unsigned emuclk_register = 0x69, emuclk2_register = 0x6a;
 constexpr unsigned ustat1_register = 0x70, ustat3_register = 0x7e;
 enum class ControlRegister : std::uint8_t {
   lcntr = 0x68,
+  tperiod = 0x6e,
+  tcount = 0x6f,
   mode1 = 0x72,
   mmask = 0x73,
   mode2 = 0x74,
@@ -128,7 +130,6 @@ enum class ControlRegister : std::uint8_t {
   imaskp = 0x7c,
   lirptl = 0x7d
 };
-constexpr auto lcntr_register = static_cast<unsigned>(ControlRegister::lcntr);
 constexpr auto interrupt_latch_ureg = static_cast<unsigned>(ControlRegister::irptl);
 constexpr auto interrupt_mask_ureg = static_cast<unsigned>(ControlRegister::imask);
 constexpr auto flags_ureg = static_cast<unsigned>(ControlRegister::flags);
@@ -430,15 +431,24 @@ bool stack_register(unsigned reg) {
          reg == curlcntr_register;
 }
 
+std::optional<std::size_t> direct_control_write_slot(unsigned reg) {
+  using enum ControlRegister;
+  switch (reg) {
+    case std::to_underlying(lcntr): return lcntr_slot;
+    case std::to_underlying(tperiod): return timer_period_slot;
+    case std::to_underlying(tcount): return timer_count_slot;
+    default: return std::nullopt;
+  }
+}
+
 bool writable_ureg(unsigned reg) {
-  return ordinary_ureg(reg) || reg == px_register || reg == lcntr_register || stack_register(reg) ||
-         lane_status_register(reg);
+  return ordinary_ureg(reg) || reg == px_register || direct_control_write_slot(reg).has_value() ||
+         stack_register(reg) || lane_status_register(reg);
 }
 
 std::optional<std::size_t> scalar_control_slot(unsigned reg) {
   using enum ControlRegister;
   switch (reg) {
-    case std::to_underlying(lcntr): return lcntr_slot;
     case std::to_underlying(mode1): return mode_slot;
     case std::to_underlying(mmask): return mode_mask_slot;
     case std::to_underlying(mode2): return mode2_slot;
@@ -447,7 +457,7 @@ std::optional<std::size_t> scalar_control_slot(unsigned reg) {
     case std::to_underlying(imask): return interrupt_mask_slot;
     case std::to_underlying(imaskp): return interrupt_mask_pointer_slot;
     case std::to_underlying(lirptl): return extended_interrupt_slot;
-    default: return std::nullopt;
+    default: return direct_control_write_slot(reg);
   }
 }
 
@@ -569,7 +579,7 @@ bool dag_memory_read(const MemoryMove &move) {
 }
 
 bool unpaired_control_load(unsigned reg) {
-  return reg == lcntr_register || reg == mode1_ureg || stack_register(reg);
+  return direct_control_write_slot(reg).has_value() || reg == mode1_ureg || stack_register(reg);
 }
 
 bool selects_packed_view(const MemoryMove &move) {
@@ -2614,11 +2624,11 @@ void Lowering::write_px(llvm::Value *word, llvm::Value *enabled) {
 }
 
 void Lowering::write_system_register(unsigned reg, llvm::Value *raw, llvm::Value *selected) {
-  if (reg == lcntr_register) {
+  if (const auto slot = direct_control_write_slot(reg)) {
     auto *first = builder_.getInt32(0);
     auto *word = builder_.CreateExtractElement(fixed_word(raw), first);
     auto *enabled = builder_.CreateExtractElement(selected, first);
-    store(builder_.CreateSelect(enabled, word, load(32, lcntr_slot)), lcntr_slot);
+    store(builder_.CreateSelect(enabled, word, load(32, *slot)), *slot);
     return;
   }
   if (reg == px_register) {
