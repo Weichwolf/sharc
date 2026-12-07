@@ -2176,6 +2176,94 @@ void flag_immediate_moves() {
   }
 }
 
+void flag_absolute_memory_loads() {
+  constexpr auto base = fixture::code_address;
+  constexpr unsigned full_width = 48;
+  constexpr std::uint32_t visa = 0x1202a0;
+  constexpr std::uint32_t dm = 0x80420;
+  constexpr std::uint32_t pm = 0x90500;
+  constexpr std::uint32_t ram_id = 88;
+  constexpr std::uint32_t level = 1;
+  constexpr std::uint32_t output = 1U << 1;
+  constexpr std::uint32_t input_sample = 1U << 2;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint64_t classic_load = 0x107500000000; // FLAGS = DM(address).
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 7> words{
+      0x12f5,
+      0x0009,
+      0x0500, // FLAGS = PM(0x90500) (LW).
+      0x0001, // NOP.
+      0x1075,
+      0x0008,
+      0x0421 // FLAGS = DM(0x80421). Changes FLAG0 direction and level.
+  };
+  fixture::Program program(std::array{classic_load | dm, jump | visa});
+  add_visa_code(program, visa, words);
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(dm, 2, ram_id));
+  regions.push_back({.space = sharc::MemorySpace::program,
+                     .view = sharc::MemoryView::long_word,
+                     .first = pm,
+                     .count = 1,
+                     .storage_id = ram_id,
+                     .byte_offset = 8,
+                     .byte_stride = 8,
+                     .initialized = true});
+  constexpr std::byte ignored_long_word_byte{0xff};
+  std::array<std::byte, 16> storage{std::byte{3},
+                                    {},
+                                    {},
+                                    {},
+                                    std::byte{1},
+                                    {},
+                                    {},
+                                    {},
+                                    ignored_long_word_byte,
+                                    ignored_long_word_byte,
+                                    ignored_long_word_byte,
+                                    ignored_long_word_byte,
+                                    std::byte{2},
+                                    {},
+                                    {},
+                                    {}};
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native =
+        sharc::Core::compile(program.code, {.mode = mode, .callbacks = {}, .mode1_context = simd});
+    sharc::Core core(program.memory(ram_id, storage), mode);
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.mode1 = simd;
+    initial.flags = output | input_sample;
+    fixture::install(core, native, initial);
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == base + 1 &&
+              core.registers().flags == initial.flags && core.registers().flag_latches == level &&
+              core.flag_outputs() == output,
+          "Classic FLAGS load lost its DM word or applied the driver too early");
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa &&
+              core.flag_outputs() == (output | level),
+          "Classic FLAGS load lost its pending output after the VISA transfer");
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3 &&
+              core.registers().flags == initial.flags && core.registers().flag_latches == 0 &&
+              core.flag_outputs() == (output | level),
+          "VISA FLAGS load did not select the high PM word or advance three parcels");
+    const auto pending = core.save();
+    check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == output,
+          "VISA FLAGS load did not apply after the following clock");
+    const auto settled = core.state();
+    core.restore(pending);
+    check(fixture::completed(core.run(1), 1, 1) && core.state() == settled &&
+              core.flag_outputs() == output,
+          "VISA FLAGS load changed its pending effect under snapshot replay");
+    const auto refusal = core.run(1);
+    check(refusal.has_fault && refusal.fault.reason == sharc::FaultReason::unsupported_feature &&
+              refusal.fault.address == visa + 4 && refusal.fault.instruction_bits == full_width &&
+              refusal.progress.instructions == 0 && core.registers() == settled.registers &&
+              core.flag_outputs() == output,
+          "FLAGS memory load changed the same pin's direction and level");
+  }
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -4021,6 +4109,7 @@ int main() {
     visa_register_modify();
     flag_register_moves();
     flag_immediate_moves();
+    flag_absolute_memory_loads();
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_shift_memory();

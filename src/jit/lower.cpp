@@ -552,6 +552,12 @@ bool writes_mode(const Instruction &op) {
   return writes_mode_bits(op) || writes_mode_value(op) || loads_mode_from_memory(op);
 }
 
+bool loads_flags_from_memory(const Instruction &op) {
+  if (op.type != absolute_memory_type) { return false; }
+  const auto move = memory_move(op);
+  return !move.write && move.reg == flags_ureg;
+}
+
 bool writes_interrupt_bits(const Instruction &op) {
   if (op.type != system_bit_type || tests_system_bits(system_bit_operation(op))) { return false; }
   const auto reg = system_bit_register(op);
@@ -574,7 +580,8 @@ bool dag_memory_read(const MemoryMove &move) {
 }
 
 bool unpaired_control_load(unsigned reg) {
-  return direct_control_write_slot(reg).has_value() || reg == mode1_ureg || stack_register(reg);
+  return direct_control_write_slot(reg).has_value() || reg == mode1_ureg || reg == flags_ureg ||
+         stack_register(reg);
 }
 
 bool selects_packed_view(const MemoryMove &move) {
@@ -1114,6 +1121,12 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
            identity,
            FaultReason::unsupported_instruction,
            "indexed MODE1 memory load is not lowered");
+  }
+  if (move.reg == flags_ureg && !move.write && !loads_flags_from_memory(instruction)) {
+    reject(instruction,
+           identity,
+           FaultReason::unsupported_instruction,
+           "indexed FLAGS memory load is not lowered");
   }
   if (data_register(move.reg) || paired_system_register(move.reg) || move.reg == px_register ||
       unpaired_control_load(move.reg) || lane_status_register(move.reg) ||
@@ -2227,8 +2240,12 @@ private:
   llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
   void
   write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
-  void
-  write_flag_value(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  llvm::Value *flag_move_word(const Values &values, const Instruction &op);
+  void write_flag_value(const Values &values,
+                        const Instruction &op,
+                        llvm::Value *word,
+                        bool partial,
+                        llvm::Value *stall);
   void write_mode(const Values &values,
                   const Instruction &op,
                   llvm::Value *stall,
@@ -2811,18 +2828,18 @@ void Lowering::write_flag_bits(const Values &values,
   }
 }
 
+llvm::Value *Lowering::flag_move_word(const Values &values, const Instruction &op) {
+  if (op.type == immediate_move_type) { return builder_.getInt32(immediate_register_value(op)); }
+  auto *raw = read_register(values, op, register_move(op).source);
+  return builder_.CreateExtractElement(fixed_word(raw), builder_.getInt32(0));
+}
+
 void Lowering::write_flag_value(const Values &values,
                                 const Instruction &op,
+                                llvm::Value *word,
                                 bool partial,
                                 llvm::Value *stall) {
   auto *selected = scalar_move_condition(values, op);
-  llvm::Value *word{};
-  if (op.type == immediate_move_type) {
-    word = builder_.getInt32(immediate_register_value(op));
-  } else {
-    auto *raw = read_register(values, op, register_move(op).source);
-    word = builder_.CreateExtractElement(fixed_word(raw), builder_.getInt32(0));
-  }
   auto *flags = load(32, flags_slot);
   auto *latches = load(32, flag_latch_slot);
   auto *direction_mask = builder_.getInt32(flag_direction_mask);
@@ -3963,7 +3980,7 @@ void Lowering::instruction(Values &values,
     return;
   }
   if (writes_flag_value(op)) {
-    write_flag_value(values, op, partial, stall);
+    write_flag_value(values, op, flag_move_word(values, op), partial, stall);
     return;
   }
   if (op.type == immediate_move_type) {
@@ -4261,11 +4278,16 @@ void Lowering::memory_instruction(Values &values,
     }
   }
   const auto read = memory_transfer(values, op, move, operands);
-  if (loads_mode_from_memory(op)) {
+  const bool mode_load = loads_mode_from_memory(op);
+  if (mode_load || loads_flags_from_memory(op)) {
     auto *raw = primary_memory_raw(move, operands, read);
     auto *word = builder_.CreateTrunc(
         builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)), builder_.getInt32Ty());
-    write_mode(values, op, stall, partial, word);
+    if (mode_load) {
+      write_mode(values, op, stall, partial, word);
+    } else {
+      write_flag_value(values, op, word, partial, stall);
+    }
     if (move.addressing == MemoryAddressing::postmodified) {
       postmodify_memory(values, move, builder_.getTrue());
     }
@@ -8187,8 +8209,8 @@ void Lowering::build_instruction_nodes() {
   for (std::size_t i = 0; i < instructions_.size(); ++i) {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
-    if (writes_flag_bits(op) || writes_flag_value(op) || writes_mode(op) ||
-        writes_lirptl_mask(op)) {
+    if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
+        writes_mode(op) || writes_lirptl_mask(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op)) { timed_control_writes_.insert(op.address); }
