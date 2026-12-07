@@ -21,6 +21,20 @@ enum class Width : std::uint8_t { short_word = 16, wide_word = 32, full_word = 4
 inline constexpr std::array numeric_modes{sharc::ExecutionMode::strict,
                                           sharc::ExecutionMode::fast_fp32};
 inline constexpr std::uint32_t code_address = 0x100;
+
+struct ReturnArithmetic {
+  std::uint64_t compute;
+  std::array<std::uint64_t, 3> input;
+  std::uint64_t sum;
+};
+
+// Parallel R0 = R1 + R2 and F0 = F1 + F2. The floating inputs are 1.5 and 2.25.
+inline constexpr std::array return_arithmetic{
+    ReturnArithmetic{.compute = 0x1012, .input = {0x800, 0x300, 0x400}, .sum = 0x700},
+    ReturnArithmetic{.compute = 0x81012,
+                     .input = {0x4100000000, 0x3fc0000000, 0x4010000000},
+                     .sum = 0x4070000000}};
+
 void control_flow();
 void computed_control_flow();
 void delayed_control_flow();
