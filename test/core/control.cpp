@@ -1358,16 +1358,20 @@ void visa_control_flow() {
         "grouped VISA execution changed the mixed-width result");
 }
 
-void visa_loop_reentry_return() {
+void loop_reentry_return(sharc::InstructionSet callee_set, bool arithmetic) {
   constexpr auto base = fixture::code_address;
-  constexpr std::uint32_t routine = 0x120820;
+  const bool visa = callee_set == sharc::InstructionSet::visa;
+  const std::uint32_t routine = visa ? 0x120820 : base + 16;
   constexpr auto continuation = base + 3;
   constexpr auto endpoint = base + 5;
   constexpr std::uint32_t call_tag = 1U << 24;
   constexpr std::uint32_t sequencer_tag = 1U << 25;
   constexpr std::uint64_t do_twice = 0x0c0002000005;
   constexpr std::uint64_t call = 0x06be00000000;
-  constexpr std::uint64_t rts_lr = 0x0abf00000000;
+  constexpr std::uint64_t compact_rts_lr = 0x0abf00000000;
+  constexpr std::uint64_t full_rts_lr = 0x0a3e01000000;
+  constexpr std::uint64_t compute_mask = 0x7fffff;
+  const auto computed_rts_lr = full_rts_lr | (fixture::add(5, 5, 1) & compute_mask);
   constexpr std::uint64_t raw_one = 1U << 8;
   fixture::Program program(std::array{do_twice,
                                       fixture::add(4, 4, 1),
@@ -1376,10 +1380,17 @@ void visa_loop_reentry_return() {
                                       std::uint64_t{},
                                       fixture::add(0, 0, 1),
                                       idle});
-  sharc::CodeSpan callee;
-  fixture::append(callee, fixture::add(3, 3, 1));
-  fixture::append(callee, rts_lr, fixture::Width::short_word);
-  add_visa_code(program, routine, callee.parcels);
+  const auto increment = fixture::add(3, 3, 1);
+  if (visa) {
+    sharc::CodeSpan callee;
+    fixture::append(callee, increment);
+    fixture::append(callee,
+                    arithmetic ? computed_rts_lr : compact_rts_lr,
+                    arithmetic ? fixture::Width::full_word : fixture::Width::short_word);
+    add_visa_code(program, routine, callee.parcels);
+  } else {
+    program.add_span(routine, std::array{increment, computed_rts_lr});
+  }
   const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
   sharc::Core core(program.memory());
   sharc::Registers initial;
@@ -1388,29 +1399,31 @@ void visa_loop_reentry_return() {
   fixture::install(core, image, initial);
   constexpr unsigned first_call = 3;
   check(core.run(first_call).progress.instructions == first_call &&
-            core.state().instruction_set == sharc::InstructionSet::visa &&
-            core.registers().pc == routine &&
+            core.state().instruction_set == callee_set && core.registers().pc == routine &&
             core.registers().pc_stack[1] == (call_tag | continuation),
-        "classic DO did not enter its compact-return VISA callee");
+        "classic DO did not enter its declared loop callee");
   const auto pending = core.save();
+  const auto sum_per_return = arithmetic ? raw_one : 0;
   check(core.run(2).progress.instructions == 2 && core.registers().pc == continuation &&
             core.state().instruction_set == sharc::InstructionSet::isa &&
-            core.registers().loop_counter_stack[0] == 1,
-        "compact RTS (LR) lost the previously sampled classic loop count");
+            core.registers().loop_counter_stack[0] == 1 &&
+            core.registers().pe[0].data[0][5] == sum_per_return,
+        "RTS (LR) lost the previously sampled classic loop count");
   check(core.run(5).progress.instructions == 5 && core.registers().pc == routine &&
             core.registers().pc_stack[0] == (sequencer_tag | call_tag | continuation),
-        "steady classic DO did not pass its termination tag to the compact return");
+        "steady classic DO did not pass its termination tag to the return");
   check(core.run(5).progress.instructions == 5 && core.registers().pc == endpoint + 1 &&
             core.registers().pc_stack_pointer == 0 && core.registers().loop_address_depth == 0 &&
             core.registers().loop_counter_depth == 0 &&
             core.registers().pe[0].data[0][0] == 2 * raw_one &&
             core.registers().pe[0].data[0][3] == 2 * raw_one &&
-            core.registers().pe[0].data[0][4] == 2 * raw_one,
-        "compact RTS (LR) repeated or skipped a classic iteration or its callee");
+            core.registers().pe[0].data[0][4] == 2 * raw_one &&
+            core.registers().pe[0].data[0][5] == 2 * sum_per_return,
+        "RTS (LR) repeated or skipped a classic iteration or its callee");
   const auto completed = core.state();
   core.restore(pending);
   check(core.run(12).progress.instructions == 12 && core.state() == completed,
-        "compact RTS (LR) replay lost classic loop continuation state");
+        "RTS (LR) replay lost classic loop continuation state");
 }
 
 void visa_delayed_indirect_call() {
@@ -3630,7 +3643,9 @@ int main() {
       for (const bool slots : {false, true}) { parallel_rts(otherwise, slots); }
     }
     visa_control_flow();
-    visa_loop_reentry_return();
+    loop_reentry_return(sharc::InstructionSet::visa, false);
+    loop_reentry_return(sharc::InstructionSet::visa, true);
+    loop_reentry_return(sharc::InstructionSet::isa, true);
     visa_delayed_indirect_call();
     visa_relative_jump();
     visa_delayed_direct_call_and_return();
