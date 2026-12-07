@@ -1056,13 +1056,14 @@ and the observations on [loop preload](numeric-reference.md#loop-preload-writes)
 [arithmetic status writes](numeric-reference.md#explicit-arithmetic-status-writes)
 and [sticky status writes](numeric-reference.md#explicit-sticky-status-writes).
 
-Classic and VISA Type 3a and compact Type 3b admit unconditional MODE1
-loads from pre-indexed and post-modified DM and PM through the prepared-mode
-transition. VISA fixtures enter from Classic and check the parcel advance.
-The installed fixtures check the access space, old index and modifier, unchanged DAG state
-for pre-indexing, and circular writeback to the old DAG bank for
-post-modification. They verify the one-clock deadline, replay, Decode hold
-and following data bank in Strict and FastFP32.
+Classic and VISA Type 3a and compact Type 3b admit unconditional MODE1 loads
+from pre-indexed and post-modified DM and PM through the prepared-mode
+transition. Classic and VISA Type 15a and compact Type 15b apply an immediate
+offset without writing back the index. VISA fixtures enter from Classic and
+check the parcel advance. The installed fixtures check the access space,
+old index and modifier, negative immediate offsets and circular writeback
+to the old DAG bank. They verify the one-clock deadline, replay, Decode
+hold and following data bank in Strict and FastFP32.
 
 Remaining system UREG transfers, DAG addressing variants and silicon
 confirmation of contended register writeback are tracked in #26. Remaining

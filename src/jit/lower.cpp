@@ -534,12 +534,13 @@ bool writes_mode_value(const Instruction &op) {
 }
 
 bool loads_mode_from_memory(const Instruction &op) {
-  if (op.type != absolute_memory_type && op.type != register_offset_memory_type) { return false; }
+  const bool absolute = op.type == absolute_memory_type;
+  const bool register_offset = op.type == register_offset_memory_type;
+  if (!absolute && !register_offset && op.type != memory_move_type) { return false; }
   const auto move = memory_move(op);
-  if (move.write || move.reg != mode1_ureg) { return false; }
-  if (op.type == absolute_memory_type) { return true; }
-  return !move.force_long && op.compute.kind == ComputeKind::none &&
-         ((op.word >> condition_shift) & true_condition) == true_condition;
+  if (move.write || move.reg != mode1_ureg || (!absolute && move.force_long)) { return false; }
+  return !register_offset || (op.compute.kind == ComputeKind::none &&
+                              ((op.word >> condition_shift) & true_condition) == true_condition);
 }
 
 bool writes_mode(const Instruction &op) {

@@ -3547,34 +3547,63 @@ void visa_parallel_rti(const fixture::ReturnArithmetic &arith) {
 }
 
 enum class IndexedModeForm : std::uint8_t { isa, visa_full, visa_compact };
+enum class IndexedModeAddress : std::uint8_t { register_offset, postmodify, immediate_offset };
 
-void indexed_mode_load(bool postmodified, sharc::MemorySpace bus, IndexedModeForm form) {
+std::uint64_t indexed_mode_instruction(IndexedModeAddress address,
+                                       bool program,
+                                       bool compact,
+                                       std::uint32_t displacement) {
+  constexpr std::uint64_t register_offset_i1_m3 = 0x42c000000000;
+  constexpr std::uint64_t immediate_i1_to_mode1 = 0xa27200000000;
+  constexpr std::uint64_t compact_immediate_i1 = 0x920800000000;
+  constexpr std::uint64_t unconditional = 0x003e00000000;
+  constexpr std::uint64_t mode_register = std::uint64_t{0x72} << 23;
+  constexpr std::uint64_t register_pm = std::uint64_t{1} << 32;
+  constexpr std::uint64_t modify_index = std::uint64_t{1} << 44;
+  constexpr std::uint64_t immediate_pm = std::uint64_t{1} << 44;
+  constexpr std::uint64_t compact_immediate_pm = std::uint64_t{1} << 38;
+  constexpr unsigned compact_immediate_shift = 16;
+  constexpr std::uint32_t compact_immediate_mask = 0x7f;
+  constexpr std::uint64_t no_compute = 0x003f0000;
+  // I1/M3 on DM becomes I9/M11 with the PM select bit.
+  if (address != IndexedModeAddress::immediate_offset) {
+    const auto update = address == IndexedModeAddress::postmodify ? modify_index : 0;
+    return register_offset_i1_m3 | unconditional | mode_register | update |
+           (program ? register_pm : 0) | (compact ? no_compute : 0);
+  }
+  const auto negative = std::uint32_t{0} - displacement;
+  if (compact) {
+    return compact_immediate_i1 | mode_register | (program ? compact_immediate_pm : 0) |
+           (std::uint64_t{negative & compact_immediate_mask} << compact_immediate_shift);
+  }
+  return immediate_i1_to_mode1 | (program ? immediate_pm : 0) | negative;
+}
+
+void indexed_mode_load(IndexedModeAddress address, sharc::MemorySpace bus, IndexedModeForm form) {
   constexpr auto classic = fixture::code_address;
   constexpr std::uint32_t visa = 0x130500;
   constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa;
   constexpr std::uint64_t compact_nop = 0x000100000000;
-  constexpr std::uint64_t no_compute = 0x003f0000;
   constexpr std::uint32_t mode_cell = 0x80740;
   constexpr std::uint32_t storage = 79;
   constexpr std::uint32_t alternate_bank = 1U << 10;
   constexpr std::uint32_t alternate_dag1 = 1U << 4;
   constexpr std::uint32_t alternate_dag2 = 1U << 6;
   constexpr std::uint32_t circular_buffer = 1U << 24;
-  constexpr std::uint32_t displacement = 2;
+  constexpr std::uint32_t modifier = 2;
+  constexpr std::uint32_t full_displacement = 129;
+  constexpr std::uint32_t packed_displacement = 64;
   constexpr std::uint32_t buffer_length = 4;
   constexpr std::uint32_t result = 0x5631;
-  constexpr std::uint64_t unconditional = 0x003e00000000;
-  constexpr std::uint64_t mode_register = std::uint64_t{0x72} << 23;
-  constexpr std::uint64_t program_bus = std::uint64_t{1} << 32;
-  constexpr std::uint64_t modify_index = std::uint64_t{1} << 44;
   const bool program = bus == sharc::MemorySpace::program;
+  const bool postmodified = address == IndexedModeAddress::postmodify;
+  const bool immediate = address == IndexedModeAddress::immediate_offset;
+  const bool compact = form == IndexedModeForm::visa_compact;
+  const auto displacement = compact ? packed_displacement : full_displacement;
   const auto dag = program ? 8U : 0U;
   const auto loaded_mode = alternate_bank | (program ? alternate_dag2 : alternate_dag1);
-  // Types 3a and 3b select I1/M3 on DM and I9/M11 on PM.
-  const std::uint64_t mode_load = 0x42c000000000 | unconditional | mode_register |
-                                  (program ? program_bus : 0) | (postmodified ? modify_index : 0);
+  const auto mode_load = indexed_mode_instruction(address, program, compact, displacement);
   const bool use_visa = form != IndexedModeForm::isa;
-  const bool compact = form == IndexedModeForm::visa_compact;
   const auto width = compact ? fixture::Width::wide_word : fixture::Width::full_word;
   const auto base = use_visa ? visa : classic;
   const auto parcel_count = compact ? 2U : 3U;
@@ -3584,7 +3613,7 @@ void indexed_mode_load(bool postmodified, sharc::MemorySpace bus, IndexedModeFor
   fixture::Program fixture_program(words);
   if (use_visa) {
     sharc::CodeSpan body;
-    fixture::append(body, mode_load | (compact ? no_compute : 0), width);
+    fixture::append(body, mode_load, width);
     fixture::append(body, compact_nop, fixture::Width::short_word);
     fixture::append(body, marker);
     fixture::append(body, compact_nop, fixture::Width::short_word);
@@ -3598,13 +3627,14 @@ void indexed_mode_load(bool postmodified, sharc::MemorySpace bus, IndexedModeFor
   sharc::Registers initial;
   initial.pc = classic;
   initial.mode1 = postmodified ? circular_buffer : 0;
-  initial.dag[0][dag + 1].index = postmodified ? mode_cell : mode_cell - displacement;
+  initial.dag[0][dag + 1].index = postmodified ? mode_cell : mode_cell - modifier;
+  if (immediate) { initial.dag[0][dag + 1].index = mode_cell + displacement; }
   initial.dag[0][dag + 1].base = mode_cell - (buffer_length - 1);
   initial.dag[0][dag + 1].length = buffer_length;
-  initial.dag[0][dag + 3].modifier = displacement;
+  initial.dag[0][dag + 3].modifier = modifier;
   initial.dag[1][dag + 1].index = mode_cell + buffer_length;
   auto expected_dag = initial.dag;
-  if (postmodified) { expected_dag[0][dag + 1].index = mode_cell + displacement - buffer_length; }
+  if (postmodified) { expected_dag[0][dag + 1].index = mode_cell + modifier - buffer_length; }
   for (const auto mode : fixture::numeric_modes) {
     const auto image = sharc::Core::compile(
         fixture_program.code,
@@ -3844,8 +3874,11 @@ int main() {
     for (const auto bus : {sharc::MemorySpace::data, sharc::MemorySpace::program}) {
       for (const auto form :
            {IndexedModeForm::isa, IndexedModeForm::visa_full, IndexedModeForm::visa_compact}) {
-        indexed_mode_load(false, bus, form);
-        indexed_mode_load(true, bus, form);
+        for (const auto address : {IndexedModeAddress::register_offset,
+                                   IndexedModeAddress::postmodify,
+                                   IndexedModeAddress::immediate_offset}) {
+          indexed_mode_load(address, bus, form);
+        }
       }
     }
     mode_load_before_interrupt_return();
