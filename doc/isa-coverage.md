@@ -334,8 +334,12 @@ return from VISA to Classic with a short and a wide delay slot.
 Type 11a RTI accepts the same fixed ALU subset in Classic and immediate
 full-width VISA. Installed tests exercise IRQ2 status restore, P6 immediate and
 Classic delayed return, and refusal before compute for an invalid frame.
-RTI with a delayed restoration of a saved status frame and parallel RTS (LR)
-remain open.
+RTI with delayed restoration of a saved status frame remains open.
+
+Immediate Type 11a RTS (LR) accepts fixed ALU computation in Classic and
+full-width VISA. Installed fixtures check its writeback, the inherited loop
+endpoints and counters, the termination frame, and replay back into a
+Classic counted loop. Delayed loop reentry with computation remains open.
 
 Classic type 9 adds non-delayed DAG2-indirect and signed six-bit PC-relative
 jumps and calls, optionally with supported single-function fixed ALU computation.
