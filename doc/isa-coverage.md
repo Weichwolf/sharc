@@ -155,8 +155,10 @@ bits. An unconditional absolute DAG load has the same word selection with
 PEy enabled or disabled. ISA and mixed-width VISA fixtures check the Decode
 hold, saturation and wrapping, inactive-lane preservation, loop completion,
 bounded grants and replay with a pending mode effect.
-Immediate writes, unconditional USTAT transfers and absolute memory loads preserve
-bits outside the writable register and guard changes to other control fields.
+Immediate writes, unconditional data-register and USTAT transfers, and absolute
+memory loads preserve bits outside the writable register and guard changes to
+other control fields. The Classic Type 5a and compact VISA Type 5b fixtures
+load MODE1 from the issuing R or S bank before the mode takes effect.
 Type 14a loads use the same timed effect in ISA and VISA. Other data-mode
 changes require a declared mode-independent successor outside live loops and delay
 slots. A native grant retires the write, preserves the pending effect and

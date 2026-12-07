@@ -539,7 +539,8 @@ bool writes_mode_value(const Instruction &op) {
   }
   if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
   const auto move = register_move(op);
-  return !move.swap && move.destination == mode1_ureg && user_status(move.source) &&
+  return !move.swap && move.destination == mode1_ureg &&
+         (user_status(move.source) || data_register(move.source)) &&
          ((op.word >> condition_shift) & true_condition) == true_condition;
 }
 
@@ -2236,7 +2237,8 @@ private:
   mode_write_loop_ready(const Values &values, const Instruction &op, std::uint32_t write_mask);
   std::optional<std::uint32_t> mode_write_jump_target(const Instruction &op) const;
   void finish_mode_write(Values values, std::uint32_t next, bool partial);
-  llvm::Value *updated_mode(const Instruction &op,
+  llvm::Value *updated_mode(const Values &values,
+                            const Instruction &op,
                             llvm::Value *previous,
                             std::uint32_t mask,
                             llvm::Value *replacement);
@@ -2716,7 +2718,7 @@ void Lowering::write_mode(const Values &values,
   const bool full = writes_mode_value(op) || replacement != nullptr;
   const auto write_mask = full ? writable_mode_bits : static_cast<std::uint32_t>(op.word);
   auto *previous = load(32, mode_slot);
-  auto *updated = updated_mode(op, previous, write_mask, replacement);
+  auto *updated = updated_mode(values, op, previous, write_mask, replacement);
   constexpr auto unsupported =
       writable_mode_bits & ~(supported_mode_data_bits | interrupt_mode_bits);
   if (full) {
@@ -2757,7 +2759,8 @@ void Lowering::write_mode(const Values &values,
   store(updated, mode_slot);
 }
 
-llvm::Value *Lowering::updated_mode(const Instruction &op,
+llvm::Value *Lowering::updated_mode(const Values &values,
+                                    const Instruction &op,
                                     llvm::Value *previous,
                                     std::uint32_t mask,
                                     llvm::Value *replacement) {
@@ -2765,9 +2768,12 @@ llvm::Value *Lowering::updated_mode(const Instruction &op,
     return change_system_bits(previous, builder_.getInt32(mask), system_bit_operation(op));
   }
   if (replacement == nullptr) {
-    replacement = op.type == immediate_move_type
-                      ? static_cast<llvm::Value *>(builder_.getInt32(immediate_register_value(op)))
-                      : load(32, user_status_slot(register_move(op).source));
+    if (op.type == immediate_move_type) {
+      replacement = builder_.getInt32(immediate_register_value(op));
+    } else {
+      auto *source = read_register(values, op, register_move(op).source);
+      replacement = builder_.CreateExtractElement(fixed_word(source), builder_.getInt32(0));
+    }
   }
   return builder_.CreateOr(builder_.CreateAnd(previous, builder_.getInt32(~mask)),
                            builder_.CreateAnd(replacement, builder_.getInt32(mask)));
