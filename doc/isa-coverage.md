@@ -329,8 +329,13 @@ flags. Without ELSE, SISD computes unconditionally and SIMD computes in lanes
 that satisfy the condition. ELSE selects active lanes with the inverse
 condition. A refused stack pop publishes no arithmetic effect. Installed
 fixtures cover the lane predicates, split delays, snapshot replay, and a
-return from VISA to Classic with a short and a wide delay slot. Parallel RTI and
-RTS (LR) remain open.
+return from VISA to Classic with a short and a wide delay slot.
+
+Type 11a RTI accepts the same fixed ALU subset in Classic and immediate
+full-width VISA. Installed tests exercise IRQ2 status restore, P6 immediate and
+Classic delayed return, and refusal before compute for an invalid frame.
+RTI with a delayed restoration of a saved status frame and parallel RTS (LR)
+remain open.
 
 Classic type 9 adds non-delayed DAG2-indirect and signed six-bit PC-relative
 jumps and calls, optionally with supported single-function fixed ALU computation.

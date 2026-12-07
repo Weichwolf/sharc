@@ -3427,6 +3427,39 @@ void visa_interrupt_return() {
         "unframed compact RTI lost its fault encoding or consumed a stack cell");
 }
 
+void visa_parallel_rti() {
+  constexpr std::uint32_t handler = 0x120400;
+  constexpr std::uint64_t jump_to_visa = 0x063e00000000;
+  constexpr std::uint32_t interrupt_enable = 1U << 12;
+  constexpr std::uint32_t p6_enable = 1U << 10;
+  constexpr unsigned int byte_shift = 8;
+  constexpr sharc::InterruptRequest request{.source = 17, .vector = fixture::code_address + 0x20};
+  constexpr std::array<std::uint16_t, 3> return_add{0x0b3e, 0, 0x1012};
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.add_span(request.vector, std::array{jump_to_visa | handler});
+  add_visa_code(program, handler, return_add);
+  program.code.variants.front().interrupt_vectors = {request};
+  const auto native = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.mode1 = interrupt_enable;
+  initial.lirptl = p6_enable;
+  initial.pe[0].data[0][1] = 3U << byte_shift;
+  initial.pe[0].data[0][2] = 4U << byte_shift;
+  fixture::install(core, native, initial);
+  core.latch_interrupt(request.source);
+  core.interrupt(request);
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == handler &&
+            core.state().instruction_set == sharc::InstructionSet::visa,
+        "Classic interrupt vector missed full-width VISA RTI");
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == fixture::code_address &&
+            core.state().instruction_set == sharc::InstructionSet::isa &&
+            core.registers().pe[0].data[0][0] == (7U << byte_shift) &&
+            core.registers().pc_stack_pointer == 0 && core.registers().lirptl == p6_enable,
+        "VISA arithmetic RTI did not restore the Classic continuation and acknowledge P6");
+}
+
 void mode_load_before_interrupt_return() {
   constexpr std::uint32_t foreground = 0x130162;
   constexpr std::uint32_t short_handler = 0x130321;
@@ -3635,6 +3668,7 @@ int main() {
     mode_register_moves();
     mode_memory_loads();
     visa_interrupt_return();
+    visa_parallel_rti();
     mode_load_before_interrupt_return();
     visa_code_alias();
   });
