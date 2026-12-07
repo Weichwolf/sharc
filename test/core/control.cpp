@@ -3546,6 +3546,49 @@ void visa_parallel_rti(const fixture::ReturnArithmetic &arith) {
         "VISA arithmetic RTI did not restore the Classic continuation and acknowledge P6");
 }
 
+void indexed_mode_load() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t mode_cell = 0x80740;
+  constexpr std::uint32_t storage = 79;
+  constexpr std::uint32_t alternate_bank = 1U << 10;
+  constexpr std::uint32_t displacement = 2;
+  constexpr std::uint32_t result = 0x5631;
+  constexpr std::uint64_t unconditional = 0x003e00000000;
+  constexpr std::uint64_t mode_register = std::uint64_t{0x72} << 23;
+  // Type 3a: MODE1 = DM(M3, I1).
+  constexpr std::uint64_t mode_load = 0x42c000000000 | unconditional | mode_register;
+  const std::array words{mode_load, std::uint64_t{}, fixture::immediate(2, result), idle};
+  fixture::Program program(words);
+  program.code.variants.front().layout.regions.push_back({.first = mode_cell,
+                                                          .count = 1,
+                                                          .storage_id = storage,
+                                                          .byte_stride = 4,
+                                                          .initialized = true});
+  std::array saved_mode{std::byte{0}, std::byte{4}, std::byte{0}, std::byte{0}};
+  sharc::Registers initial;
+  initial.pc = base;
+  initial.dag[0][1].index = mode_cell - displacement;
+  initial.dag[0][3].modifier = displacement;
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, alternate_bank}});
+    sharc::Core core(program.memory(storage, saved_mode), mode);
+    fixture::install(core, image, initial);
+    const auto before = core.save();
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == base + 1 &&
+              core.registers().mode1 == alternate_bank && core.registers().dag == initial.dag,
+          "Indexed MODE1 load did not use the old index and modifier without writeback");
+    const auto after = core.state();
+    core.restore(before);
+    check(fixture::completed(core.run_until(1), 1, 1) && core.state() == after,
+          "Indexed MODE1 load changed at a one-clock deadline or during replay");
+    check(fixture::completed(core.run(2), 2, 3) && core.registers().pe[0].data[0][2] == 0 &&
+              core.registers().pe[0].data[1][2] == (result << 8),
+          "Indexed MODE1 load lost the Decode hold or selected the wrong register bank");
+  }
+}
+
 void mode_load_before_interrupt_return() {
   constexpr std::uint32_t foreground = 0x130162;
   constexpr std::uint32_t short_handler = 0x130321;
@@ -3756,6 +3799,7 @@ int main() {
     mode_memory_loads();
     visa_interrupt_return();
     for (const auto &arith : fixture::return_arithmetic) { visa_parallel_rti(arith); }
+    indexed_mode_load();
     mode_load_before_interrupt_return();
     visa_code_alias();
   });

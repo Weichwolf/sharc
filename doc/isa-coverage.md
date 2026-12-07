@@ -1056,6 +1056,11 @@ and the observations on [loop preload](numeric-reference.md#loop-preload-writes)
 [arithmetic status writes](numeric-reference.md#explicit-arithmetic-status-writes)
 and [sticky status writes](numeric-reference.md#explicit-sticky-status-writes).
 
+Classic Type 3a admits unconditional MODE1 loads from pre-indexed DM through
+the existing prepared-mode transition. The installed fixture checks the old
+index and modifier, unchanged DAG registers, the one-clock deadline, snapshot
+replay, Decode hold and subsequent register bank in Strict and FastFP32.
+
 Remaining system UREG transfers, DAG addressing variants and silicon
 confirmation of contended register writeback are tracked in #26. Remaining
 compound control forms and system-register effects are tracked in #27.
