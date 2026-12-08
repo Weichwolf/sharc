@@ -544,9 +544,7 @@ bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
   if (!absolute && !register_offset && op.type != memory_move_type) { return false; }
   const auto move = memory_move(op);
   if (move.write || move.reg != reg || (!absolute && move.force_long)) { return false; }
-  return !register_offset || reg == flags_ureg ||
-         (op.compute.kind == ComputeKind::none &&
-          ((op.word >> condition_shift) & true_condition) == true_condition);
+  return !register_offset || reg == flags_ureg || op.compute.kind == ComputeKind::none;
 }
 
 bool loads_mode_from_memory(const Instruction &op) {
@@ -1492,6 +1490,11 @@ llvm::Value *resolved_phi(llvm::PHINode *phi) {
   return value;
 }
 
+struct ModeLoad {
+  llvm::Value *word{};
+  llvm::Value *selected{};
+};
+
 struct MemoryOperands {
   std::array<MemoryWord, 3> words{};
   std::array<llvm::Value *, 2> selected{};
@@ -2253,7 +2256,7 @@ private:
                   const Instruction &op,
                   llvm::Value *stall,
                   bool partial,
-                  llvm::Value *replacement = nullptr);
+                  ModeLoad memory = {});
   llvm::Value *
   mode_write_loop_ready(const Values &values, const Instruction &op, std::uint32_t write_mask);
   std::optional<std::uint32_t> mode_write_jump_target(const Instruction &op) const;
@@ -2735,11 +2738,14 @@ void Lowering::write_mode(const Values &values,
                           const Instruction &op,
                           llvm::Value *stall,
                           bool partial,
-                          llvm::Value *replacement) {
-  const bool full = writes_mode_value(op) || replacement != nullptr;
+                          ModeLoad memory) {
+  const bool full = writes_mode_value(op) || memory.word != nullptr;
   const auto write_mask = full ? writable_mode_bits : static_cast<std::uint32_t>(op.word);
   auto *previous = load(32, mode_slot);
-  auto *updated = updated_mode(values, op, previous, write_mask, replacement);
+  auto *updated = updated_mode(values, op, previous, write_mask, memory.word);
+  if (memory.selected != nullptr) {
+    updated = builder_.CreateSelect(memory.selected, updated, previous);
+  }
   constexpr auto unsupported =
       writable_mode_bits & ~(supported_mode_data_bits | interrupt_mode_bits);
   if (full) {
@@ -2775,8 +2781,15 @@ void Lowering::write_mode(const Values &values,
                                       builder_.CreateAnd(loop_ready, qualified));
     instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
   }
+  auto *deadline = control_effect_deadline(values, stall);
+  if (memory.selected != nullptr) {
+    previous =
+        builder_.CreateSelect(memory.selected, previous, load(32, previous_interrupt_mode_slot));
+    deadline =
+        builder_.CreateSelect(memory.selected, deadline, load(64, interrupt_mode_effect_slot));
+  }
   store(previous, previous_interrupt_mode_slot);
-  store(control_effect_deadline(values, stall), interrupt_mode_effect_slot);
+  store(deadline, interrupt_mode_effect_slot);
   store(updated, mode_slot);
 }
 
@@ -4288,7 +4301,11 @@ void Lowering::memory_instruction(Values &values,
     auto *word = builder_.CreateTrunc(
         builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)), builder_.getInt32Ty());
     if (mode_load) {
-      write_mode(values, op, stall, partial, word);
+      write_mode(values,
+                 op,
+                 stall,
+                 partial,
+                 {.word = word, .selected = selected != nullptr ? operands.selected[0] : nullptr});
     } else {
       write_flag_value(values, op, word, partial, stall);
     }
