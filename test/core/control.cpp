@@ -2362,6 +2362,115 @@ void flag_indexed_memory_loads() {
   }
 }
 
+void conditional_flag_memory_loads() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x1202e0;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t az = 1;
+  constexpr std::uint32_t output = 2;
+  constexpr std::uint32_t high = 1;
+  constexpr std::uint32_t pin_sample = 4;
+  constexpr std::uint32_t dm = 0x80620;
+  constexpr std::uint32_t pm = 0x90600;
+  constexpr std::uint32_t unmapped = 0x9f000;
+  constexpr std::uint32_t modifier = 2;
+  constexpr unsigned int pm_index = 9;
+  constexpr unsigned int pm_modifier = 11;
+  constexpr auto ram_id = 91U;
+  constexpr std::uint64_t classic = 0x52c03a800000; // IF EQ FLAGS = DM(I1,M3).
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::array<std::uint16_t, 4> words{
+      0x42c1,
+      0x3a80,
+      0x0000, // IF EQ FLAGS = PM(M11,I9).
+      0x0001  // NOP.
+  };
+  fixture::Program program(std::array{classic, jump | visa});
+  add_visa_code(program, visa, words);
+  auto &regions = program.code.variants.front().layout.regions;
+  regions.push_back(fixture::normal_region(dm, 1, ram_id));
+  constexpr std::uint32_t pm_offset = 8;
+  regions.push_back({.space = sharc::MemorySpace::program,
+                     .view = sharc::MemoryView::long_word,
+                     .first = pm,
+                     .count = 1,
+                     .storage_id = ram_id,
+                     .byte_offset = pm_offset,
+                     .byte_stride = 8,
+                     .initialized = true});
+  std::array<std::byte, pm_offset + sizeof(std::uint64_t)> storage{};
+  storage.front() = std::byte{output | high};
+  storage[pm_offset] = std::byte{output};
+
+  struct PredicateCase {
+    std::uint32_t astat_x{};
+    std::uint32_t astat_y{};
+    std::uint32_t dm_source;
+    std::uint32_t pm_source;
+    std::uint32_t updated_index;
+    std::uint32_t level{};
+  };
+
+  constexpr std::array cases{
+      PredicateCase{.dm_source = unmapped, .pm_source = unmapped, .updated_index = unmapped},
+      PredicateCase{.astat_y = az,
+                    .dm_source = unmapped,
+                    .pm_source = unmapped,
+                    .updated_index = unmapped + modifier},
+      PredicateCase{.astat_x = az,
+                    .dm_source = dm,
+                    .pm_source = pm,
+                    .updated_index = dm + modifier,
+                    .level = high},
+      PredicateCase{.astat_x = az,
+                    .astat_y = az,
+                    .dm_source = dm,
+                    .pm_source = pm,
+                    .updated_index = dm + modifier,
+                    .level = high},
+  };
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native =
+        sharc::Core::compile(program.code, {.mode = mode, .callbacks = {}, .mode1_context = simd});
+    for (const auto &item : cases) {
+      sharc::Core core(program.memory(ram_id, storage), mode);
+      sharc::Registers initial;
+      initial.pc = base;
+      initial.mode1 = simd;
+      initial.flags = output | pin_sample;
+      initial.pe[0].astat = item.astat_x;
+      initial.pe[1].astat = item.astat_y;
+      initial.dag[0][1].index = item.dm_source;
+      initial.dag[0][3].modifier = modifier;
+      initial.dag[0][pm_index].index = item.pm_source - modifier;
+      initial.dag[0][pm_modifier].modifier = modifier;
+      fixture::install(core, native, initial);
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == base + 1 &&
+                core.registers().dag[0][1].index == item.updated_index &&
+                core.registers().flags == initial.flags &&
+                core.registers().flag_latches == item.level && core.flag_outputs() == output,
+            "Conditional DM FLAGS load did not separate PEx transfer from either-lane DAG update");
+      const auto driven = output | item.level;
+      check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa &&
+                core.flag_outputs() == driven,
+            "Pending conditional FLAGS drive changed during Classic to VISA entry");
+      const auto saved = core.save();
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa + 3 &&
+                core.registers().dag[0][pm_index].index == item.pm_source - modifier &&
+                core.registers().flags == initial.flags && core.registers().flag_latches == 0 &&
+                core.flag_outputs() == driven,
+            "Conditional VISA PM FLAGS load lost its predicate, index or effect delay");
+      check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == output,
+            "Taken conditional VISA PM FLAGS load did not publish the new drive");
+      const auto final = core.state();
+      core.restore(saved);
+      check(fixture::completed(core.run(2), 2, 2) && core.state() == final &&
+                core.flag_outputs() == output,
+            "Conditional VISA PM FLAGS load changed architectural state under replay");
+    }
+  }
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -4209,6 +4318,7 @@ int main() {
     flag_immediate_moves();
     flag_absolute_memory_loads();
     flag_indexed_memory_loads();
+    conditional_flag_memory_loads();
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_shift_memory();
