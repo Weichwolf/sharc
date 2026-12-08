@@ -544,9 +544,9 @@ bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
   if (!absolute && !register_offset && op.type != memory_move_type) { return false; }
   const auto move = memory_move(op);
   if (move.write || move.reg != reg || (!absolute && move.force_long)) { return false; }
-  return !register_offset ||
+  return !register_offset || reg == flags_ureg ||
          (op.compute.kind == ComputeKind::none &&
-          (reg == flags_ureg || ((op.word >> condition_shift) & true_condition) == true_condition));
+          ((op.word >> condition_shift) & true_condition) == true_condition);
 }
 
 bool loads_mode_from_memory(const Instruction &op) {
@@ -4282,7 +4282,8 @@ void Lowering::memory_instruction(Values &values,
   }
   const auto read = memory_transfer(values, op, move, operands);
   const bool mode_load = loads_mode_from_memory(op);
-  if (mode_load || loads_flags_from_memory(op)) {
+  const bool flag_load = loads_flags_from_memory(op);
+  if (mode_load || flag_load) {
     auto *raw = primary_memory_raw(move, operands, read);
     auto *word = builder_.CreateTrunc(
         builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)), builder_.getInt32Ty());
@@ -4291,11 +4292,12 @@ void Lowering::memory_instruction(Values &values,
     } else {
       write_flag_value(values, op, word, partial, stall);
     }
-  } else {
-    if (op.compute.kind != ComputeKind::none) {
-      const auto before = values;
-      compute_instruction(values, before, op.compute, selected);
-    }
+  }
+  if (op.compute.kind != ComputeKind::none) {
+    const auto before = values;
+    compute_instruction(values, before, op.compute, selected);
+  }
+  if (!mode_load && !flag_load) {
     if (frame_restore(op)) {
       values[index_value + stack_pointer_index] = values[index_value + frame_pointer_index];
     }
