@@ -544,8 +544,9 @@ bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
   if (!absolute && !register_offset && op.type != memory_move_type) { return false; }
   const auto move = memory_move(op);
   if (move.write || move.reg != reg || (!absolute && move.force_long)) { return false; }
-  return !register_offset || (op.compute.kind == ComputeKind::none &&
-                              ((op.word >> condition_shift) & true_condition) == true_condition);
+  return !register_offset ||
+         (op.compute.kind == ComputeKind::none &&
+          (reg == flags_ureg || ((op.word >> condition_shift) & true_condition) == true_condition));
 }
 
 bool loads_mode_from_memory(const Instruction &op) {
@@ -4290,20 +4291,17 @@ void Lowering::memory_instruction(Values &values,
     } else {
       write_flag_value(values, op, word, partial, stall);
     }
-    if (move.addressing == MemoryAddressing::postmodified) {
-      postmodify_memory(values, move, builder_.getTrue());
+  } else {
+    if (op.compute.kind != ComputeKind::none) {
+      const auto before = values;
+      compute_instruction(values, before, op.compute, selected);
     }
-    return;
+    if (frame_restore(op)) {
+      values[index_value + stack_pointer_index] = values[index_value + frame_pointer_index];
+    }
+    memory_writeback(values, move, operands, read);
+    if (move.force_long) { observe_memory_alignment(values, operands); }
   }
-  if (op.compute.kind != ComputeKind::none) {
-    const auto before = values;
-    compute_instruction(values, before, op.compute, selected);
-  }
-  if (frame_restore(op)) {
-    values[index_value + stack_pointer_index] = values[index_value + frame_pointer_index];
-  }
-  memory_writeback(values, move, operands, read);
-  if (move.force_long) { observe_memory_alignment(values, operands); }
   if (move.addressing == MemoryAddressing::postmodified) {
     postmodify_memory(values, move, builder_.CreateOr(operands.selected[0], operands.selected[1]));
   }

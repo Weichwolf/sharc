@@ -637,6 +637,10 @@ Types 3a/3b and 15a/15b accept unconditional indexed FLAGS loads at natural
 width with no parallel compute. The installed program checks the circular
 DM post-modifier, the low word of an indexed PM long word, a signed compact
 offset, mixed instruction widths, driver timing, refusal and snapshot replay.
+Classic and full-width VISA Type 3a also accept conditional FLAGS loads. PEx
+selects the transfer. Either predicate advances a post-modified index in SIMD
+(Programming Reference 2.4, page 4-103). The installed fixtures check all
+four predicate pairs, including a PEy-only update with an unmapped source.
 Type 18a SET, CLR and TGL also write MODE1.IRPTEN and MODE1.NESTM. The
 register readback changes at retirement. Interrupt admission sees the new
 mode after one additional processor clock. The Decode hold applies to the
