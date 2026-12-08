@@ -641,6 +641,10 @@ Classic and full-width VISA Type 3a also accept conditional FLAGS loads. PEx
 selects the transfer. Either predicate advances a post-modified index in SIMD
 (Programming Reference 2.4, page 4-103). The installed fixtures check all
 four predicate pairs, including a PEy-only update with an unmapped source.
+The indexed FLAGS transfer can share an instruction with supported compute.
+The fixtures check that an ADD which clears AZ still performs the load under
+the old PEx predicate, while a PEy-only ADD advances the DAG and leaves FLAGS
+unchanged. They cover Classic, full-width VISA and snapshot replay.
 Type 18a SET, CLR and TGL also write MODE1.IRPTEN and MODE1.NESTM. The
 register readback changes at retirement. Interrupt admission sees the new
 mode after one additional processor clock. The Decode hold applies to the

@@ -2471,6 +2471,88 @@ void conditional_flag_memory_loads() {
   }
 }
 
+namespace parallel_flags {
+
+constexpr auto base = fixture::code_address;
+constexpr std::uint32_t visa = 0x1202e0;
+constexpr std::uint32_t simd = 1U << 21;
+constexpr std::uint32_t output = 2;
+constexpr std::uint32_t high = 1;
+constexpr std::uint32_t dm = 0x80620;
+
+void check_lanes(sharc::Core &core,
+                 const sharc::NativeImage &native,
+                 bool use_visa,
+                 bool select_x) {
+  constexpr std::uint32_t az = 1;
+  constexpr std::uint32_t unmapped = 0x9f000;
+  constexpr std::uint32_t modifier = 2;
+  constexpr unsigned int word_shift = 8;
+  sharc::Registers initial;
+  initial.pc = base;
+  initial.mode1 = simd;
+  initial.flags = output;
+  initial.pe[0].astat = select_x ? az : 0;
+  initial.pe[1].astat = select_x ? 0 : az;
+  initial.pe[0].data[0][1] = 1U << word_shift;
+  initial.pe[0].data[0][2] = 2U << word_shift;
+  initial.pe[1].data[0][1] = 3U << word_shift;
+  initial.pe[1].data[0][2] = 4U << word_shift;
+  initial.dag[0][1].index = select_x ? dm : unmapped;
+  initial.dag[0][3].modifier = modifier;
+  fixture::install(core, native, initial);
+  if (use_visa) {
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
+          "The entry jump did not preserve the predicates into VISA");
+  }
+  const auto saved = core.save();
+  const auto next = use_visa ? visa + 3 : base + 1;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == next,
+        "Parallel indexed FLAGS load did not retire");
+  const auto &result = core.registers();
+  const auto expected_x = select_x ? 3U << word_shift : 0U;
+  const auto expected_y = select_x ? 0U : 7U << word_shift;
+  check(result.pe[0].data[0][6] == expected_x && result.pe[1].data[0][6] == expected_y &&
+            result.pe[0].astat == 0 && result.pe[1].astat == 0,
+        "Parallel FLAGS load lost either compute lane or used new predicates");
+  const auto expected_level = select_x ? high : 0;
+  check(result.dag[0][1].index == initial.dag[0][1].index + modifier &&
+            result.flags == initial.flags && result.flag_latches == expected_level &&
+            core.flag_outputs() == output,
+        "FLAGS transfer used new predicates or published its driver before retirement");
+  check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == (output | expected_level),
+        "Parallel FLAGS load lost its delayed pin state");
+  const auto final = core.state();
+  core.restore(saved);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == final,
+        "Parallel FLAGS load changed the instruction sequence under replay");
+}
+
+void memory_load_with_compute() {
+  constexpr auto ram_id = 91U;
+  // IF EQ R6 = R1 + R2, FLAGS = DM(I1,M3).
+  constexpr std::uint64_t add_and_load = 0x52c03a801612;
+  constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa;
+  constexpr std::array<std::uint16_t, 4> words{0x52c0, 0x3a80, 0x1612, 0x0001};
+  std::array<std::byte, sizeof(std::uint32_t)> storage{std::byte{output | high}};
+
+  for (const bool use_visa : {false, true}) {
+    fixture::Program program(std::array{use_visa ? jump_to_visa : add_and_load, std::uint64_t{0}});
+    if (use_visa) { add_visa_code(program, visa, words); }
+    program.code.variants.front().layout.regions.push_back(fixture::normal_region(dm, 1, ram_id));
+    for (const auto mode : fixture::numeric_modes) {
+      const auto native = sharc::Core::compile(
+          program.code, {.mode = mode, .callbacks = {}, .mode1_context = simd});
+      for (const bool select_x : {false, true}) {
+        sharc::Core core(program.memory(ram_id, storage), mode);
+        check_lanes(core, native, use_visa, select_x);
+      }
+    }
+  }
+}
+
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -4319,6 +4401,7 @@ int main() {
     flag_absolute_memory_loads();
     flag_indexed_memory_loads();
     conditional_flag_memory_loads();
+    parallel_flags::memory_load_with_compute();
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_shift_memory();
