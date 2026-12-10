@@ -176,6 +176,7 @@ constexpr unsigned branch_penalty = 3;
 constexpr unsigned delay_slot_count = 2;
 constexpr std::uint32_t true_condition = 31;
 constexpr unsigned condition_shift = 33;
+constexpr unsigned first_flag_condition = 9, last_flag_condition = 12;
 constexpr unsigned immediate_register_shift = 32;
 constexpr unsigned raw_extension_bits = 8;
 constexpr std::uint32_t bit_test_flag = 1U << 18;
@@ -693,6 +694,11 @@ unsigned branch_condition(const Instruction &op) {
   return static_cast<unsigned>((op.word >> condition_shift) & true_condition);
 }
 
+bool flag_condition(unsigned code) {
+  const auto base = code & 15U;
+  return base >= first_flag_condition && base <= last_flag_condition;
+}
+
 bool observes_not_lce(const Instruction &op) {
   return branch_condition(op) == loop_counter_expired &&
          (branch(op) || op.type == conditional_compute_type || op.type == immediate_shift_type ||
@@ -701,7 +707,8 @@ bool observes_not_lce(const Instruction &op) {
 }
 
 bool observes_astat_condition(const Instruction &op) {
-  return branch_condition(op) != true_condition && !observes_not_lce(op) &&
+  const auto code = branch_condition(op);
+  return code != true_condition && !flag_condition(code) && !observes_not_lce(op) &&
          (branch(op) || conditional_memory(op) || op.type == conditional_compute_type ||
           op.type == immediate_shift_type || op.type == register_move_type ||
           op.type == register_modify_type);
@@ -956,9 +963,8 @@ unsigned branch_modifier(const Instruction &op) {
 }
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
-  const auto cond = branch_condition(instruction);
-  const auto base = cond & 15;
-  if (base >= 9 && base <= 12) {
+  if (flag_condition(branch_condition(instruction)) &&
+      instruction.type != conditional_compute_type) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
@@ -2432,16 +2438,24 @@ llvm::Value *Lowering::condition(const Values &values, unsigned code) {
 }
 
 llvm::Value *Lowering::condition(const Values &values, const Instruction &op) {
+  const auto code = branch_condition(op);
+  if (flag_condition(code)) {
+    const auto pin = (code & 15U) - first_flag_condition;
+    auto *sample = builder_.CreateIsNotNull(
+        builder_.CreateAnd(load(32, flags_slot), builder_.getInt32(1U << (2 * pin))));
+    if ((code & 16U) != 0) { sample = builder_.CreateNot(sample); }
+    return pair(sample, (context_ & simd_mode) != 0 ? sample : builder_.getFalse(), 1);
+  }
   const auto site = not_lce_.find(op.address);
   if (site == not_lce_.end()) {
-    if (!observes_astat_condition(op)) { return condition(values, branch_condition(op)); }
+    if (!observes_astat_condition(op)) { return condition(values, code); }
     auto sample = values;
     auto *early =
         builder_.CreateAnd(pending_astat(values, history_astat_write),
                            builder_.CreateICmpEQ(pipeline_stall(values, op), builder_.getInt64(0)));
     auto *prior = builder_.CreateBitCast(load(64, astat_effect_slot), vector_type(32));
     sample[status_value] = builder_.CreateSelect(early, prior, values[status_value]);
-    return condition(sample, branch_condition(op));
+    return condition(sample, code);
   }
   auto *age = lce_age(load(64, counted_tail_slot_for(site->second)));
   age = builder_.CreateAdd(age, pipeline_stall(values, op));
