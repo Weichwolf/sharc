@@ -2818,6 +2818,76 @@ void flag_predicated_register_moves() {
   }
 }
 
+constexpr auto flag_jump_visa = 0x1307e0U;
+constexpr auto flag_jump_width = 3U;
+constexpr auto flag_jump_visa_target = flag_jump_visa + (3U * flag_jump_width) + 1U;
+constexpr auto flag_jump_isa_target = fixture::code_address + 4U;
+
+void check_direct_flag_jump(
+    sharc::Core &core, sharc::InstructionSet set, bool pin_high, bool taken, bool writes_flags) {
+  constexpr auto flag0_output = 2U;
+  constexpr auto flag0_level = 1U;
+  const bool visa = set == sharc::InstructionSet::visa;
+  core.reset(visa ? flag_jump_visa : fixture::code_address, set);
+  auto before = core.registers();
+  before.mode1 = flag_compute_simd;
+  before.flags = flag0_output | (pin_high ? flag0_level : 0U);
+  before.flag_latches = pin_high ? 0U : flag0_level;
+  core.set_registers(before);
+  const auto begin = core.save();
+  check(fixture::completed(core.run(2), 2, 2), "The pin branch prefix did not retire");
+  const auto pending = core.save();
+  const auto pc = visa ? flag_jump_visa_target : flag_jump_isa_target;
+  const auto expected_pc = taken ? pc : pc - 1U;
+  const auto cycles = (taken ? 4U : 1U) + static_cast<unsigned>(writes_flags);
+  check(fixture::completed(core.run(1), 1, cycles) && core.registers().pc == expected_pc,
+        "Direct FLAG jump used its latch, ALU flags or the wrong interlock");
+  const auto expected = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run(1), 1, cycles) && core.state() == expected,
+        "Direct FLAG jump lost the preceding write on snapshot replay");
+  core.restore(begin);
+  check(fixture::completed(core.run(3), 3, 2U + cycles) && core.state() == expected,
+        "Direct FLAG jump changed across instruction grants");
+}
+
+void direct_flag_jumps() {
+  constexpr std::uint64_t set_flag0 = 0x140500000001; // BIT SET FLAGS 1.
+  constexpr std::uint64_t add = 0x023e00001412;       // R4 = R1 + R2.
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t jump = 0x060000000000;
+  constexpr std::uint64_t flag0_in = 0x001200000000;
+  constexpr std::uint64_t invert = 0x002000000000;
+  for (const bool inverted : {false, true}) {
+    const auto branch = jump | flag0_in | (inverted ? invert : 0);
+    for (const bool writes_flags : {false, true}) {
+      const auto first = writes_flags ? set_flag0 : add;
+      fixture::Program program(std::array{
+          first, add, branch | flag_jump_isa_target, std::uint64_t{0}, std::uint64_t{0}});
+      sharc::CodeSpan body;
+      fixture::append(body, first);
+      fixture::append(body, add);
+      fixture::append(body, branch | flag_jump_visa_target);
+      fixture::append(body, compact_nop, fixture::Width::short_word);
+      fixture::append(body, compact_nop, fixture::Width::short_word);
+      add_visa_code(program, flag_jump_visa, body.parcels);
+      program.code.variants.front().entries.push_back(flag_jump_visa);
+
+      for (const auto mode : fixture::numeric_modes) {
+        const auto image = sharc::Core::compile(
+            program.code, {.mode = mode, .callbacks = {}, .mode1_context = flag_compute_simd});
+        sharc::Core core(program.memory(), mode);
+        static_cast<void>(core.install(image, fixture::Program::variant_id));
+        for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+          for (const bool pin_high : {false, true}) {
+            check_direct_flag_jump(core, set, pin_high, pin_high != inverted, writes_flags);
+          }
+        }
+      }
+    }
+  }
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -5124,6 +5194,7 @@ int main() {
     flag_absolute_memory_loads();
     flag_indexed_memory_loads();
     conditional_flag_memory_loads();
+    direct_flag_jumps();
     parallel_flags::transfer_with_compute(parallel_flags::Source::indexed);
     parallel_flags::transfer_with_compute(parallel_flags::Source::forced_long);
     parallel_flags::transfer_with_compute(parallel_flags::Source::reg);
