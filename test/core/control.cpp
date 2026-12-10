@@ -1615,57 +1615,90 @@ void visa_relative_jump() {
         "compact PC-relative branch did not sign-extend its short-word displacement");
 }
 
-void visa_delayed_direct_call_and_return() {
-  constexpr std::uint32_t caller = 0x120d00;
-  constexpr std::uint32_t callee = 0x120d40;
-  constexpr std::uint32_t continuation = caller + 6;
+enum class VisaDelayedDirect : std::uint8_t { equal_call, pin_call, pin_jump };
+
+constexpr std::uint32_t delayed_visa_caller = 0x120d00;
+constexpr std::uint32_t delayed_visa_callee = 0x120d40;
+constexpr std::uint32_t delayed_visa_return = delayed_visa_caller + 6;
+constexpr std::uint16_t delayed_visa_first_value = 0x0234;
+constexpr std::uint16_t delayed_visa_slot_value = 0x0345;
+
+void check_visa_delayed_direct_transfer(sharc::Core &core,
+                                        const sharc::NativeImage &image,
+                                        VisaDelayedDirect transfer,
+                                        bool taken) {
   constexpr std::uint32_t call_tag = 1U << 24;
   constexpr std::uint32_t equal = 1;
-  constexpr std::uint64_t call = 0x068004000000 | callee; // IF EQ CALL (DB).
+  constexpr std::uint32_t pin = 1U << 4;
+  constexpr auto output = pin << 1;
+  constexpr std::uint64_t unit = 1U << 8;
+  const bool calls = transfer != VisaDelayedDirect::pin_jump;
+  const bool uses_pin = transfer != VisaDelayedDirect::equal_call;
+  core.reset(delayed_visa_caller, sharc::InstructionSet::visa);
+  auto initial = core.registers();
+  initial.pe[0].astat = taken && !uses_pin ? equal : 0;
+  if (uses_pin) {
+    initial.flags = output | (taken ? pin : 0U);
+    initial.flag_latches = taken ? 0U : pin;
+  }
+  fixture::install(core, image, initial);
+  const bool saves_return = calls && taken;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == delayed_visa_caller + 3 &&
+            core.registers().pc_stack_pointer == static_cast<unsigned>(saves_return) &&
+            (!saves_return || core.registers().pc_stack[0] == (call_tag | delayed_visa_return)),
+        "Delayed VISA branch lost its predicate, first slot or tagged continuation");
+  if (uses_pin) {
+    auto feedback = core.registers();
+    feedback.flags ^= pin;
+    core.set_registers(feedback);
+  }
+  const auto first_slot = core.save();
+  const auto slot_cycles = taken ? 3U : 2U;
+  check(fixture::completed(core.run(2), 2, slot_cycles) &&
+            core.registers().pc == (taken ? delayed_visa_callee : delayed_visa_return) &&
+            core.registers().pe[0].data[0][1] == delayed_visa_first_value * unit,
+        "Delayed VISA branch lost its old pin decision or caller slot order");
+  const auto continued = core.state();
+  core.restore(first_slot);
+  check(fixture::completed(core.run(2), 2, slot_cycles) && core.state() == continued,
+        "Delayed VISA branch changed its caller slots on snapshot replay");
+  if (!saves_return) { return; }
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == delayed_visa_callee + 1 &&
+            core.registers().pc_stack_pointer == 0 && core.registers().pe[0].data[0][2] == 0,
+        "compact delayed RTS did not select its first slot");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(2), 2, 3) && core.registers().pc == delayed_visa_return &&
+            core.registers().pe[0].data[0][2] == delayed_visa_slot_value * unit,
+        "compact delayed RTS lost the second slot or its return PC");
+  const auto returned = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run(2), 2, 3) && core.state() == returned,
+        "compact delayed RTS changed after restoring the issued return");
+}
+
+void visa_delayed_direct_call_and_return(VisaDelayedDirect transfer) {
+  constexpr std::uint64_t branch = 0x060004000000 | delayed_visa_callee; // IF EQ JUMP (DB).
+  constexpr std::uint64_t call = 1ULL << 39;
+  constexpr std::uint64_t flag2_in = 0x001600000000;
   constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint64_t caller_first = 0x0f8102340000;
   constexpr std::uint64_t caller_marker = 0x0f8503450000;
-  constexpr std::uint16_t first_value = 0x0234;
-  constexpr std::uint16_t slot_value = 0x0345;
-  constexpr std::uint64_t unit = 1U << 8;
-  constexpr std::array<std::uint16_t, 4> target{0x0afe, 0x0001, 0x0f82, slot_value};
+  constexpr std::array<std::uint16_t, 4> target{0x0afe, 0x0001, 0x0f82, delayed_visa_slot_value};
   sharc::CodeSpan code;
-  fixture::append(code, call);
+  const bool calls = transfer != VisaDelayedDirect::pin_jump;
+  const bool uses_pin = transfer != VisaDelayedDirect::equal_call;
+  fixture::append(code, branch | (calls ? call : 0U) | (uses_pin ? flag2_in : 0U));
   fixture::append(code, caller_first, fixture::Width::wide_word);
   fixture::append(code, compact_nop, fixture::Width::short_word);
   fixture::append(code, caller_marker, fixture::Width::wide_word);
   fixture::Program program(std::array{std::uint64_t{0}});
-  program.code.variants.front().entries = {caller, callee};
-  add_visa_code(program, caller, code.parcels);
-  add_visa_code(program, callee, target);
+  program.code.variants.front().entries = {delayed_visa_caller, delayed_visa_callee};
+  add_visa_code(program, delayed_visa_caller, code.parcels);
+  add_visa_code(program, delayed_visa_callee, target);
   const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
-  for (const auto astat : {0U, equal}) {
+  for (const bool taken : {false, true}) {
     sharc::Core core(program.memory());
-    core.reset(caller, sharc::InstructionSet::visa);
-    auto initial = core.registers();
-    initial.pe[0].astat = astat;
-    fixture::install(core, image, initial);
-    const bool taken = astat == equal;
-    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == caller + 3 &&
-              core.registers().pc_stack_pointer == static_cast<unsigned>(taken) &&
-              (!taken || core.registers().pc_stack[0] == (call_tag | continuation)),
-          "direct VISA CALL lost its predicate, first slot or tagged continuation");
-    check(fixture::completed(core.run(2), 2, taken ? 3 : 2) &&
-              core.registers().pc == (taken ? callee : continuation) &&
-              core.registers().pe[0].data[0][1] == first_value * unit,
-          "direct VISA CALL did not execute both caller slots in parcel order");
-    if (!taken) { continue; }
-    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == callee + 1 &&
-              core.registers().pc_stack_pointer == 0 && core.registers().pe[0].data[0][2] == 0,
-          "compact delayed RTS did not select its first slot");
-    const auto pending = core.save();
-    check(fixture::completed(core.run(2), 2, 3) && core.registers().pc == continuation &&
-              core.registers().pe[0].data[0][2] == slot_value * unit,
-          "compact delayed RTS lost the second slot or its return PC");
-    const auto returned = core.state();
-    core.restore(pending);
-    check(fixture::completed(core.run(2), 2, 3) && core.state() == returned,
-          "compact delayed RTS changed after restoring the issued return");
+    check_visa_delayed_direct_transfer(core, image, transfer, taken);
   }
 }
 
@@ -2823,10 +2856,15 @@ constexpr auto flag_jump_width = 3U;
 constexpr auto flag_jump_visa_target = flag_jump_visa + (3U * flag_jump_width) + 1U;
 constexpr auto flag_jump_isa_target = fixture::code_address + 4U;
 
-void check_direct_flag_jump(
-    sharc::Core &core, sharc::InstructionSet set, bool pin_high, bool taken, bool writes_flags) {
+void check_direct_flag_transfer(sharc::Core &core,
+                                sharc::InstructionSet set,
+                                bool pin_high,
+                                bool taken,
+                                bool writes_flags,
+                                bool calls) {
   constexpr auto flag0_output = 2U;
   constexpr auto flag0_level = 1U;
+  constexpr auto call_tag = 1U << 24;
   const bool visa = set == sharc::InstructionSet::visa;
   core.reset(visa ? flag_jump_visa : fixture::code_address, set);
   auto before = core.registers();
@@ -2839,27 +2877,31 @@ void check_direct_flag_jump(
   const auto pending = core.save();
   const auto pc = visa ? flag_jump_visa_target : flag_jump_isa_target;
   const auto expected_pc = taken ? pc : pc - 1U;
+  const bool saves_return = taken && calls;
   const auto cycles = (taken ? 4U : 1U) + static_cast<unsigned>(writes_flags);
-  check(fixture::completed(core.run(1), 1, cycles) && core.registers().pc == expected_pc,
-        "Direct FLAG jump used its latch, ALU flags or the wrong interlock");
+  check(fixture::completed(core.run(1), 1, cycles) && core.registers().pc == expected_pc &&
+            core.registers().pc_stack_pointer == static_cast<unsigned>(saves_return) &&
+            (!saves_return || core.registers().pc_stack[0] == (call_tag | (pc - 1U))),
+        "Direct FLAG transfer lost its pin decision, interlock or continuation");
   const auto expected = core.state();
   core.restore(pending);
   check(fixture::completed(core.run(1), 1, cycles) && core.state() == expected,
-        "Direct FLAG jump lost the preceding write on snapshot replay");
+        "Direct FLAG transfer lost the preceding write on snapshot replay");
   core.restore(begin);
   check(fixture::completed(core.run(3), 3, 2U + cycles) && core.state() == expected,
-        "Direct FLAG jump changed across instruction grants");
+        "Direct FLAG transfer changed across instruction grants");
 }
 
-void direct_flag_jumps() {
+void direct_flag_transfers(bool calls) {
   constexpr std::uint64_t set_flag0 = 0x140500000001; // BIT SET FLAGS 1.
   constexpr std::uint64_t add = 0x023e00001412;       // R4 = R1 + R2.
   constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint64_t jump = 0x060000000000;
+  constexpr std::uint64_t call = 1ULL << 39;
   constexpr std::uint64_t flag0_in = 0x001200000000;
   constexpr std::uint64_t invert = 0x002000000000;
   for (const bool inverted : {false, true}) {
-    const auto branch = jump | flag0_in | (inverted ? invert : 0);
+    const auto branch = jump | flag0_in | (inverted ? invert : 0) | (calls ? call : 0);
     for (const bool writes_flags : {false, true}) {
       const auto first = writes_flags ? set_flag0 : add;
       fixture::Program program(std::array{
@@ -2880,10 +2922,56 @@ void direct_flag_jumps() {
         static_cast<void>(core.install(image, fixture::Program::variant_id));
         for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
           for (const bool pin_high : {false, true}) {
-            check_direct_flag_jump(core, set, pin_high, pin_high != inverted, writes_flags);
+            check_direct_flag_transfer(
+                core, set, pin_high, pin_high != inverted, writes_flags, calls);
           }
         }
       }
+    }
+  }
+}
+
+void classic_delayed_flag_transfer(bool calls) {
+  constexpr auto base = fixture::code_address;
+  constexpr auto continuation = base + 3;
+  constexpr auto target = base + 5;
+  constexpr auto pin = 1U;
+  constexpr auto call_tag = 1U << 24;
+  constexpr std::uint64_t jump = 0x061204000000; // IF FLAG0_IN JUMP (DB).
+  constexpr std::uint64_t call = 1ULL << 39;
+  constexpr std::uint64_t rts = 0x0a3e00000000;
+  constexpr std::uint64_t one = 1U << 8;
+  fixture::Program program(std::array{jump | (calls ? call : 0U) | target,
+                                      fixture::add(5, 5, 1),
+                                      fixture::add(6, 6, 1),
+                                      idle,
+                                      std::uint64_t{0},
+                                      rts});
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  for (const bool taken : {false, true}) {
+    sharc::Core core(program.memory());
+    sharc::Registers initial;
+    initial.pc = base;
+    initial.flags = taken ? pin : 0U;
+    initial.pe[0].data[0][1] = one;
+    fixture::install(core, image, initial);
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == base + 1,
+          "Classic FLAG transfer lost its first delay slot");
+    auto feedback = core.registers();
+    feedback.flags ^= pin;
+    core.set_registers(feedback);
+    check(fixture::completed(core.run(2), 2, taken ? 3U : 2U) &&
+              core.registers().pc == (taken ? target : continuation) &&
+              core.registers().pe[0].data[0][5] == one && core.registers().pe[0].data[0][6] == one,
+          "Classic FLAG transfer changed its issued decision or skipped a delay slot");
+    const bool returns = calls && taken;
+    check(core.registers().pc_stack_pointer == static_cast<unsigned>(returns) &&
+              (!returns || core.registers().pc_stack[0] == (call_tag | continuation)),
+          "Classic FLAG CALL lost its tagged return frame");
+    if (returns) {
+      check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == continuation &&
+                core.registers().pc_stack_pointer == 0,
+            "Classic FLAG CALL did not return beyond both delay slots");
     }
   }
 }
@@ -5181,7 +5269,9 @@ int main() {
     loop_reentry_returns();
     visa_delayed_indirect_call();
     visa_relative_jump();
-    visa_delayed_direct_call_and_return();
+    visa_delayed_direct_call_and_return(VisaDelayedDirect::equal_call);
+    visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_call);
+    visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_jump);
     visa_nested_counted_loops();
     visa_mixed_width_loop_fetch();
     visa_mixed_width_loop_calls(false);
@@ -5194,7 +5284,10 @@ int main() {
     flag_absolute_memory_loads();
     flag_indexed_memory_loads();
     conditional_flag_memory_loads();
-    direct_flag_jumps();
+    direct_flag_transfers(false);
+    direct_flag_transfers(true);
+    classic_delayed_flag_transfer(false);
+    classic_delayed_flag_transfer(true);
     parallel_flags::transfer_with_compute(parallel_flags::Source::indexed);
     parallel_flags::transfer_with_compute(parallel_flags::Source::forced_long);
     parallel_flags::transfer_with_compute(parallel_flags::Source::reg);
