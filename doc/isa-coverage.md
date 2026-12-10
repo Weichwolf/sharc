@@ -1079,10 +1079,12 @@ and [sticky status writes](numeric-reference.md#explicit-sticky-status-writes).
 Classic and VISA Type 3a and compact Type 3b admit unconditional MODE1 loads
 from pre-indexed and post-modified DM and PM through the prepared-mode
 transition. Classic and full-width VISA Type 3a also admit predicated loads
-without parallel compute. PEx selects the MODE1 write and its Decode hold.
-Either SIMD predicate selects postmodification. Installed DM and PM fixtures
-check all four predicate pairs, including a PEy-only update at an unmapped
-address, and replay the resulting instruction timing and data bank.
+with supported parallel compute. PEx selects the MODE1 write and its Decode
+hold. Either SIMD predicate selects postmodification. Installed DM and PM
+fixtures check all four predicate pairs, including a PEy-only update at an
+unmapped address. The parallel ADD fixtures check that each compute lane uses
+the issuing predicate and register bank while the next instructions receive
+the normal MODE1 transition. The fixtures also verify snapshot replay.
 Classic and VISA Type 15a and compact Type 15b apply an immediate
 offset without writing back the index. VISA fixtures enter from Classic and
 check the parcel advance. The installed fixtures check the access space,
