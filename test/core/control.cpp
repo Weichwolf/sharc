@@ -2208,6 +2208,72 @@ void flag_immediate_moves() {
   }
 }
 
+constexpr sharc::InterruptRequest register_move_irq{.source = 8, .vector = 0x110};
+
+void check_interrupt_register_moves(sharc::Core &core,
+                                    std::uint32_t entry,
+                                    sharc::InstructionSet set) {
+  constexpr auto irq_mask = 1U << register_move_irq.source;
+  constexpr unsigned other = 1U << 9;
+  constexpr unsigned reserved = 1U << 7;
+  constexpr unsigned mask_reset = 3;
+  constexpr unsigned latch_reset = 1;
+  constexpr unsigned register_shift = 8;
+  constexpr unsigned interrupt_enable = 1U << 12;
+  constexpr unsigned simd = 1U << 21;
+  core.reset(entry, set);
+  auto initial = core.registers();
+  initial.mode1 = interrupt_enable | simd;
+  initial.irptl = irq_mask | other | latch_reset;
+  initial.pe[0].astat = 1; // EQ holds in PEx and NE holds in PEy.
+  initial.pe[0].data[0][0] = (irq_mask | reserved) << register_shift;
+  initial.pe[0].data[0][2] = (other | reserved) << register_shift;
+  core.set_registers(initial);
+  const auto width = set == sharc::InstructionSet::visa ? 2U : 1U;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == entry + width &&
+            core.registers().imask == (irq_mask | mask_reset) &&
+            !core.interrupt_ready(register_move_irq),
+        "conditional IMASK transfer omitted its readback or applied its effect early");
+
+  const auto pending = core.save();
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().imask == (irq_mask | mask_reset) &&
+            core.interrupt_ready(register_move_irq),
+        "PEy-only transfer changed IMASK or interfered with the older pending effect");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().irptl == (other | latch_reset) &&
+            core.interrupt_latched(register_move_irq.source),
+        "conditional IRPTL transfer changed preserved bits or cleared the IRQ early");
+  check(fixture::completed(core.run(1), 1, 1) && !core.interrupt_latched(register_move_irq.source),
+        "IRPTL transfer lost the deferred clear");
+  const auto settled = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run(3), 3, 3) && core.state() == settled,
+        "interrupt register transfer changed under grouped grants or snapshot replay");
+}
+
+void interrupt_register_moves() {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120300;
+  constexpr std::uint64_t imask_set = 0x70003d800000;   // IF EQ IMASK = R0.
+  constexpr std::uint64_t imask_clear = 0x7020bd800000; // IF NE IMASK = R1.
+  constexpr std::uint64_t irptl_write = 0x70013d000000; // IF EQ IRPTL = R2.
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  constexpr std::array<std::uint16_t, 8> parcels{
+      0x7000, 0x3dbf, 0x7020, 0xbdbf, 0x7001, 0x3d3f, 0x0001, 0x0081};
+  fixture::Program program(std::array{imask_set, imask_clear, irptl_write, std::uint64_t{0}, idle});
+  program.code.variants.front().entries.push_back(visa);
+  program.code.variants.front().interrupt_vectors = {register_move_irq};
+  program.add_span(register_move_irq.vector, std::array{rti});
+  add_visa_code(program, visa, parcels);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    check_interrupt_register_moves(core, base, sharc::InstructionSet::isa);
+    check_interrupt_register_moves(core, visa, sharc::InstructionSet::visa);
+  }
+}
+
 void flag_absolute_memory_loads() {
   constexpr auto base = fixture::code_address;
   constexpr unsigned full_width = 48;
@@ -5384,6 +5450,7 @@ int main() {
     visa_register_compute();
     visa_register_modify();
     flag_register_moves();
+    interrupt_register_moves();
     flag_immediate_moves();
     flag_absolute_memory_loads();
     flag_indexed_memory_loads();
