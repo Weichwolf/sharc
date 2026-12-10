@@ -1169,7 +1169,16 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
            FaultReason::unsupported_instruction,
            "memory transfer involving a system register is not lowered");
   }
-  if (move.addressing != MemoryAddressing::absolute && (move.reg & 15) / 8 == move.index / 8) {
+  // An immediate-offset DM load uses the index without consuming the modifier.
+  // Admit the narrow full-width modifier load required by ADSP-21489 programs.
+  constexpr unsigned modifier_register_class = 2;
+  const bool immediate_modifier_load =
+      instruction.type == memory_move_type && instruction.bits == full_instruction_bits &&
+      move.space == MemorySpace::data && !move.write && !move.force_long &&
+      (move.reg >> 4) == modifier_register_class;
+  const bool same_address_dag = (move.reg & 15) / 8 == move.index / 8;
+  if (move.addressing != MemoryAddressing::absolute && same_address_dag &&
+      !immediate_modifier_load) {
     reject(instruction,
            identity,
            FaultReason::invalid_encoding,
