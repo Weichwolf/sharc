@@ -528,6 +528,12 @@ bool writes_mode_bits(const Instruction &op) {
          (static_cast<std::uint32_t>(op.word) & ~writable) == 0;
 }
 
+bool supports_control_move_compute(const Compute &compute) {
+  return compute.kind == ComputeKind::none ||
+         (compute.kind == ComputeKind::alu &&
+          std::ranges::contains(fixed_operations, compute.opcode));
+}
+
 bool writes_mode_value(const Instruction &op) {
   if (op.type == immediate_move_type) {
     return ((op.word >> immediate_register_shift) & ureg_mask) == mode1_ureg;
@@ -536,9 +542,7 @@ bool writes_mode_value(const Instruction &op) {
   const auto move = register_move(op);
   return !move.swap && move.destination == mode1_ureg &&
          (user_status(move.source) || data_register(move.source)) &&
-         (op.compute.kind == ComputeKind::none ||
-          (op.compute.kind == ComputeKind::alu &&
-           std::ranges::contains(fixed_operations, op.compute.opcode)));
+         supports_control_move_compute(op.compute);
 }
 
 bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
@@ -621,9 +625,10 @@ std::uint32_t immediate_register_value(const Instruction &op) {
 
 bool writes_flag_value(const Instruction &op) {
   if (op.type == immediate_move_type) { return loaded_register(op) == flags_ureg; }
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  if (op.type != register_move_type) { return false; }
   const auto move = register_move(op);
-  return !move.swap && move.destination == flags_ureg && data_register(move.source);
+  return !move.swap && move.destination == flags_ureg && data_register(move.source) &&
+         supports_control_move_compute(op.compute);
 }
 
 bool writes_stack_pointer(const Instruction &op) {
@@ -2256,8 +2261,7 @@ private:
                         llvm::Value *word,
                         bool partial,
                         llvm::Value *stall);
-  void
-  write_mode_instruction(Values &values, const Instruction &op, llvm::Value *stall, bool partial);
+  void write_mode_or_flags(Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void write_mode(const Values &values,
                   const Instruction &op,
                   llvm::Value *stall,
@@ -2748,22 +2752,20 @@ llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
   return builder_.CreateOr(loop_free, builder_.CreateAnd(single, owned));
 }
 
-void Lowering::write_mode_instruction(Values &values,
-                                      const Instruction &op,
-                                      llvm::Value *stall,
-                                      bool partial) {
-  if (op.compute.kind == ComputeKind::none) {
-    write_mode(values, op, stall, partial);
-    return;
-  }
+void Lowering::write_mode_or_flags(Values &values,
+                                   const Instruction &op,
+                                   llvm::Value *stall,
+                                   bool partial) {
   const auto before = values;
-  auto *selected = compute_condition(before, op);
-  write_mode(before,
-             op,
-             stall,
-             partial,
-             {.selected = builder_.CreateExtractElement(selected, builder_.getInt32(0))});
-  compute_instruction(values, before, op.compute, selected);
+  auto *selected = op.compute.kind == ComputeKind::none ? nullptr : compute_condition(before, op);
+  if (writes_mode(op)) {
+    auto *pex = selected == nullptr ? nullptr
+                                    : builder_.CreateExtractElement(selected, builder_.getInt32(0));
+    write_mode(before, op, stall, partial, {.selected = pex});
+  } else {
+    write_flag_value(before, op, flag_move_word(before, op), partial, stall);
+  }
+  if (selected != nullptr) { compute_instruction(values, before, op.compute, selected); }
 }
 
 void Lowering::write_mode(const Values &values,
@@ -4032,12 +4034,8 @@ void Lowering::instruction(Values &values,
     return;
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
-  if (writes_mode(op)) {
-    write_mode_instruction(values, op, stall, partial);
-    return;
-  }
-  if (writes_flag_value(op)) {
-    write_flag_value(values, op, flag_move_word(values, op), partial, stall);
+  if (writes_mode(op) || writes_flag_value(op)) {
+    write_mode_or_flags(values, op, stall, partial);
     return;
   }
   if (op.type == immediate_move_type) {

@@ -2474,15 +2474,18 @@ constexpr std::uint32_t simd = 1U << 21;
 constexpr std::uint32_t output = 2;
 constexpr std::uint32_t high = 1;
 constexpr std::uint32_t dm = 0x80620;
+enum class Source : std::uint8_t { indexed, forced_long, reg };
 
 void check_lanes(sharc::Core &core,
                  const sharc::NativeImage &native,
                  bool use_visa,
-                 bool select_x) {
+                 bool select_x,
+                 Source source) {
   constexpr std::uint32_t az = 1;
   constexpr std::uint32_t unmapped = 0x9f000;
   constexpr std::uint32_t modifier = 2;
   constexpr unsigned int word_shift = 8;
+  const bool from_memory = source != Source::reg;
   sharc::Registers initial;
   initial.pc = base;
   initial.mode1 = simd;
@@ -2490,7 +2493,8 @@ void check_lanes(sharc::Core &core,
   initial.pe[0].astat = select_x ? az : 0;
   initial.pe[1].astat = select_x ? 0 : az;
   initial.pe[0].data[0][1] = 1U << word_shift;
-  initial.pe[0].data[0][2] = 2U << word_shift;
+  initial.pe[0].data[0][2] = 4U << word_shift;
+  if (!from_memory) { initial.pe[0].data[0][6] = (output | high) << word_shift; }
   initial.pe[1].data[0][1] = 3U << word_shift;
   initial.pe[1].data[0][2] = 4U << word_shift;
   initial.dag[0][1].index = select_x ? dm : unmapped;
@@ -2503,53 +2507,61 @@ void check_lanes(sharc::Core &core,
   const auto saved = core.save();
   const auto next = use_visa ? visa + 3 : base + 1;
   check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == next,
-        "Parallel indexed FLAGS load did not retire");
+        "Parallel FLAGS transfer did not retire");
   const auto &result = core.registers();
-  const auto expected_x = select_x ? 3U << word_shift : 0U;
+  const auto expected_x = select_x ? 5ULL << word_shift : initial.pe[0].data[0][6];
   const auto expected_y = select_x ? 0U : 7U << word_shift;
   check(result.pe[0].data[0][6] == expected_x && result.pe[1].data[0][6] == expected_y &&
             result.pe[0].astat == 0 && result.pe[1].astat == 0,
         "Parallel FLAGS load lost either compute lane or used new predicates");
   const auto expected_level = select_x ? high : 0;
-  check(result.dag[0][1].index == initial.dag[0][1].index + modifier &&
+  const auto advance = from_memory ? modifier : 0U;
+  check(result.dag[0][1].index == initial.dag[0][1].index + advance &&
             result.flags == initial.flags && result.flag_latches == expected_level &&
             core.flag_outputs() == output,
         "FLAGS transfer used new predicates or published its driver before retirement");
   check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == (output | expected_level),
-        "Parallel FLAGS load lost its delayed pin state");
+        "Parallel FLAGS transfer lost its delayed pin state");
   const auto final = core.state();
   core.restore(saved);
   check(fixture::completed(core.run(2), 2, 2) && core.state() == final,
-        "Parallel FLAGS load changed the instruction sequence under replay");
+        "Parallel FLAGS transfer changed the instruction sequence under replay");
 }
 
-void memory_load_with_compute(bool force_long) {
+void transfer_with_compute(Source source) {
   constexpr auto ram_id = 91U;
   // IF EQ R6 = R1 + R2, FLAGS = DM(I1,M3).
   constexpr std::uint64_t natural_load = 0x52c03a801612;
+  constexpr std::uint64_t register_move = 0x70413a801612; // IF EQ R6 = R1 + R2, FLAGS = R6.
   constexpr std::uint64_t force_bit = std::uint64_t{1} << 30;
-  const auto add_and_load = natural_load | (force_long ? force_bit : 0);
+  const bool force_long = source == Source::forced_long;
+  const auto packet =
+      source == Source::reg ? register_move : natural_load | (force_long ? force_bit : 0);
   constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa;
   constexpr std::uint64_t compact_nop = 0x000100000000;
   const auto cells = force_long ? 2U : 1U;
   std::array<std::byte, sizeof(std::uint64_t)> storage{std::byte{output | high}};
 
   for (const bool use_visa : {false, true}) {
-    fixture::Program program(std::array{use_visa ? jump_to_visa : add_and_load, std::uint64_t{0}});
+    fixture::Program program(std::array{use_visa ? jump_to_visa : packet, std::uint64_t{0}});
     if (use_visa) {
       sharc::CodeSpan body;
-      fixture::append(body, add_and_load);
+      fixture::append(body, packet);
       fixture::append(body, compact_nop, fixture::Width::short_word);
       add_visa_code(program, visa, body.parcels);
     }
-    program.code.variants.front().layout.regions.push_back(
-        fixture::normal_region(dm, cells, ram_id));
+    if (source != Source::reg) {
+      program.code.variants.front().layout.regions.push_back(
+          fixture::normal_region(dm, cells, ram_id));
+    }
     for (const auto mode : fixture::numeric_modes) {
       const auto native = sharc::Core::compile(
           program.code, {.mode = mode, .callbacks = {}, .mode1_context = simd});
       for (const bool select_x : {false, true}) {
-        sharc::Core core(program.memory(ram_id, storage), mode);
-        check_lanes(core, native, use_visa, select_x);
+        const auto memory =
+            source == Source::reg ? program.memory() : program.memory(ram_id, storage);
+        sharc::Core core(memory, mode);
+        check_lanes(core, native, use_visa, select_x, source);
       }
     }
   }
@@ -5025,8 +5037,9 @@ int main() {
     flag_absolute_memory_loads();
     flag_indexed_memory_loads();
     conditional_flag_memory_loads();
-    parallel_flags::memory_load_with_compute(false);
-    parallel_flags::memory_load_with_compute(true);
+    parallel_flags::transfer_with_compute(parallel_flags::Source::indexed);
+    parallel_flags::transfer_with_compute(parallel_flags::Source::forced_long);
+    parallel_flags::transfer_with_compute(parallel_flags::Source::reg);
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_shift_memory();
