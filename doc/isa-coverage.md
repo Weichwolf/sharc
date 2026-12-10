@@ -624,6 +624,12 @@ wait states, as described on pages 4-90 and 4-91 of Programming Reference 2.4.
 It checks distinct latch and sample values, unselected pins and snapshot
 replay. A level write to an input faults before retirement. A single operation
 that selects both the direction and level of the same pin is invalid.
+Classic and full-width VISA Type 2a compute accepts FLAG0_IN through FLAG3_IN
+and their complements. It samples the owner's pin level for PEx and both
+SIMD lanes. The installed fixture varies pin levels independently of the
+output latches, checks suppressed writeback and ASTAT, and repeats a sample
+update after restoring a snapshot. See Programming Reference 2.4, pages
+4-93 through 4-95. Flag-dependent flow and move timing remain open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.

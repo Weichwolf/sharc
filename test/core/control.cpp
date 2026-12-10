@@ -2628,6 +2628,100 @@ void flag_toggle_feedback() {
   }
 }
 
+constexpr std::uint32_t flag_compute_visa = 0x130680;
+constexpr std::uint32_t flag_compute_directions = 0x22;
+constexpr std::uint32_t flag_compute_levels = 0x55;
+constexpr unsigned flag_compute_simd = 1U << 21;
+constexpr unsigned flag_compute_count = 8;
+
+void check_flag_compute(sharc::Core &core, unsigned first, unsigned end, std::uint32_t samples) {
+  constexpr std::array<std::uint64_t, 2> sums{42U << 8, 13U << 8};
+  const bool simd = core.registers().mode1 == flag_compute_simd;
+  for (auto index = first; index < end; ++index) {
+    const auto old = core.registers();
+    check(fixture::completed(core.run(1), 1, 1), "FLAG predicate changed compute timing");
+    const auto next = core.registers();
+    const auto pin = index / 2;
+    const bool high = (samples & (1U << (2 * pin))) != 0;
+    const bool selected = high != (index % 2 != 0);
+    for (unsigned lane = 0; lane < sums.size(); ++lane) {
+      const bool active = selected && (lane == 0 || simd);
+      const auto expected = active ? sums[lane] : raw_seed;
+      check(next.pe[lane].data[0][index] == expected &&
+                (active || next.pe[lane].astat == old.pe[lane].astat),
+            "FLAG compute used a latch, wrong pin, complement or lane");
+    }
+  }
+}
+
+void exercise_flag_compute(sharc::Core &core,
+                           bool simd,
+                           sharc::InstructionSet isa,
+                           std::uint32_t first_samples) {
+  const auto entry = isa == sharc::InstructionSet::visa ? flag_compute_visa : fixture::code_address;
+  core.reset(entry, isa);
+  auto initial = core.registers();
+  initial.mode1 = simd ? flag_compute_simd : 0;
+  initial.flags = flag_compute_directions | first_samples;
+  initial.flag_latches = flag_compute_levels;
+  constexpr std::array<std::uint64_t, 2> inputs_left{17U << 8, 10U << 8};
+  constexpr std::array<std::uint64_t, 2> inputs_right{25U << 8, 3U << 8};
+  for (unsigned lane = 0; lane < inputs_left.size(); ++lane) {
+    auto &data = initial.pe[lane].data[0];
+    std::fill_n(data.begin(), flag_compute_count, raw_seed);
+    data[8] = inputs_left[lane];
+    data[9] = inputs_right[lane];
+  }
+  core.set_registers(initial);
+  constexpr unsigned split = flag_compute_count / 2;
+  check_flag_compute(core, 0, split, first_samples);
+  const auto boundary = core.save();
+  const auto second_samples = first_samples ^ flag_compute_levels;
+  const auto resume = [&] {
+    auto owner = core.registers();
+    owner.flags = flag_compute_directions | second_samples;
+    core.set_registers(owner);
+    check_flag_compute(core, split, flag_compute_count, second_samples);
+  };
+  resume();
+  const auto final = core.state();
+  core.restore(boundary);
+  resume();
+  check(core.state() == final, "FLAG compute lost owner-sample replay");
+}
+
+void flag_predicated_compute() {
+  constexpr unsigned condition_shift = 33;
+  constexpr auto condition_mask = std::uint64_t{31} << condition_shift;
+  std::array<std::uint64_t, flag_compute_count> words{};
+  sharc::CodeSpan full_visa;
+  for (unsigned index = 0; index < words.size(); ++index) {
+    const auto code = 9U + (index / 2) + (16U * (index % 2));
+    words[index] =
+        (fixture::add(index, 8, 9) & ~condition_mask) | (std::uint64_t{code} << condition_shift);
+    fixture::append(full_visa, words[index]);
+  }
+  fixture::Program program(words);
+  add_visa_code(program, flag_compute_visa, full_visa.parcels);
+  program.code.variants.front().entries.push_back(flag_compute_visa);
+  for (const auto arithmetic : fixture::numeric_modes) {
+    const auto native =
+        sharc::Core::compile(program.code,
+                             {.mode = arithmetic,
+                              .callbacks = {},
+                              .mode1_contexts = std::vector{0U, flag_compute_simd}});
+    for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      sharc::Core core(program.memory(), arithmetic);
+      (void)core.install(native, fixture::Program::variant_id);
+      for (const bool simd : {false, true}) {
+        for (const auto first_samples : {0x11U, 0x44U}) {
+          exercise_flag_compute(core, simd, isa, first_samples);
+        }
+      }
+    }
+  }
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -4581,6 +4675,7 @@ int main() {
     idle_in_taken_delay_slots();
     flag_driver_latency();
     flag_toggle_feedback();
+    flag_predicated_compute();
     delayed_call_in_four_word_do();
     deferred_arithmetic_do_setup();
     deferred_delay_wake();
