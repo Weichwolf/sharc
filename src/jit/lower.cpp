@@ -543,7 +543,7 @@ bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
   const bool register_offset = op.type == register_offset_memory_type;
   if (!absolute && !register_offset && op.type != memory_move_type) { return false; }
   const auto move = memory_move(op);
-  return !move.write && move.reg == reg && (absolute || !move.force_long);
+  return !move.write && move.reg == reg;
 }
 
 bool loads_mode_from_memory(const Instruction &op) {
@@ -4318,8 +4318,8 @@ void Lowering::memory_instruction(Values &values,
       values[index_value + stack_pointer_index] = values[index_value + frame_pointer_index];
     }
     memory_writeback(values, move, operands, read);
-    if (move.force_long) { observe_memory_alignment(values, operands); }
   }
+  if (move.force_long) { observe_memory_alignment(values, operands); }
   if (move.addressing == MemoryAddressing::postmodified) {
     postmodify_memory(values, move, builder_.CreateOr(operands.selected[0], operands.selected[1]));
   }

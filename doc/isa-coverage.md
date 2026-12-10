@@ -645,6 +645,8 @@ The indexed FLAGS transfer can share an instruction with supported compute.
 The fixtures check that an ADD which clears AZ still performs the load under
 the old PEx predicate, while a PEy-only ADD advances the DAG and leaves FLAGS
 unchanged. They cover Classic, full-width VISA and snapshot replay.
+The same Type 3a fixtures exercise the forced-long normal-word override.
+PEx selects the two-word access and the explicit word supplies FLAGS.
 Type 18a SET, CLR and TGL also write MODE1.IRPTEN and MODE1.NESTM. The
 register readback changes at retirement. Interrupt admission sees the new
 mode after one additional processor clock. The Decode hold applies to the
@@ -1085,6 +1087,10 @@ fixtures check all four predicate pairs, including a PEy-only update at an
 unmapped address. The parallel ADD fixtures check that each compute lane uses
 the issuing predicate and register bank while the next instructions receive
 the normal MODE1 transition. The fixtures also verify snapshot replay.
+Forced-long Type 3a fixtures use an odd normal-word address with alignment
+monitoring enabled. They check the explicit word, alignment sticky bit and
+IICDI latch on a taken PEx transfer. A PEy-only update skips the access and
+its alignment effects. See Programming Reference 2.4, pages 6-8 and 7-25.
 Classic and VISA Type 15a and compact Type 15b apply an immediate
 offset without writing back the index. VISA fixtures enter from Classic and
 check the parcel advance. The installed fixtures check the access space,
