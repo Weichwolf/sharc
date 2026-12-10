@@ -278,6 +278,12 @@ further processor clock before it affects primary interrupt eligibility or
 latching (PRM 2.4, Tables A-11 and A-12). Installed-image tests cover consecutive
 writes, unrelated interrupt sources, cycle and instruction budgets, snapshot
 replay, and in-service latch suppression in both numerical modes.
+Classic Type 5a and compact VISA Type 5b moves from data registers to IMASK
+or IRPTL use the same effect clock. PEx selects the shared write. The
+installed fixtures check that a PEy-only predicate leaves an older pending
+effect in order, preserve reserved bits and verify snapshot replay in both
+numeric modes. Parallel compute with an interrupt-control register move and
+memory loads of IMASK and IRPTL remain open.
 
 Standalone classic Type 20a FLUSH CACHE invalidates the tracked cache after
 one processor clock from internal RAM or two from external memory. The
