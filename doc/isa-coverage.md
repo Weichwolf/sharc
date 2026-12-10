@@ -615,12 +615,15 @@ IMASK, IMASKP and LIRPTL. With SIMD on, unpaired sources supply the same word
 to both BTF evaluations. ASTAT and STKY supply their named and complementary
 words independently. Fixtures check complete state after each test, including
 when ASTAT supplies the old BTF. See [the simulator probes](numeric-reference.md#control-register-bit-tests).
-FLAGS accepts Type 18a SET and CLR for output selections and output levels,
-and TGL for output selections. Even readback bits are the owner's external
-samples. The output latch is independent and writes change effective drives
-one processor clock after retirement. A level write to an input faults before
-retirement. A single operation that selects both the direction and level of
-the same pin is invalid. Level toggle feedback timing remains open.
+FLAGS accepts Type 18a SET, CLR and TGL for output selections and output
+levels. Even readback bits are the owner's external samples. A level toggle
+inverts the sampled pin. Output-select changes update the direction latch.
+The output latch changes the effective drive one processor clock after retirement.
+The installed Classic and full-width VISA fixture supplies feedback after four
+wait states, as described on pages 4-90 and 4-91 of Programming Reference 2.4.
+It checks distinct latch and sample values, unselected pins and snapshot
+replay. A level write to an input faults before retirement. A single operation
+that selects both the direction and level of the same pin is invalid.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.

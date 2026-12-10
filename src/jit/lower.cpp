@@ -1196,12 +1196,6 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
              FaultReason::invalid_encoding,
              "FLAGS direction and level write to the same pin");
     }
-    if (operation == SystemBitOperation::toggle && levels != 0) {
-      reject(op,
-             identity,
-             FaultReason::unsupported_instruction,
-             "FLAGS level toggle timing is not lowered");
-    }
     return;
   }
   if (!user_status(reg) && !lane_status_register(reg) &&
@@ -2839,7 +2833,15 @@ void Lowering::write_flag_bits(const Values &values,
   const auto operation = system_bit_operation(op);
   store(change_system_bits(flags, builder_.getInt32(directions), operation), flags_slot);
   if (levels != 0) {
-    store(change_system_bits(latches, builder_.getInt32(levels), operation), flag_latch_slot);
+    auto *mask = builder_.getInt32(levels);
+    auto *source = latches;
+    if (operation == SystemBitOperation::toggle) {
+      // FLAG readback supplies pin feedback, including for configured outputs.
+      auto *feedback = builder_.CreateAnd(flags, mask);
+      auto *untouched = builder_.CreateAnd(latches, builder_.getInt32(~levels));
+      source = builder_.CreateOr(untouched, feedback);
+    }
+    store(change_system_bits(source, mask, operation), flag_latch_slot);
   }
 }
 
