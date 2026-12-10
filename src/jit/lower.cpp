@@ -963,8 +963,9 @@ unsigned branch_modifier(const Instruction &op) {
 }
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
-  if (flag_condition(branch_condition(instruction)) &&
-      instruction.type != conditional_compute_type && instruction.type != register_move_type) {
+  const auto type = instruction.type;
+  if (flag_condition(branch_condition(instruction)) && type != conditional_compute_type &&
+      type != register_move_type && type != register_offset_memory_type) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,

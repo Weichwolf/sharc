@@ -825,8 +825,15 @@ void forced_store_io(sharc::ExecutionMode mode) {
         "forced long callback refusal lost ordered same-PE payloads or precise progress");
 }
 
-void predicated_store_io(sharc::ExecutionMode mode, unsigned mask) {
-  constexpr std::uint64_t store = 0x52c082001612; // IF EQ R6=R1+R2, DM(I1,M3)=R4.
+enum class StorePredicate : std::uint8_t { equal, flag0 };
+
+void predicated_store_io(sharc::ExecutionMode mode,
+                         unsigned mask,
+                         StorePredicate predicate = StorePredicate::equal) {
+  constexpr std::uint64_t eq_store = 0x52c082001612;   // IF EQ R6=R1+R2, DM(I1,M3)=R4.
+  constexpr std::uint64_t flag_store = 0x52d282001612; // Same operations with IF FLAG0_IN.
+  const bool samples_flag = predicate == StorePredicate::flag0;
+  const auto store = samples_flag ? flag_store : eq_store;
   constexpr std::array<std::uint64_t, 2> payload{0x12345678, 0xaabbccdd};
   constexpr unsigned both = 3;
   constexpr unsigned postmodify = 2;
@@ -846,9 +853,14 @@ void predicated_store_io(sharc::ExecutionMode mode, unsigned mask) {
   before.mode1 = simd_bit;
   before.dag[0][1].index = ram_address;
   before.dag[0][3].modifier = postmodify;
+  if (samples_flag) {
+    constexpr std::uint32_t direction = 2;
+    before.flags = direction | static_cast<std::uint32_t>(mask == both);
+    before.flag_latches = static_cast<std::uint32_t>(mask == 0);
+  }
   for (unsigned lane = 0; lane < before.pe.size(); ++lane) {
     auto &pe = before.pe[lane];
-    pe.astat = (mask >> lane) & 1;
+    pe.astat = ((mask >> lane) & 1U) ^ static_cast<std::uint32_t>(samples_flag);
     pe.data[0][1] = 1U << word_shift;
     pe.data[0][2] = 2U << word_shift;
     pe.data[0][4] = (payload[lane] << word_shift) | 1;
@@ -1868,6 +1880,8 @@ int main() {
       immediate_store_io(mode);
       forced_store_io(mode);
       for (unsigned mask = 0; mask < 4; ++mask) { predicated_store_io(mode, mask); }
+      predicated_store_io(mode, 0, StorePredicate::flag0);
+      predicated_store_io(mode, 3, StorePredicate::flag0);
       predicated_fifo_refusal(mode);
       predicated_modifier_interlock(mode);
       predicated_forced_pair(mode);

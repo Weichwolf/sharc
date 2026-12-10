@@ -633,7 +633,11 @@ compact Type 5b register transfers use the same predicate for both lanes.
 The installed fixture checks a parallel ADD using the old operand, moved
 40-bit words, suppressed effects and the mixed-width VISA PC. See
 Programming Reference 2.4, pages 4-93 through 4-97 and 9-22 through 9-24.
-Flag-dependent flow and memory timing remain open.
+Classic and full-width VISA Type 3a and compact Type 3b use the owner pin
+sample for register-offset memory transfers. The installed fixtures check
+positive and complemented predicates, suppressed accesses and DAG updates,
+old store operands with parallel ADD, and ordered SIMD callback refusal.
+Flag-dependent control flow and other memory forms remain open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.
