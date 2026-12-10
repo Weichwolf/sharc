@@ -3815,6 +3815,48 @@ void visa_indexed_memory() {
   }
 }
 
+void immediate_offset_same_dag_modifier() {
+  constexpr std::uint32_t visa = 0x1204c0;
+  constexpr std::uint32_t data = 0x90900;
+  constexpr unsigned storage = 11;
+  constexpr auto simd = 1U << 21;
+  constexpr auto old_modifier = 0x777;
+  constexpr auto expected_modifier = 0x33;
+  constexpr auto untouched_neighbor = 0x199;
+  constexpr std::array<std::uint32_t, 4> initial_memory{0x11, 0x22, expected_modifier, 0x44};
+  constexpr std::uint64_t isa_load = 0xa22400000002;                        // M4 = DM(2,I1).
+  constexpr std::array<std::uint16_t, 3> visa_load{0xa224, 0xffff, 0xfffe}; // M4 = DM(-2,I1).
+  fixture::Program program(std::array{isa_load});
+  program.code.variants.front().entries.push_back(visa);
+  add_visa_code(program, visa, visa_load);
+  auto ram = initial_memory;
+  program.code.variants.front().layout.regions.push_back(
+      fixture::normal_region(data, ram.size(), storage));
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = sharc::Core::compile(
+        program.code, {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}});
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      for (const auto mode1 : {0U, simd}) {
+        sharc::Core core(program.memory(storage, std::as_writable_bytes(std::span(ram))), mode);
+        const bool classic = set == sharc::InstructionSet::isa;
+        const auto entry = classic ? fixture::code_address : visa;
+        core.reset(entry, set);
+        auto registers = core.registers();
+        registers.mode1 = mode1;
+        registers.dag[0][1].index = classic ? data : data + 4;
+        registers.dag[0][4].modifier = old_modifier;
+        registers.dag[0][5].modifier = untouched_neighbor;
+        fixture::install(core, native, registers);
+        registers.dag[0][4].modifier = expected_modifier;
+        check(fixture::completed(core.run(1), 1, 1) &&
+                  core.registers().pc == entry + (classic ? 1U : 3U) &&
+                  core.registers().dag == registers.dag,
+              "Type 15a same-DAG modifier load lost the explicit word or changed the index");
+      }
+    }
+  }
+}
+
 void visa_compact_register_memory(
     RegisterMemoryPredicate predicate = RegisterMemoryPredicate::equal) {
   constexpr std::uint32_t visa = 0x120510;
@@ -5482,6 +5524,7 @@ int main() {
     visa_register_offset_memory(RegisterMemoryPredicate::flag_set);
     visa_parallel_memory_packets();
     visa_indexed_memory();
+    immediate_offset_same_dag_modifier();
     visa_compact_register_memory();
     visa_compact_register_memory(RegisterMemoryPredicate::flag_clear);
     visa_short_dm_transfer();

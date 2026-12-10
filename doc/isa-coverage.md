@@ -90,7 +90,14 @@ postmodified PM write at two-parcel boundaries. Type 15a and two-parcel Type
 15b share indexed UREG transfers without index writeback. Type 15b uses the
 signed `imm7visa` range documented for the legacy form in the SHARC+ reference.
 Installed fixtures check both signed bounds, normal SIMD reads, a forced long
-pair, a full-width offset and exact same-DAG refusal. Type 17b extends
+pair, a full-width offset and exact same-DAG refusal for Type 15b.
+The full-width Type 15a DM read with an immediate offset also admits a
+modifier destination in the address DAG when no explicit `(LW)` is selected.
+This is a compatibility assumption for a form observed in an ADSP-21489
+consumer. Programming Reference 2.4, pp. 9-56–57, restricts same-DAG operands.
+The installed Classic and VISA fixtures check signed offsets, retained indexes
+and a single modifier write in SISD and SIMD. Silicon behavior is unverified.
+Type 17b extends
 its signed 16-bit immediate to the 32-bit register input, following the
 legacy `imm16visa` range in the SHARC+ programming
 reference. The compact register fixture verifies two-parcel PC advances,
