@@ -165,6 +165,12 @@ the shared write and the explicit old R or S bank supplies the value. A false
 predicate preserves the earlier MODE1 effect and introduces no Decode hold.
 Installed Classic and compact VISA fixtures check divergent SIMD predicates,
 old data banks, the successor's selected bank, and snapshot replay.
+Full-width Type 5a also accepts parallel fixed ALU operations with the MODE1
+transfer. Both operations use the old operands, predicates and arithmetic
+context. Installed Classic and VISA fixtures pair ADD with an aliased source
+register, check divergent SIMD predicates, and compare the Decode hold and
+snapshot replay. A preceding SIMD change still refuses a mode-dependent
+compound successor before either operation retires.
 Type 14a loads use the same timed effect in ISA and VISA. Other data-mode
 changes require a declared mode-independent successor outside live loops and delay
 slots. A native grant retires the write, preserves the pending effect and
