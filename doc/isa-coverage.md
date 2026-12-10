@@ -296,7 +296,11 @@ also admit MMASK. Register readback updates at retirement. An interrupt that
 pushes the status stack samples the mask after its one-clock effect latency
 (Programming Reference 2.4, section 4-40 and Table A-11). Installed fixtures
 check entry before and after that clock, pending-mask snapshot replay, and
-MODE1 restoration on RTI. Memory loads of MMASK and explicit PUSH STS remain open.
+MODE1 restoration on RTI. Classic and VISA Type 14a, Type 15a/15b and
+Type 3a/3b memory transfers use the same shared register. Internal data has
+one effect clock and external data has two (Table A-11). The fixtures cover
+Classic and compact VISA addressing, PEx selection, fault ordering, postmodification,
+overlapping effect deadlines and snapshot replay. Explicit PUSH STS remains open.
 
 Standalone classic Type 20a FLUSH CACHE invalidates the tracked cache after
 one processor clock from internal RAM or two from external memory. The

@@ -1084,28 +1084,6 @@ void cache_rejects_program_follower() {
         "a PM follower retired or changed the flush before the refused access");
 }
 
-void add_visa_code(fixture::Program &program,
-                   std::uint32_t address,
-                   std::span<const std::uint16_t> words) {
-  auto &variant = program.code.variants.front();
-  variant.spans.push_back({.address = address,
-                           .instruction_set = sharc::InstructionSet::visa,
-                           .parcels = {words.begin(), words.end()}});
-  variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
-                                    .view = sharc::MemoryView::short_instruction,
-                                    .first = address,
-                                    .count = words.size(),
-                                    .storage_id = fixture::Program::storage_id,
-                                    .byte_offset = program.bytes.size(),
-                                    .byte_stride = sizeof(std::uint16_t),
-                                    .writable = false,
-                                    .initialized = true});
-  for (const auto word : words) {
-    program.bytes.push_back(static_cast<std::byte>(word));
-    program.bytes.push_back(static_cast<std::byte>(word >> 8));
-  }
-}
-
 constexpr auto parallel_return_entry = fixture::code_address;
 constexpr auto parallel_return_target = parallel_return_entry + 4;
 constexpr unsigned parallel_return_simd = 1U << 21;

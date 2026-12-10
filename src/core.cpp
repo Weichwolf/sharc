@@ -437,6 +437,19 @@ struct RegisterEffect {
   }
 };
 
+struct ModeMaskEffect {
+  RegisterEffect latest, earlier;
+
+  [[nodiscard]] std::uint32_t value(std::uint64_t cycle, std::uint32_t current) const noexcept {
+    return earlier.value(cycle, latest.value(cycle, current));
+  }
+
+  void clear_if(bool replaced) noexcept {
+    latest.clear_if(replaced);
+    earlier.clear_if(replaced);
+  }
+};
+
 struct CacheControl {
   std::uint64_t invalidate_at{};
   std::uint8_t forbid_program_access{};
@@ -523,8 +536,10 @@ struct Core::Impl {
     pointers[detail::flag_effect_slot] = &flag_effect.deadline;
     pointers[detail::previous_interrupt_mode_slot] = &interrupt_mode_effect.previous;
     pointers[detail::interrupt_mode_effect_slot] = &interrupt_mode_effect.deadline;
-    pointers[detail::previous_mode_mask_slot] = &mode_mask_effect.previous;
-    pointers[detail::mode_mask_effect_slot] = &mode_mask_effect.deadline;
+    pointers[detail::previous_mode_mask_slot] = &mode_mask_effect.latest.previous;
+    pointers[detail::mode_mask_effect_slot] = &mode_mask_effect.latest.deadline;
+    pointers[detail::earlier_mode_mask_slot] = &mode_mask_effect.earlier.previous;
+    pointers[detail::earlier_mode_mask_effect_slot] = &mode_mask_effect.earlier.deadline;
     pointers[detail::lirptl_mask_effect_slot] = &lirptl_mask_effect;
     pointers[detail::cache_follower_slot] = &cache.forbid_program_access;
     pointers[detail::timer_period_slot] = &state.registers.tperiod;
@@ -872,7 +887,7 @@ struct Core::Impl {
   std::uint64_t delayed_target{}; // Latched PC, next slot and optional loop fetch address.
   LoopPipeline loops;
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
-  RegisterEffect mode_mask_effect;
+  ModeMaskEffect mode_mask_effect;
   std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
   std::shared_ptr<const NativeImage::Impl> installed;
@@ -896,7 +911,7 @@ struct Snapshot::Impl {
   std::uint64_t delayed_target{};
   LoopPipeline loops;
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
-  RegisterEffect mode_mask_effect;
+  ModeMaskEffect mode_mask_effect;
   std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
   std::vector<InterruptFrame> interrupt_frames;
