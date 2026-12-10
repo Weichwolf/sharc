@@ -973,11 +973,10 @@ unsigned branch_modifier(const Instruction &op) {
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
   const auto type = instruction.type;
-  const bool flag_jump = type == direct_branch_type && jump_instruction(instruction) &&
-                         !delayed(instruction) && !loop_abort(instruction);
+  const bool flag_transfer = type == direct_branch_type && !loop_abort(instruction);
   if (flag_condition(branch_condition(instruction)) && type != conditional_compute_type &&
       type != register_move_type && type != register_modify_type && type != immediate_shift_type &&
-      !conditional_memory(instruction) && !flag_jump) {
+      !conditional_memory(instruction) && !flag_transfer) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
@@ -1314,7 +1313,7 @@ bool visa_classic_lowering(const Instruction &op) {
   if (op.type == return_branch_type) { return !delayed(op) || !interrupt_return(op); }
   if (op.type == counted_loop_type) { return true; }
   return (op.type == direct_branch_type && !loop_abort(op) &&
-          (!delayed(op) || call_branch_instruction(op))) ||
+          (!delayed(op) || call_branch_instruction(op) || flag_condition(branch_condition(op)))) ||
          (op.type == computed_branch_type && call_branch_instruction(op) && !delayed(op) &&
           op.compute.kind == ComputeKind::none) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
