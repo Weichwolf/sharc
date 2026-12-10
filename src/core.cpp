@@ -523,6 +523,8 @@ struct Core::Impl {
     pointers[detail::flag_effect_slot] = &flag_effect.deadline;
     pointers[detail::previous_interrupt_mode_slot] = &interrupt_mode_effect.previous;
     pointers[detail::interrupt_mode_effect_slot] = &interrupt_mode_effect.deadline;
+    pointers[detail::previous_mode_mask_slot] = &mode_mask_effect.previous;
+    pointers[detail::mode_mask_effect_slot] = &mode_mask_effect.deadline;
     pointers[detail::lirptl_mask_effect_slot] = &lirptl_mask_effect;
     pointers[detail::cache_follower_slot] = &cache.forbid_program_access;
     pointers[detail::timer_period_slot] = &state.registers.tperiod;
@@ -559,6 +561,21 @@ struct Core::Impl {
     astat_effect = 0;
     delayed_target = 0;
     loops = {};
+  }
+
+  void replace_registers(const Registers &registers) {
+    const auto &old = state.registers;
+    const bool new_entry = registers.pc != old.pc;
+    if (new_entry) { clear_continuation(); }
+    interrupt_mask_effect.clear_if(new_entry || registers.imask != old.imask);
+    interrupt_latch_effect.clear_if(new_entry || registers.irptl != old.irptl);
+    flag_effect.clear_if(new_entry || flag_drivers(registers) != flag_drivers(old));
+    interrupt_mode_effect.clear_if(new_entry || registers.mode1 != old.mode1);
+    mode_mask_effect.clear_if(new_entry || registers.mmask != old.mmask);
+    if (new_entry || ((registers.lirptl ^ old.lirptl) & detail::lirptl_enable_mask) != 0) {
+      lirptl_mask_effect = 0;
+    }
+    state.registers = registers;
   }
 
   RunResult fail(FaultReason reason, std::string detail) {
@@ -855,6 +872,7 @@ struct Core::Impl {
   std::uint64_t delayed_target{}; // Latched PC, next slot and optional loop fetch address.
   LoopPipeline loops;
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
+  RegisterEffect mode_mask_effect;
   std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
   std::shared_ptr<const NativeImage::Impl> installed;
@@ -878,6 +896,7 @@ struct Snapshot::Impl {
   std::uint64_t delayed_target{};
   LoopPipeline loops;
   RegisterEffect interrupt_mask_effect, interrupt_latch_effect, flag_effect, interrupt_mode_effect;
+  RegisterEffect mode_mask_effect;
   std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
   std::vector<InterruptFrame> interrupt_frames;
@@ -1230,7 +1249,8 @@ void Core::interrupt(const InterruptRequest &request) {
     registers.status_stack[registers.status_depth++] = {.mode1 = registers.mode1,
                                                         .astat_x = registers.pe[0].astat,
                                                         .astat_y = registers.pe[1].astat};
-    registers.mode1 &= ~registers.mmask;
+    const auto mask = impl_->mode_mask_effect.value(state.progress.base_cycles, registers.mmask);
+    registers.mode1 &= ~mask;
     registers.pe[0].stky &= ~status_stack_empty;
   }
   interrupt_line(request.source).set_service(registers, true);
@@ -1279,6 +1299,7 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   impl_->interrupt_latch_effect = {};
   impl_->flag_effect = {};
   impl_->interrupt_mode_effect = {};
+  impl_->mode_mask_effect = {};
   impl_->lirptl_mask_effect = 0;
   impl_->cache = {};
 
@@ -1341,17 +1362,7 @@ void Core::set_registers(const Registers &registers) {
       throw std::invalid_argument("PC stack entry exceeds 26 bits");
     }
   }
-  const auto &old = impl_->state.registers;
-  const bool new_entry = registers.pc != old.pc;
-  if (new_entry) { impl_->clear_continuation(); }
-  impl_->interrupt_mask_effect.clear_if(new_entry || registers.imask != old.imask);
-  impl_->interrupt_latch_effect.clear_if(new_entry || registers.irptl != old.irptl);
-  impl_->flag_effect.clear_if(new_entry || flag_drivers(registers) != flag_drivers(old));
-  impl_->interrupt_mode_effect.clear_if(new_entry || registers.mode1 != old.mode1);
-  if (new_entry || ((registers.lirptl ^ old.lirptl) & detail::lirptl_enable_mask) != 0) {
-    impl_->lirptl_mask_effect = 0;
-  }
-  impl_->state.registers = registers;
+  impl_->replace_registers(registers);
 }
 
 const State &Core::state() const noexcept {
@@ -1383,6 +1394,7 @@ Snapshot Core::save() const {
                      .interrupt_latch_effect = impl_->interrupt_latch_effect,
                      .flag_effect = impl_->flag_effect,
                      .interrupt_mode_effect = impl_->interrupt_mode_effect,
+                     .mode_mask_effect = impl_->mode_mask_effect,
                      .lirptl_mask_effect = impl_->lirptl_mask_effect,
                      .cache = impl_->cache,
                      .interrupt_frames = impl_->interrupt_frames});
@@ -1407,6 +1419,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->interrupt_latch_effect = restored.interrupt_latch_effect;
   impl_->flag_effect = restored.flag_effect;
   impl_->interrupt_mode_effect = restored.interrupt_mode_effect;
+  impl_->mode_mask_effect = restored.mode_mask_effect;
   impl_->lirptl_mask_effect = restored.lirptl_mask_effect;
   impl_->cache = restored.cache;
   impl_->interrupt_frames = std::move(restored.interrupt_frames);

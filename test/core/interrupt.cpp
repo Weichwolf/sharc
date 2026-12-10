@@ -80,6 +80,58 @@ void irq_mode_bit_write(sharc::ExecutionMode mode) {
         "unchanged MODE1 write skipped its Decode hold");
 }
 
+void check_mode_mask_entry(sharc::Core &core, std::uint32_t mask) {
+  core.latch_interrupt(irq2.source);
+  const auto before = core.registers();
+  core.interrupt(irq2);
+  const auto handler = core.registers();
+  check(handler.mode1 == (before.mode1 & ~mask) && handler.mmask == before.mmask &&
+            handler.status_depth == 1 && handler.status_stack.front().mode1 == before.mode1,
+        "interrupt entry did not apply the effective MMASK to the saved MODE1");
+  const auto result = core.run(1);
+  check(!result.has_fault && result.progress.instructions == 1 &&
+            core.registers().pc == before.pc && core.registers().mode1 == before.mode1,
+        "interrupt return did not restore the interrupted MODE1");
+}
+
+void check_mode_mask_write(sharc::Core &core, std::uint32_t visible, std::uint32_t previous) {
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().mmask == visible,
+        "MMASK write did not publish immediate readback");
+  const auto pending = core.save();
+  check_mode_mask_entry(core, previous);
+  core.restore(pending);
+  check(fixture::completed(core.run(1), 1, 1), "MMASK follower did not retire");
+  check_mode_mask_entry(core, visible);
+}
+
+void irq_mode_mask_write(sharc::ExecutionMode mode) {
+  constexpr unsigned mmask = 0x73;
+  constexpr unsigned word_shift = 8;
+  constexpr auto saturation = 1U << 13;
+  constexpr auto masked_modes = simd | saturation;
+  constexpr std::uint64_t clear = 0x142300000000;     // BIT CLR MMASK.
+  constexpr std::uint64_t move_mask = 0x700139800000; // IF EQ MMASK = R2.
+  constexpr std::uint64_t nop = 0;
+  const std::array main{
+      fixture::immediate(mmask, saturation), nop, clear | saturation, nop, move_mask, nop, idle};
+  fixture::Program program(main);
+  program.add_span(irq2.vector, std::array{rti});
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable | masked_modes;
+  registers.imask |= irq2_mask;
+  registers.pe[0].astat = 1;
+  registers.pe[0].data[0][2] = masked_modes << word_shift;
+  core.set_registers(registers);
+  check_mode_mask_write(core, saturation, simd);
+  check_mode_mask_write(core, 0, saturation);
+  check_mode_mask_write(core, masked_modes, 0);
+}
+
 void lirptl_mask_write(sharc::ExecutionMode mode) {
   constexpr std::uint64_t set = 0x140d00000000 | p6_enable;
   constexpr std::uint64_t clear = 0x142d00000000 | p6_enable;
@@ -884,6 +936,7 @@ int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
       irq_mode_bit_write(mode);
+      irq_mode_mask_write(mode);
       irq_control_bits(mode);
       irq_mask_write(mode);
       lirptl_mask_write(mode);
