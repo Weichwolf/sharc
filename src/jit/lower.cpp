@@ -973,7 +973,12 @@ unsigned branch_modifier(const Instruction &op) {
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
   const auto type = instruction.type;
-  const bool flag_transfer = type == direct_branch_type && !loop_abort(instruction);
+  const bool plain_return = type == return_branch_type && !interrupt_return(instruction) &&
+                            !return_reenters_loop(instruction);
+  const bool sequencer_only =
+      type == direct_branch_type || ((type == computed_branch_type || plain_return) &&
+                                     instruction.compute.kind == ComputeKind::none);
+  const bool flag_transfer = sequencer_only && !loop_abort(instruction);
   if (flag_condition(branch_condition(instruction)) && type != conditional_compute_type &&
       type != register_move_type && type != register_modify_type && type != immediate_shift_type &&
       !conditional_memory(instruction) && !flag_transfer) {

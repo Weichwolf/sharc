@@ -664,8 +664,14 @@ operations and FLAGS writes, distinct pin and latch values, the tagged
 return address and snapshot replay. The Classic and mixed-width VISA delayed
 fixtures change the pin after issue and verify both slot boundaries and the
 saved continuation. VISA also checks compact RTS with a restored snapshot.
-Indirect branches, predicated returns, loop-abort jumps and hardware DO/UNTIL
-using pin predicates remain open.
+Classic Type 9a and two-parcel VISA Type 9b also sample FLAG predicates when
+the branch has no parallel compute. The fixtures check the signed index
+modifier, unchanged DAG state, both branch decisions, two VISA caller slots
+and the tagged continuation. Plain Classic Type 11a and compact Type 11b RTS
+sample the same pin. Their installed fixtures check the saved call frame,
+untaken fallthrough and snapshot replay in SISD and SIMD. Pin-predicated RTI,
+RTS with loop reentry, parallel compute with a pin-predicated branch,
+loop-abort jumps and hardware DO/UNTIL remain open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.
