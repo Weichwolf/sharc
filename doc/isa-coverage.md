@@ -660,6 +660,9 @@ the write, and pin levels can change on outputs whose direction is unchanged.
 A direction change preserves the output latch and is refused if the operand
 also changes that pin's level. Installed fixtures check the pending effect,
 a false VISA predicate, a direction change, and a conflicting operand.
+Full-width Type 5a also accepts a fixed ALU operation with a FLAGS transfer.
+The Classic and VISA fixtures check the aliased old source, the pre-compute
+PEx predicate, independent SIMD compute, driver timing and snapshot replay.
 Classic and full-width VISA Type 17a and compact Type 17b use the same
 timed FLAGS write. Installed fixtures check mixed-width PC advance,
 unchanged input samples, effective driver order, refusal and snapshot replay.
