@@ -637,7 +637,11 @@ Classic and full-width VISA Type 3a and compact Type 3b use the owner pin
 sample for register-offset memory transfers. The installed fixtures check
 positive and complemented predicates, suppressed accesses and DAG updates,
 old store operands with parallel ADD, and ordered SIMD callback refusal.
-Flag-dependent control flow and other memory forms remain open.
+Type 4a/b immediate-offset transfers, Type 6a immediate shifts with or without
+a parallel memory transfer, and Type 7a/b register `MODIFY` also use the
+sample. Classic and VISA fixtures exercise enabled and suppressed execution,
+both SIMD lanes, shared DAG updates, and compact instruction widths.
+Flag-dependent control flow remains open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.

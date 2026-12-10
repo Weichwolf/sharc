@@ -2957,7 +2957,98 @@ void visa_immediate_shift_memory() {
   }
 }
 
-void visa_immediate_offset_memory() {
+enum class RegisterMemoryPredicate : std::uint8_t { equal, flag_set, flag_clear };
+
+void set_memory_predicate(sharc::Registers &registers,
+                          RegisterMemoryPredicate predicate,
+                          bool selected) {
+  const bool uses_astat = predicate == RegisterMemoryPredicate::equal;
+  registers.pe[0].astat = static_cast<std::uint32_t>(uses_astat ? selected : !selected);
+  if (uses_astat) { return; }
+  constexpr std::uint32_t flag1 = 1U << 2;
+  const bool high = (predicate == RegisterMemoryPredicate::flag_set) == selected;
+  registers.flags = (flag1 << 1) | (high ? flag1 : 0);
+  registers.flag_latches = high ? 0 : flag1;
+}
+
+constexpr std::uint32_t flag_fixture_simd = 1U << 21;
+
+void verify_flag_shift_and_modify(sharc::Core &core,
+                                  const sharc::NativeImage &image,
+                                  sharc::InstructionSet instruction_set,
+                                  bool selected) {
+  constexpr std::uint64_t input = 0x8123456700;
+  constexpr std::uint64_t shifted = 0x2468ace000;
+  constexpr std::uint64_t left = 0x0000000900;
+  constexpr std::uint64_t sum = 0x8123457000;
+  constexpr std::uint32_t dm = 0x90000;
+  constexpr std::uint32_t pm = 0x94000;
+  auto initial = core.registers();
+  initial.mode1 = flag_fixture_simd;
+  set_memory_predicate(initial, RegisterMemoryPredicate::flag_set, selected);
+  initial.pe[1].astat = initial.pe[0].astat;
+  for (auto &pe : initial.pe) {
+    pe.data[0][1] = left;
+    pe.data[0][2] = input;
+  }
+  initial.dag[0][15] = {.index = pm + 5, .length = 8, .base = pm};
+  initial.dag[0][14].modifier = 4;
+  initial.dag[0][1].index = dm;
+  initial.dag[0][0].modifier = static_cast<std::uint32_t>(-1);
+  fixture::install(core, image, initial);
+
+  const bool mixed = instruction_set == sharc::InstructionSet::visa;
+  const auto successor = initial.pc + (mixed ? 6U : 2U);
+  const auto first = core.run(1);
+  const auto second = core.run(1);
+  const auto after = core.registers();
+  check(fixture::completed(first, 1, 1) && fixture::completed(second, 1, 1) &&
+            after.pc == successor && after.dag[0][13].index == (selected ? pm + 1 : 0) &&
+            after.dag[0][15] == initial.dag[0][15],
+        "FLAG1_IN did not select the full-width shift and circular MODIFY");
+  for (const auto &pe : after.pe) {
+    check(pe.data[0][3] == (selected ? shifted : 0) && pe.data[0][4] == (selected ? sum : 0),
+          "FLAG1_IN did not select both lanes of shift and parallel ADD");
+  }
+  if (mixed) {
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == successor + 2 &&
+              core.registers().dag[0][2].index == (selected ? 0 : dm - 1),
+          "NOT FLAG1_IN did not select the compact register MODIFY");
+  }
+}
+
+void flag_shift_and_modify(sharc::InstructionSet instruction_set) {
+  constexpr std::uint32_t visa = 0x120540;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint64_t shift = 0x021400000532; // IF FLAG1_IN R3 = LSHIFT R2 BY 5.
+  constexpr std::uint64_t modify =
+      0x0455f2001412; // IF FLAG1_IN R4 = R1 + R2, I13 = MODIFY(I15,M14).
+  constexpr std::uint64_t compact = 0x0434433f0000; // IF NOT FLAG1_IN I2 = MODIFY(I1,M0).
+  const bool mixed = instruction_set == sharc::InstructionSet::visa;
+  fixture::Program program(mixed ? std::array{nop, nop} : std::array{shift, modify});
+  if (mixed) {
+    sharc::CodeSpan code;
+    fixture::append(code, shift);
+    fixture::append(code, modify);
+    fixture::append(code, compact, fixture::Width::wide_word);
+    add_visa_code(program, visa, code.parcels);
+    program.code.variants.front().entries.push_back(visa);
+  }
+  const auto entry = mixed ? visa : fixture::code_address;
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{flag_fixture_simd}});
+    for (const bool selected : {false, true}) {
+      sharc::Core core(program.memory(), mode);
+      core.reset(entry, instruction_set);
+      verify_flag_shift_and_modify(core, image, instruction_set, selected);
+    }
+  }
+}
+
+void visa_immediate_offset_memory(
+    RegisterMemoryPredicate predicate = RegisterMemoryPredicate::equal) {
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::uint32_t dm = 0x90100;
   constexpr std::uint32_t pm = 0x90200;
@@ -2967,12 +3058,15 @@ void visa_immediate_offset_memory() {
   constexpr std::uint64_t pm_source = 0x7856341200;
   constexpr std::array<std::byte, 8> initial_ram{
       std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
-  constexpr std::array<std::uint16_t, 4> words{
+  constexpr std::array<std::uint16_t, 4> equal_words{
       0x6401,
       0xf23f, // IF EQ R4 = DM(-2,I2).
       0x63fe,
       0x1abf // PM(I9,3) = R5.
   };
+  constexpr std::uint16_t flag_load = 0x6435; // IF NOT FLAG1_IN R4 = DM(-2,I2).
+  auto words = equal_words;
+  if (predicate == RegisterMemoryPredicate::flag_clear) { words.front() = flag_load; }
   fixture::Program program(std::array{jump | visa});
   add_visa_code(program, visa, words);
   auto &regions = program.code.variants.front().layout.regions;
@@ -2992,7 +3086,7 @@ void visa_immediate_offset_memory() {
       const auto index = dm + (selected ? 2U : 3U);
       registers.dag[0][2].index = index;
       registers.dag[0][9].index = pm;
-      registers.pe[0].astat = static_cast<std::uint32_t>(selected);
+      set_memory_predicate(registers, predicate, selected);
       registers.pe[0].data[0][5] = pm_source;
       core.set_registers(registers);
       check(fixture::completed(core.run(1), 1, 4), "failed to enter VISA Type 4b fixture");
@@ -3200,20 +3294,6 @@ void visa_immediate_stores() {
               after.dag[0][pm_index].index == pm + pm_stride,
           "VISA Type 16 lost immediate data, SIMD order or DAG update");
   }
-}
-
-enum class RegisterMemoryPredicate : std::uint8_t { equal, flag_set, flag_clear };
-
-void set_memory_predicate(sharc::Registers &registers,
-                          RegisterMemoryPredicate predicate,
-                          bool selected) {
-  const bool uses_astat = predicate == RegisterMemoryPredicate::equal;
-  registers.pe[0].astat = static_cast<std::uint32_t>(uses_astat ? selected : !selected);
-  if (uses_astat) { return; }
-  constexpr std::uint32_t flag1 = 1U << 2;
-  const bool high = (predicate == RegisterMemoryPredicate::flag_set) == selected;
-  registers.flags = (flag1 << 1) | (high ? flag1 : 0);
-  registers.flag_latches = high ? 0 : flag1;
 }
 
 void visa_register_offset_memory(
@@ -4816,7 +4896,10 @@ int main() {
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_shift_memory();
+    flag_shift_and_modify(sharc::InstructionSet::isa);
+    flag_shift_and_modify(sharc::InstructionSet::visa);
     visa_immediate_offset_memory();
+    visa_immediate_offset_memory(RegisterMemoryPredicate::flag_clear);
     visa_idle_boundaries();
     cjump_boundaries(false);
     cjump_boundaries(true);
