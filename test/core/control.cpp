@@ -757,11 +757,6 @@ void flag_driver_latency() {
                        "simultaneous FLAGS direction and level write was admitted");
   check(simultaneous.reason == sharc::FaultReason::invalid_encoding,
         "simultaneous FLAGS direction and level write lost its encoding refusal");
-  const auto level_toggle =
-      fixture::refusal(fixture::image(sharc::InstructionSet::isa, toggle | flag0_level),
-                       "unqualified FLAGS level toggle was admitted");
-  check(level_toggle.reason == sharc::FaultReason::unsupported_instruction,
-        "legal FLAGS level toggle was misclassified");
 }
 
 void delayed_call_in_four_word_do() {
@@ -2560,6 +2555,77 @@ void memory_load_with_compute(bool force_long) {
   }
 }
 
+}
+
+void flag_toggle_feedback() {
+  constexpr std::uint32_t visa = 0x130680;
+  constexpr std::uint32_t low_pin = 1U;
+  constexpr std::uint32_t high_pin = 1U << 30;
+  constexpr std::uint32_t retained_pin = 1U << 10;
+  constexpr std::uint32_t input_sample = 1U << 4;
+  constexpr auto directions = (low_pin | high_pin | retained_pin) << 1;
+  constexpr std::uint64_t toggle = 0x144500000000 | low_pin | high_pin;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::array words{toggle, nop, nop, nop, nop, toggle, nop};
+  fixture::Program program(words);
+  sharc::CodeSpan body;
+  for (const auto word : words) {
+    if (word == nop) {
+      fixture::append(body, compact_nop, fixture::Width::short_word);
+    } else {
+      fixture::append(body, word);
+    }
+  }
+  add_visa_code(program, visa, body.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  for (const auto arithmetic : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, arithmetic);
+    for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      sharc::Core core(program.memory(), arithmetic);
+      (void)core.install(native, fixture::Program::variant_id);
+      const auto entry = isa == sharc::InstructionSet::visa ? visa : fixture::code_address;
+      core.reset(entry, isa);
+      auto initial = core.registers();
+      initial.flags = directions | high_pin | input_sample;
+      initial.flag_latches = retained_pin;
+      core.set_registers(initial);
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().flags == initial.flags &&
+                core.registers().flag_latches == (retained_pin | low_pin) &&
+                core.flag_outputs() == (directions | retained_pin),
+            "FLAGS toggle used the latch instead of the sampled pin or changed its driver early");
+      const auto pending = core.save();
+      const auto apply_feedback = [&] {
+        check(fixture::completed(core.run(4), 4, 4) &&
+                  core.flag_outputs() == (directions | retained_pin | low_pin),
+              "Toggled FLAGS drive missed its effective boundary");
+        auto feedback = core.registers();
+        feedback.flags = directions | low_pin | input_sample;
+        core.set_registers(feedback);
+      };
+      apply_feedback();
+      check(fixture::completed(core.run(1), 1, 1) &&
+                core.registers().flag_latches == (retained_pin | high_pin) &&
+                core.flag_outputs() == (directions | retained_pin | low_pin),
+            "Second FLAGS toggle lost owner feedback or changed its driver early");
+      check(fixture::completed(core.run(1), 1, 1) &&
+                core.flag_outputs() == (directions | retained_pin | high_pin),
+            "Second FLAGS toggle failed to publish the new latch");
+      const auto final = core.state();
+      core.restore(pending);
+      apply_feedback();
+      check(fixture::completed(core.run(2), 2, 2) && core.state() == final,
+            "FLAGS toggle changed the sampled or effective state on replay");
+      core.reset(entry, isa);
+      initial.flags &= ~(low_pin << 1);
+      core.set_registers(initial);
+      const auto stopped = core.run(1);
+      check(stopped.has_fault && stopped.fault.reason == sharc::FaultReason::unsupported_feature &&
+                stopped.fault.address == entry && stopped.progress.instructions == 0 &&
+                core.registers().flag_latches == retained_pin,
+            "FLAGS toggle changed outputs when one selected pin was an input");
+    }
+  }
 }
 
 void visa_compact_compute() {
@@ -4514,6 +4580,7 @@ int main() {
     idle_boundaries();
     idle_in_taken_delay_slots();
     flag_driver_latency();
+    flag_toggle_feedback();
     delayed_call_in_four_word_do();
     deferred_arithmetic_do_setup();
     deferred_delay_wake();
