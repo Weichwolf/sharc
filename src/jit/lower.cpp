@@ -535,8 +535,7 @@ bool writes_mode_value(const Instruction &op) {
   if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
   const auto move = register_move(op);
   return !move.swap && move.destination == mode1_ureg &&
-         (user_status(move.source) || data_register(move.source)) &&
-         ((op.word >> condition_shift) & true_condition) == true_condition;
+         (user_status(move.source) || data_register(move.source));
 }
 
 bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
@@ -2752,9 +2751,11 @@ void Lowering::write_mode(const Values &values,
   const auto write_mask = full ? writable_mode_bits : static_cast<std::uint32_t>(op.word);
   auto *previous = load(32, mode_slot);
   auto *updated = updated_mode(values, op, previous, write_mask, memory.word);
-  if (memory.selected != nullptr) {
-    updated = builder_.CreateSelect(memory.selected, updated, previous);
+  auto *selected = memory.selected;
+  if (op.type == register_move_type && branch_condition(op) != true_condition) {
+    selected = scalar_move_condition(values, op);
   }
+  if (selected != nullptr) { updated = builder_.CreateSelect(selected, updated, previous); }
   constexpr auto unsupported =
       writable_mode_bits & ~(supported_mode_data_bits | interrupt_mode_bits);
   if (full) {
@@ -2791,11 +2792,9 @@ void Lowering::write_mode(const Values &values,
     instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
   }
   auto *deadline = control_effect_deadline(values, stall);
-  if (memory.selected != nullptr) {
-    previous =
-        builder_.CreateSelect(memory.selected, previous, load(32, previous_interrupt_mode_slot));
-    deadline =
-        builder_.CreateSelect(memory.selected, deadline, load(64, interrupt_mode_effect_slot));
+  if (selected != nullptr) {
+    previous = builder_.CreateSelect(selected, previous, load(32, previous_interrupt_mode_slot));
+    deadline = builder_.CreateSelect(selected, deadline, load(64, interrupt_mode_effect_slot));
   }
   store(previous, previous_interrupt_mode_slot);
   store(deadline, interrupt_mode_effect_slot);
