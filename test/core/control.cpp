@@ -3202,7 +3202,22 @@ void visa_immediate_stores() {
   }
 }
 
-void visa_register_offset_memory() {
+enum class RegisterMemoryPredicate : std::uint8_t { equal, flag_set, flag_clear };
+
+void set_memory_predicate(sharc::Registers &registers,
+                          RegisterMemoryPredicate predicate,
+                          bool selected) {
+  const bool uses_astat = predicate == RegisterMemoryPredicate::equal;
+  registers.pe[0].astat = static_cast<std::uint32_t>(uses_astat ? selected : !selected);
+  if (uses_astat) { return; }
+  constexpr std::uint32_t flag1 = 1U << 2;
+  const bool high = (predicate == RegisterMemoryPredicate::flag_set) == selected;
+  registers.flags = (flag1 << 1) | (high ? flag1 : 0);
+  registers.flag_latches = high ? 0 : flag1;
+}
+
+void visa_register_offset_memory(
+    RegisterMemoryPredicate predicate = RegisterMemoryPredicate::equal) {
   constexpr std::uint32_t visa = 0x120420;
   constexpr std::uint32_t dm = 0x90300;
   constexpr std::uint32_t storage = 11;
@@ -3210,9 +3225,12 @@ void visa_register_offset_memory() {
   constexpr std::uint64_t source = 0x7856341200;
   constexpr std::uint64_t addend = 0x102030400;
   constexpr std::uint32_t modifier_minus_one = 0xffffffff;
-  constexpr std::array<std::uint16_t, 3> words{
+  constexpr std::array<std::uint16_t, 3> equal_words{
       0x54c0, 0x8100, 0x1223 // IF EQ R2 = R2 + R3, DM(I2,M3) = R2.
   };
+  constexpr std::uint16_t flag_store = 0x54d4; // The same operations with IF FLAG1_IN.
+  auto words = equal_words;
+  if (predicate == RegisterMemoryPredicate::flag_set) { words.front() = flag_store; }
   constexpr std::array<std::byte, 4> stored{
       std::byte{0x12}, std::byte{0x34}, std::byte{0x56}, std::byte{0x78}};
   fixture::Program program(std::array{jump | visa});
@@ -3228,7 +3246,7 @@ void visa_register_offset_memory() {
       auto registers = core.registers();
       registers.dag[0][2].index = dm + (selected ? 0U : 1U);
       registers.dag[0][3].modifier = modifier_minus_one;
-      registers.pe[0].astat = static_cast<std::uint32_t>(selected);
+      set_memory_predicate(registers, predicate, selected);
       registers.pe[0].data[0][2] = source;
       registers.pe[0].data[0][3] = addend;
       core.set_registers(registers);
@@ -3378,7 +3396,8 @@ void visa_indexed_memory() {
   }
 }
 
-void visa_compact_register_memory() {
+void visa_compact_register_memory(
+    RegisterMemoryPredicate predicate = RegisterMemoryPredicate::equal) {
   constexpr std::uint32_t visa = 0x120510;
   constexpr std::uint32_t dm = 0x90b00;
   constexpr std::uint32_t pm = 0x90c00;
@@ -3386,12 +3405,15 @@ void visa_compact_register_memory() {
   constexpr unsigned raw_shift = 8;
   constexpr std::uint32_t minus_one = 0xffffffff;
   constexpr std::uint64_t jump = 0x063e00000000;
-  constexpr std::array<std::uint16_t, 4> parcels{
+  constexpr std::array<std::uint16_t, 4> equal_parcels{
       0x2468,
       0xcb3f, // R4 = DM(I2,M1), PM(I11,M9) = R6.
       0x49c0,
       0x03bf // IF EQ R7 = DM(M7,I4).
   };
+  constexpr std::uint16_t flag_load = 0x49f4; // IF NOT FLAG1_IN R7 = DM(M7,I4).
+  auto parcels = equal_parcels;
+  if (predicate == RegisterMemoryPredicate::flag_clear) { parcels[2] = flag_load; }
   constexpr auto word_bytes = sizeof(std::uint32_t);
   constexpr unsigned first_data = 0x26;
   constexpr unsigned second_data = 0x91;
@@ -3421,7 +3443,7 @@ void visa_compact_register_memory() {
       initial.dag[0][1].modifier = 1;
       initial.dag[0][7].modifier = minus_one;
       initial.dag[0][9].modifier = 2;
-      initial.pe[0].astat = static_cast<std::uint32_t>(selected);
+      set_memory_predicate(initial, predicate, selected);
       initial.pe[0].data[0][6] = stored_data << raw_shift;
       fixture::install(core, native, initial);
       check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
@@ -4803,9 +4825,11 @@ int main() {
     rframe_boundaries(FrameEncoding::visa_short);
     visa_immediate_stores();
     visa_register_offset_memory();
+    visa_register_offset_memory(RegisterMemoryPredicate::flag_set);
     visa_parallel_memory_packets();
     visa_indexed_memory();
     visa_compact_register_memory();
+    visa_compact_register_memory(RegisterMemoryPredicate::flag_clear);
     visa_short_dm_transfer();
     mode_data_write();
     mode_lane_and_load_writes();
