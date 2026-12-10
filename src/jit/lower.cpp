@@ -567,6 +567,10 @@ bool loads_flags_from_memory(const Instruction &op) {
   return loads_scalar_from_memory(op, flags_ureg);
 }
 
+bool loads_mode_mask_from_memory(const Instruction &op) {
+  return loads_scalar_from_memory(op, mode_mask_ureg);
+}
+
 bool interrupt_control_register(unsigned reg) {
   return reg == interrupt_latch_ureg || reg == interrupt_mask_ureg || reg == mode_mask_ureg;
 }
@@ -599,7 +603,7 @@ bool dag_memory_read(const MemoryMove &move) {
 
 bool unpaired_control_load(unsigned reg) {
   return direct_control_write_slot(reg).has_value() || reg == mode1_ureg || reg == flags_ureg ||
-         stack_register(reg);
+         reg == mode_mask_ureg || stack_register(reg);
 }
 
 bool selects_packed_view(const MemoryMove &move) {
@@ -1161,6 +1165,12 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
            FaultReason::unsupported_instruction,
            "indexed FLAGS memory load is not lowered");
   }
+  if (move.reg == mode_mask_ureg && !move.write && !loads_mode_mask_from_memory(instruction)) {
+    reject(instruction,
+           identity,
+           FaultReason::unsupported_instruction,
+           "MMASK memory load is not lowered in this instruction format");
+  }
   if (data_register(move.reg) || paired_system_register(move.reg) || move.reg == px_register ||
       unpaired_control_load(move.reg) || lane_status_register(move.reg) ||
       (move.write && readable_control_register(move.reg))) {
@@ -1528,6 +1538,7 @@ llvm::Value *resolved_phi(llvm::PHINode *phi) {
 struct ModeWriteInput {
   llvm::Value *word{};
   llvm::Value *selected{};
+  llvm::Value *address{};
 };
 
 struct MemoryOperands {
@@ -2345,6 +2356,7 @@ private:
   void write_register(Values &values, unsigned reg, llvm::Value *raw, llvm::Value *selected);
   void immediate_instruction(Values &values, const Instruction &op, bool partial);
   void write_interrupt_control(Values &values, const Instruction &op, llvm::Value *stall);
+  void write_mode_mask(const Values &values, ModeWriteInput input, llvm::Value *stall);
   void
   write_lirptl_mask(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
@@ -4380,7 +4392,9 @@ void Lowering::memory_instruction(Values &values,
   const auto read = memory_transfer(values, op, move, operands);
   const bool mode_load = loads_mode_from_memory(op);
   const bool flag_load = loads_flags_from_memory(op);
-  if (mode_load || flag_load) {
+  const bool mask_load = loads_mode_mask_from_memory(op);
+  const bool timed_load = mode_load || flag_load || mask_load;
+  if (timed_load) {
     auto *raw = primary_memory_raw(move, operands, read);
     auto *word = builder_.CreateTrunc(
         builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)), builder_.getInt32Ty());
@@ -4390,15 +4404,20 @@ void Lowering::memory_instruction(Values &values,
                  stall,
                  partial,
                  {.word = word, .selected = selected != nullptr ? operands.selected[0] : nullptr});
-    } else {
+    } else if (flag_load) {
       write_flag_value(values, op, word, partial, stall);
+    } else {
+      write_mode_mask(
+          values,
+          {.word = word, .selected = operands.selected[0], .address = operands.words[0].address},
+          stall);
     }
   }
   if (op.compute.kind != ComputeKind::none) {
     const auto before = values;
     compute_instruction(values, before, op.compute, selected);
   }
-  if (!mode_load && !flag_load) {
+  if (!timed_load) {
     if (frame_restore(op)) {
       values[index_value + stack_pointer_index] = values[index_value + frame_pointer_index];
     }
@@ -4406,7 +4425,8 @@ void Lowering::memory_instruction(Values &values,
   }
   if (move.force_long) { observe_memory_alignment(values, operands); }
   if (move.addressing == MemoryAddressing::postmodified) {
-    postmodify_memory(values, move, builder_.CreateOr(operands.selected[0], operands.selected[1]));
+    auto *implicit = builder_.CreateAnd(operands.selected[1], builder_.getInt1(!mask_load));
+    postmodify_memory(values, move, builder_.CreateOr(operands.first_enabled, implicit));
   }
 }
 
@@ -5935,10 +5955,14 @@ void Lowering::write_interrupt_control(Values &values, const Instruction &op, ll
                                              builder_.getInt32(static_cast<std::uint32_t>(op.word)),
                                              system_bit_operation(op))
                         : scalar_move_word(values, op);
+  auto *selected = scalar_move_condition(values, op);
+  if (reg == mode_mask_ureg) {
+    write_mode_mask(values, {.word = requested, .selected = selected}, stall);
+    return;
+  }
   auto *visible =
       builder_.CreateOr(builder_.CreateAnd(old, builder_.getInt32(write.preserved)),
                         builder_.CreateAnd(requested, builder_.getInt32(~write.preserved)));
-  auto *selected = scalar_move_condition(values, op);
   const auto publish = [&](unsigned width, std::size_t slot, llvm::Value *value) {
     if (selected != builder_.getTrue()) {
       value = builder_.CreateSelect(selected, value, load(width, slot));
@@ -5955,6 +5979,38 @@ void Lowering::write_interrupt_control(Values &values, const Instruction &op, ll
   } else {
     store(builder_.CreateSelect(selected, visible, old), write.current);
   }
+}
+
+void Lowering::write_mode_mask(const Values &values, ModeWriteInput input, llvm::Value *stall) {
+  auto *deadline = control_effect_deadline(values, stall);
+  auto *retirement = builder_.CreateSub(deadline, builder_.getInt64(1));
+  if (input.address != nullptr) {
+    // ADSP-2148x data sheet, Tables 5–7. External data adds one effect clock.
+    constexpr std::uint32_t external_first = 0x200000;
+    auto *external = builder_.CreateICmpUGE(input.address, builder_.getInt32(external_first));
+    deadline = builder_.CreateAdd(deadline, builder_.CreateZExt(external, builder_.getInt64Ty()));
+  }
+  auto *old = load(32, mode_mask_slot);
+  auto *previous = load(32, previous_mode_mask_slot);
+  auto *old_deadline = load(64, mode_mask_effect_slot);
+  auto *pending = builder_.CreateICmpULT(retirement, old_deadline);
+  auto *ordered = builder_.CreateAnd(pending, builder_.CreateICmpULT(old_deadline, deadline));
+  auto *effective = builder_.CreateSelect(pending, previous, old);
+  const auto publish = [&](unsigned width, std::size_t slot, llvm::Value *value) {
+    if (input.selected != builder_.getTrue()) {
+      value = builder_.CreateSelect(input.selected, value, load(width, slot));
+    }
+    store(value, slot);
+  };
+  // Consecutive external loads can leave both masks pending. The earlier
+  // effect is already settled at this retirement if it predates the last write.
+  publish(32, earlier_mode_mask_slot, effective);
+  publish(64,
+          earlier_mode_mask_effect_slot,
+          builder_.CreateSelect(ordered, old_deadline, builder_.getInt64(0)));
+  publish(32, previous_mode_mask_slot, builder_.CreateSelect(ordered, old, effective));
+  publish(64, mode_mask_effect_slot, deadline);
+  publish(32, mode_mask_slot, input.word);
 }
 
 void Lowering::write_lirptl_mask(const Values &values,
@@ -8349,7 +8405,7 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
-        writes_mode(op) || writes_lirptl_mask(op)) {
+        loads_mode_mask_from_memory(op) || writes_mode(op) || writes_lirptl_mask(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op)) { timed_control_writes_.insert(op.address); }

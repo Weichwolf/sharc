@@ -172,6 +172,27 @@ struct Program {
   }
 };
 
+inline void
+add_visa_code(Program &program, std::uint32_t address, std::span<const std::uint16_t> words) {
+  auto &variant = program.code.variants.front();
+  variant.spans.push_back({.address = address,
+                           .instruction_set = sharc::InstructionSet::visa,
+                           .parcels = {words.begin(), words.end()}});
+  variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
+                                    .view = sharc::MemoryView::short_instruction,
+                                    .first = address,
+                                    .count = words.size(),
+                                    .storage_id = Program::storage_id,
+                                    .byte_offset = program.bytes.size(),
+                                    .byte_stride = sizeof(std::uint16_t),
+                                    .writable = false,
+                                    .initialized = true});
+  for (const auto word : words) {
+    program.bytes.push_back(static_cast<std::byte>(word));
+    program.bytes.push_back(static_cast<std::byte>(word >> Program::byte_bits));
+  }
+}
+
 inline void fetch_addresses(sharc::Registers &state) {
   state.faddr = state.pc + 4;
   state.daddr = state.pc + 2;

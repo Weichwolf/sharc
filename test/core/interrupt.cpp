@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <sharc/core.hpp>
+#include <span>
 #include <stdexcept>
 
 namespace {
@@ -130,6 +131,126 @@ void irq_mode_mask_write(sharc::ExecutionMode mode) {
   check_mode_mask_write(core, saturation, simd);
   check_mode_mask_write(core, 0, saturation);
   check_mode_mask_write(core, masked_modes, 0);
+}
+
+constexpr auto internal_mask_address = 0x92000U;
+constexpr auto external_mask_address = 0x200000U;
+constexpr auto saturate = 1U << 13;
+constexpr std::uint32_t visa_mode_mask_entry = 0x1202a0;
+
+void check_overlapping_mode_mask_loads(sharc::Core &core) {
+  check_mode_mask_write(core, saturate, simd);
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().mmask == 0,
+        "back-to-back external MMASK reads did not retire with immediate readback");
+  const auto pending = core.save();
+  check_mode_mask_entry(core, saturate);
+  core.restore(pending);
+  check(fixture::completed(core.run(1), 1, 1), "first external mask follower did not retire");
+  check_mode_mask_entry(core, simd);
+  core.restore(pending);
+  check(fixture::completed(core.run(2), 2, 2), "external mask followers did not retire together");
+  check_mode_mask_entry(core, 0);
+  core.restore(pending);
+  check(fixture::completed(core.run(4), 4, 4) && core.registers().mmask == saturate,
+        "external and internal MMASK reads failed under grouped grants");
+  const auto simultaneous = core.save();
+  check_mode_mask_entry(core, 0);
+  core.restore(simultaneous);
+  check(fixture::completed(core.run(1), 1, 1), "internal mask follower did not retire");
+  check_mode_mask_entry(core, saturate);
+}
+
+void check_visa_mode_mask_loads(sharc::Core &core, sharc::Registers registers) {
+  core.reset(visa_mode_mask_entry, sharc::InstructionSet::visa);
+  registers.pc = visa_mode_mask_entry;
+  core.set_registers(registers);
+  check_mode_mask_write(core, saturate, simd);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().mmask == 0,
+        "compact VISA indexed load did not update MMASK at retirement");
+  check(fixture::completed(core.run(1), 1, 1), "first VISA load follower did not retire");
+  const auto pending = core.save();
+  check_mode_mask_entry(core, saturate);
+  core.restore(pending);
+  check(fixture::completed(core.run(1), 1, 1), "second VISA load follower did not retire");
+  check_mode_mask_entry(core, 0);
+}
+
+void irq_mode_mask_load(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t load = 0x107300000000;        // MMASK = DM(address).
+  constexpr std::uint64_t indexed = 0xa27300000001;     // MMASK = DM(1,I1).
+  constexpr std::uint64_t conditional = 0x52c039800000; // IF EQ MMASK = DM(I1,M3).
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint32_t conditional_entry = base + 0x20;
+  constexpr std::uint32_t ram_id = 47;
+  constexpr auto unavailable = external_mask_address + 2;
+  constexpr std::array<std::uint16_t, 9> visa_words{
+      0x1073,
+      0x0009,
+      0x2000, // MMASK = DM(0x92000).
+      0x0001, // NOP.
+      0x9208,
+      0x3981, // MMASK = DM(1,I1).
+      0x0001,
+      0x0001,
+      0x0081 // NOP; NOP; IDLE.
+  };
+  fixture::Program program(std::array{load | internal_mask_address,
+                                      nop,
+                                      load | external_mask_address,
+                                      indexed,
+                                      nop,
+                                      nop,
+                                      load | external_mask_address,
+                                      load | internal_mask_address,
+                                      nop,
+                                      idle});
+  program.add_span(irq2.vector, std::array{rti});
+  program.add_span(conditional_entry, std::array{conditional, nop, idle});
+  fixture::add_visa_code(program, visa_mode_mask_entry, visa_words);
+  auto &variant = program.code.variants.front();
+  variant.entries.insert(variant.entries.end(), {conditional_entry, visa_mode_mask_entry});
+  variant.interrupt_vectors = {irq2};
+  variant.layout.regions.push_back(fixture::normal_region(internal_mask_address, 1, ram_id));
+  auto external = fixture::normal_region(external_mask_address, 2, ram_id);
+  external.byte_offset = sizeof(std::uint32_t);
+  variant.layout.regions.push_back(external);
+  std::array<std::uint32_t, 3> words{saturate, simd, 0};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(words))), mode);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  core.reset(base);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable | simd | saturate;
+  registers.imask |= irq2_mask;
+  registers.dag[0][1].index = external_mask_address;
+  core.set_registers(registers);
+  check_overlapping_mode_mask_loads(core);
+  check_visa_mode_mask_loads(core, registers);
+
+  core.reset(conditional_entry);
+  registers.pc = conditional_entry;
+  registers.pe[1].astat = 1;
+  registers.dag[0][1].index = unavailable;
+  registers.dag[0][3].modifier = 1;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().mmask == simd &&
+            core.registers().dag[0][1].index == unavailable,
+        "PEy-only MMASK load accessed memory or modified the shared register or DAG");
+
+  core.reset(conditional_entry);
+  registers.pe[0].astat = 1;
+  core.set_registers(registers);
+  const auto fault = core.run(1);
+  check(fault.has_fault && fault.fault.address == conditional_entry &&
+            fault.progress.instructions == 0 && core.registers().mmask == simd &&
+            core.registers().dag[0][1].index == unavailable,
+        "faulting MMASK read modified architectural state");
+  core.reset(conditional_entry);
+  registers.dag[0][1].index = internal_mask_address;
+  core.set_registers(registers);
+  check_mode_mask_write(core, saturate, simd);
+  check(core.registers().dag[0][1].index == internal_mask_address + 1,
+        "selected MMASK read did not postmodify the DAG once");
 }
 
 void lirptl_mask_write(sharc::ExecutionMode mode) {
@@ -937,6 +1058,7 @@ int main() {
     for (const auto mode : fixture::numeric_modes) {
       irq_mode_bit_write(mode);
       irq_mode_mask_write(mode);
+      irq_mode_mask_load(mode);
       irq_control_bits(mode);
       irq_mask_write(mode);
       lirptl_mask_write(mode);
