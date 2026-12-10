@@ -2528,18 +2528,27 @@ void check_lanes(sharc::Core &core,
         "Parallel FLAGS load changed the instruction sequence under replay");
 }
 
-void memory_load_with_compute() {
+void memory_load_with_compute(bool force_long) {
   constexpr auto ram_id = 91U;
   // IF EQ R6 = R1 + R2, FLAGS = DM(I1,M3).
-  constexpr std::uint64_t add_and_load = 0x52c03a801612;
+  constexpr std::uint64_t natural_load = 0x52c03a801612;
+  constexpr std::uint64_t force_bit = std::uint64_t{1} << 30;
+  const auto add_and_load = natural_load | (force_long ? force_bit : 0);
   constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa;
-  constexpr std::array<std::uint16_t, 4> words{0x52c0, 0x3a80, 0x1612, 0x0001};
-  std::array<std::byte, sizeof(std::uint32_t)> storage{std::byte{output | high}};
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  const auto cells = force_long ? 2U : 1U;
+  std::array<std::byte, sizeof(std::uint64_t)> storage{std::byte{output | high}};
 
   for (const bool use_visa : {false, true}) {
     fixture::Program program(std::array{use_visa ? jump_to_visa : add_and_load, std::uint64_t{0}});
-    if (use_visa) { add_visa_code(program, visa, words); }
-    program.code.variants.front().layout.regions.push_back(fixture::normal_region(dm, 1, ram_id));
+    if (use_visa) {
+      sharc::CodeSpan body;
+      fixture::append(body, add_and_load);
+      fixture::append(body, compact_nop, fixture::Width::short_word);
+      add_visa_code(program, visa, body.parcels);
+    }
+    program.code.variants.front().layout.regions.push_back(
+        fixture::normal_region(dm, cells, ram_id));
     for (const auto mode : fixture::numeric_modes) {
       const auto native = sharc::Core::compile(
           program.code, {.mode = mode, .callbacks = {}, .mode1_context = simd});
@@ -4222,6 +4231,7 @@ constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa;
 constexpr std::uint64_t conditional_dm = 0x52c039000000; // IF EQ MODE1 = DM(I1,M3).
 constexpr std::uint64_t add_r6_r4_r5 = 0x1645;
 constexpr auto program_bus = std::uint64_t{1} << 32;
+constexpr auto force_long = std::uint64_t{1} << 30;
 constexpr std::uint64_t compact_nop = 0x000100000000;
 constexpr std::uint32_t mode_cell = 0x80740;
 constexpr std::uint32_t unknown_cell = 0x9f000;
@@ -4230,6 +4240,9 @@ constexpr std::uint32_t simd = 1U << 21;
 constexpr std::uint32_t alternate_bank = 1U << 10;
 constexpr std::uint32_t loaded_mode = simd | alternate_bank;
 constexpr std::uint32_t equal = 1;
+constexpr std::uint32_t monitor_alignment = 1U << 21;
+constexpr std::uint32_t unaligned_sticky = 1U << 20;
+constexpr std::uint32_t illegal_input = 1U << 2;
 constexpr std::uint32_t modifier = 2;
 constexpr std::uint32_t result = 0x5631;
 constexpr unsigned int word_shift = 8;
@@ -4237,6 +4250,7 @@ constexpr unsigned int word_shift = 8;
 struct Packet {
   bool visa{};
   bool add{};
+  bool long_word{};
 };
 
 struct Expected {
@@ -4262,13 +4276,15 @@ void check_case(sharc::Core &core,
   sharc::Registers initial;
   initial.pc = classic;
   initial.mode1 = simd;
+  initial.mode2 = monitor_alignment;
   initial.pe[0].astat = item.x ? equal : 0;
   initial.pe[1].astat = item.y ? equal : 0;
   initial.pe[0].data[0][4] = 1U << word_shift;
   initial.pe[0].data[0][5] = 2U << word_shift;
   initial.pe[1].data[0][4] = 3U << word_shift;
   initial.pe[1].data[0][5] = 4U << word_shift;
-  initial.dag[0][dag + 1].index = item.x ? mode_cell : unknown_cell;
+  const auto source = mode_cell + static_cast<unsigned>(packet.long_word);
+  initial.dag[0][dag + 1].index = item.x ? source : unknown_cell;
   initial.dag[0][dag + 3].modifier = modifier;
   fixture::install(core, image, initial);
   if (packet.visa) {
@@ -4280,6 +4296,10 @@ void check_case(sharc::Core &core,
             core.registers().mode1 == (item.x ? loaded_mode : simd) &&
             core.registers().dag[0][dag + 1].index == item.index,
         "Predicated MODE1 transfer or DAG update used the wrong lane");
+  const bool unaligned = packet.long_word && item.x;
+  check(core.registers().irptl == (unaligned ? illegal_input : 0) &&
+            core.registers().pe[0].stky == (unaligned ? unaligned_sticky : 0),
+        "Predicated MODE1 load lost the forced-long alignment effect");
   check_arithmetic(core.registers(), item, packet.add);
   const auto clocks = item.x ? 3U : 2U;
   const auto bank = item.x ? 1U : 0U;
@@ -4295,8 +4315,9 @@ void check_case(sharc::Core &core,
 
 void indexed_load(Packet packet, sharc::MemorySpace bus) {
   const bool program_space = bus == sharc::MemorySpace::program;
-  const auto conditional_load =
-      conditional_dm | (program_space ? program_bus : 0) | (packet.add ? add_r6_r4_r5 : 0);
+  const auto conditional_load = conditional_dm | (program_space ? program_bus : 0) |
+                                (packet.add ? add_r6_r4_r5 : 0) |
+                                (packet.long_word ? force_long : 0);
   const auto dag = program_space ? 8U : 0U;
   const auto marker = fixture::immediate(2, result);
   fixture::Program program(
@@ -4309,15 +4330,18 @@ void indexed_load(Packet packet, sharc::MemorySpace bus) {
     fixture::append(body, compact_nop, fixture::Width::short_word);
     add_visa_code(program, visa, body.parcels);
   }
-  auto region = fixture::normal_region(mode_cell, 1, storage);
+  const auto source = mode_cell + static_cast<unsigned>(packet.long_word);
+  const auto cells = packet.long_word ? 2U : 1U;
+  auto region = fixture::normal_region(source, cells, storage);
   region.space = bus;
   program.code.variants.front().layout.regions.push_back(region);
-  std::array mode_word{std::byte{0}, std::byte{4}, std::byte{0x20}, std::byte{0}};
+  std::array<std::byte, sizeof(std::uint64_t)> mode_word{
+      std::byte{0}, std::byte{4}, std::byte{0x20}};
 
-  constexpr std::array cases{Expected{.x = false, .y = false, .index = unknown_cell},
-                             Expected{.x = false, .y = true, .index = unknown_cell + modifier},
-                             Expected{.x = true, .y = false, .index = mode_cell + modifier},
-                             Expected{.x = true, .y = true, .index = mode_cell + modifier}};
+  const std::array cases{Expected{.x = false, .y = false, .index = unknown_cell},
+                         Expected{.x = false, .y = true, .index = unknown_cell + modifier},
+                         Expected{.x = true, .y = false, .index = source + modifier},
+                         Expected{.x = true, .y = true, .index = source + modifier}};
   for (const auto arithmetic : fixture::numeric_modes) {
     const auto image = sharc::Core::compile(
         program.code,
@@ -4518,7 +4542,8 @@ int main() {
     flag_absolute_memory_loads();
     flag_indexed_memory_loads();
     conditional_flag_memory_loads();
-    parallel_flags::memory_load_with_compute();
+    parallel_flags::memory_load_with_compute(false);
+    parallel_flags::memory_load_with_compute(true);
     visa_compact_compute();
     visa_immediate_shift();
     visa_immediate_shift_memory();
@@ -4561,6 +4586,8 @@ int main() {
         predicated_mode::indexed_load({.add = add}, bus);
         predicated_mode::indexed_load({.visa = true, .add = add}, bus);
       }
+      predicated_mode::indexed_load({.add = true, .long_word = true}, bus);
+      predicated_mode::indexed_load({.visa = true, .add = true, .long_word = true}, bus);
     }
     mode_load_before_interrupt_return();
     visa_code_alias();
