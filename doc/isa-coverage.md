@@ -655,7 +655,14 @@ Type 4a/b immediate-offset transfers, Type 6a immediate shifts with or without
 a parallel memory transfer, and Type 7a/b register `MODIFY` also use the
 sample. Classic and VISA fixtures exercise enabled and suppressed execution,
 both SIMD lanes, shared DAG updates, and compact instruction widths.
-Flag-dependent control flow remains open.
+Classic and full-width VISA Type 8a immediate JUMP accepts FLAG0_IN through
+FLAG3_IN and their complements. The owner supplies the pin sample for both
+lanes. The branch has the second-instruction FLAGS write interlock described
+in Programming Reference 2.4, A-35. Installed fixtures check both outcomes
+with a preceding ALU operation and with a prior FLAGS write, distinct pin
+and latch values, mixed-width VISA fallthrough and snapshot replay. Delayed
+and indirect branches, calls, returns and hardware DO/UNTIL using pin
+predicates remain open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.

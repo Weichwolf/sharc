@@ -973,9 +973,11 @@ unsigned branch_modifier(const Instruction &op) {
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
   const auto type = instruction.type;
+  const bool flag_jump = type == direct_branch_type && jump_instruction(instruction) &&
+                         !delayed(instruction) && !loop_abort(instruction);
   if (flag_condition(branch_condition(instruction)) && type != conditional_compute_type &&
       type != register_move_type && type != register_modify_type && type != immediate_shift_type &&
-      !conditional_memory(instruction)) {
+      !conditional_memory(instruction) && !flag_jump) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
@@ -2324,6 +2326,7 @@ private:
   void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
   void
   register_instruction(Values &values, const Instruction &op, const Values &before, bool partial);
+  llvm::Value *branch_address_stall(const Values &values, unsigned condition);
   llvm::Value *pipeline_stall(const Values &values, const Instruction &op);
   llvm::Value *elapsed_cycles(const Values &values);
   unsigned dag_access_tag(unsigned slot, bool paired = false) const;
@@ -3294,6 +3297,24 @@ llvm::Value *Lowering::loop_count_loaded(const Values &values) {
   return builder_.CreateICmpNE(setup, builder_.getInt32(0));
 }
 
+llvm::Value *Lowering::branch_address_stall(const Values &values, unsigned condition) {
+  if (flag_condition(condition)) {
+    // PRM A-35 interlocks the second instruction after a FLAGS write if it
+    // branches on a pin. The owner's pin sample stays independent of the latch.
+    auto *deadline = load(64, flag_effect_slot);
+    auto *now = builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values));
+    auto *hold = builder_.CreateAnd(builder_.CreateIsNotNull(deadline),
+                                    builder_.CreateICmpEQ(now, deadline));
+    return builder_.CreateZExt(hold, builder_.getInt64Ty());
+  }
+  auto *pending = builder_.CreateAnd(
+      values[hazard_value], builder_.getIntN(hazard_bits, condition_hazard_mask(condition)));
+  auto *interlock = builder_.CreateIsNotNull(pending);
+  auto *previous = builder_.CreateAnd(interlock, pending_astat(values, history_astat_write));
+  return builder_.CreateAdd(builder_.CreateZExt(interlock, builder_.getInt64Ty()),
+                            builder_.CreateZExt(previous, builder_.getInt64Ty()));
+}
+
 llvm::Value *Lowering::pipeline_stall(const Values &values, const Instruction &op) {
   auto *stall = builder_.CreateZExt(pending_mode_write(values), builder_.getInt64Ty());
   std::vector<unsigned> dependencies;
@@ -3350,17 +3371,9 @@ llvm::Value *Lowering::pipeline_stall(const Values &values, const Instruction &o
                                 builder_.getInt64(2),
                                 builder_.CreateSelect(earlier_match, builder_.getInt64(1), stall));
   if (branch(op) && branch_condition(op) != true_condition && !observes_not_lce(op)) {
-    // Concurrent Decode/Address hazards overlap, rather than adding sequential stalls.
-    auto *pending = builder_.CreateAnd(
-        values[hazard_value],
-        builder_.getIntN(hazard_bits, condition_hazard_mask(branch_condition(op))));
-    auto *compute = builder_.CreateZExt(builder_.CreateIsNotNull(pending), builder_.getInt64Ty());
-    compute = builder_.CreateAdd(
-        compute,
-        builder_.CreateZExt(builder_.CreateAnd(builder_.CreateIsNotNull(pending),
-                                               pending_astat(values, history_astat_write)),
-                            builder_.getInt64Ty()));
-    stall = builder_.CreateSelect(builder_.CreateICmpUGT(compute, stall), compute, stall);
+    // Concurrent Decode/Address hazards overlap.
+    auto *address = branch_address_stall(values, branch_condition(op));
+    stall = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umax, stall, address);
   }
   if (observes_astat_condition(op)) {
     auto *interlock =
@@ -7928,7 +7941,7 @@ void Lowering::plan_loops() {
   for (std::size_t end = 0; end < instructions_.size(); ++end) {
     const auto &op = instructions_[end];
     if (op.type != direct_branch_type || (op.word & call_branch) != 0 ||
-        sequencer_boundary(op.address)) {
+        flag_condition(branch_condition(op)) || sequencer_boundary(op.address)) {
       continue;
     }
     const auto header = addresses_.find(branch_target(op));
