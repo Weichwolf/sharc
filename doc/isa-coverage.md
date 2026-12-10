@@ -165,11 +165,13 @@ the shared write and the explicit old R or S bank supplies the value. A false
 predicate preserves the earlier MODE1 effect and introduces no Decode hold.
 Installed Classic and compact VISA fixtures check divergent SIMD predicates,
 old data banks, the successor's selected bank, and snapshot replay.
-Full-width Type 5a also accepts parallel fixed ALU operations with the MODE1
+Full-width Type 5a also accepts parallel fixed and floating ALU operations with the MODE1
 transfer. Both operations use the old operands, predicates and arithmetic
 context. Installed Classic and VISA fixtures pair ADD with an aliased source
 register, check divergent SIMD predicates, and compare the Decode hold and
-snapshot replay. A preceding SIMD change still refuses a mode-dependent
+snapshot replay. The floating fixture also checks a simultaneous RND32 change
+with a result that distinguishes strict from FastFP32 execution.
+A preceding SIMD change still refuses a mode-dependent
 compound successor before either operation retires.
 Type 14a loads use the same timed effect in ISA and VISA. Other data-mode
 changes require a declared mode-independent successor outside live loops and delay
@@ -660,7 +662,7 @@ the write, and pin levels can change on outputs whose direction is unchanged.
 A direction change preserves the output latch and is refused if the operand
 also changes that pin's level. Installed fixtures check the pending effect,
 a false VISA predicate, a direction change, and a conflicting operand.
-Full-width Type 5a also accepts a fixed ALU operation with a FLAGS transfer.
+Full-width Type 5a also accepts fixed and floating ALU operations with a FLAGS transfer.
 The Classic and VISA fixtures check the aliased old source, the pre-compute
 PEx predicate, independent SIMD compute, driver timing and snapshot replay.
 Classic and full-width VISA Type 17a and compact Type 17b use the same
