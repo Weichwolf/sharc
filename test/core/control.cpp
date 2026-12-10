@@ -1494,7 +1494,7 @@ void loop_reentry_returns() {
   }
 }
 
-void visa_delayed_indirect_call() {
+void visa_delayed_indirect_call(bool pin_predicated) {
   constexpr std::uint32_t caller = 0x120140;
   constexpr std::uint32_t target = 0x120211;
   constexpr auto first_slot = caller + 2;
@@ -1503,6 +1503,7 @@ void visa_delayed_indirect_call() {
   constexpr std::uint32_t target_modifier = 3;
   constexpr std::uint32_t call_tag = 1U << 24;
   constexpr std::uint32_t az = 1;
+  constexpr std::uint32_t flag0 = 1U;
   constexpr std::uint32_t simd = 1U << 21;
   constexpr unsigned index = 10;
   constexpr unsigned modifier = 9;
@@ -1518,9 +1519,10 @@ void visa_delayed_indirect_call() {
   constexpr std::uint16_t callee_value = 0x2345;
   constexpr std::uint32_t index_seed = 25;
   constexpr std::uint32_t index_result = 18;
-  // IF EQ CALL (M9,I10) (DB) followed by R1 = 0x123 and MODIFY(I5,-7).
-  constexpr std::array<std::uint16_t, 9> caller_code{
-      0x0880, 0x8c3f, 0x0f81, first_value, 0x1605, 0xffff, 0xfff9, 0x0f83, caller_value};
+  // IF EQ or IF FLAG0_IN CALL (M9,I10) (DB), then R1 = 0x123 and MODIFY(I5,-7).
+  const std::uint16_t call = pin_predicated ? 0x0892 : 0x0880;
+  const std::array<std::uint16_t, 9> caller_code{
+      call, 0x8c3f, 0x0f81, first_value, 0x1605, 0xffff, 0xfff9, 0x0f83, caller_value};
   constexpr std::array<std::uint16_t, 3> target_code{0x0f84, callee_value, 0x0abe};
   fixture::Program program(std::array{std::uint64_t{0}});
   program.code.variants.front().entries = {caller, target};
@@ -1536,8 +1538,9 @@ void visa_delayed_indirect_call() {
     sharc::Registers initial;
     initial.pc = caller;
     initial.mode1 = mode1;
-    initial.pe[0].astat = az;
-    initial.pe[1].astat = az;
+    initial.pe[0].astat = pin_predicated ? 0U : az;
+    initial.pe[1].astat = initial.pe[0].astat;
+    initial.flags = pin_predicated ? flag0 : 0U;
     initial.dag[0][slot_index].index = index_seed;
     initial.dag[0][index].index = target + target_modifier;
     initial.dag[0][modifier].modifier = 0U - target_modifier;
@@ -1581,9 +1584,10 @@ void visa_delayed_indirect_call() {
               core.state() == complete,
           "grouped execution changed the mixed-width VISA call");
 
-    // In SIMD, a true X predicate alone must leave the branch untaken.
-    initial.pe[0].astat = mode1 == simd ? az : 0;
-    initial.pe[1].astat = 0;
+    // A low pin or an EQ predicate true only in X must leave the branch untaken.
+    initial.pe[0].astat = pin_predicated || mode1 == simd ? az : 0U;
+    initial.pe[1].astat = pin_predicated ? az : 0U;
+    initial.flags = 0;
     core.set_registers(initial);
     constexpr unsigned prefix = 3;
     check(fixture::completed(core.run(prefix), prefix, prefix) &&
@@ -2972,6 +2976,105 @@ void classic_delayed_flag_transfer(bool calls) {
       check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == continuation &&
                 core.registers().pc_stack_pointer == 0,
             "Classic FLAG CALL did not return beyond both delay slots");
+    }
+  }
+}
+
+void classic_indirect_flag_jump() {
+  constexpr auto entry = fixture::code_address;
+  constexpr auto target = entry + 4;
+  constexpr unsigned offset = 3U;
+  constexpr unsigned flag1 = 1U << 2;
+  constexpr unsigned reg = 4U;
+  constexpr std::uint64_t marker = 0x2aU;
+  constexpr unsigned register_shift = 8;
+  constexpr std::uint64_t jump = 0x083400000000; // IF NOT FLAG1_IN JUMP (M8,I8).
+  fixture::Program program(std::array{
+      jump, fixture::immediate(reg, 0), idle, std::uint64_t{0}, fixture::immediate(reg, marker)});
+  program.code.variants.front().entries.push_back(target);
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  for (const bool taken : {false, true}) {
+    sharc::Core core(program.memory());
+    sharc::Registers initial;
+    initial.pc = entry;
+    initial.flags = taken ? 0U : flag1;
+    initial.dag[0][8].index = target + offset;
+    initial.dag[0][8].modifier = 0U - offset;
+    fixture::install(core, image, initial);
+    check(fixture::completed(core.run(1), 1, taken ? 4U : 1U) &&
+              core.registers().pc == (taken ? target : entry + 1) &&
+              core.registers().dag[0][8] == initial.dag[0][8] &&
+              core.registers().pc_stack_pointer == 0,
+          "Classic indirect FLAG JUMP selected the wrong successor or changed its DAG");
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pe[0].data[0][reg] == (taken ? marker << register_shift : 0U),
+          "Classic indirect FLAG JUMP did not execute the selected successor");
+  }
+}
+
+struct FlagReturn {
+  sharc::InstructionSet set;
+  std::uint32_t entry, target, tag;
+};
+
+void check_flag_return(sharc::Core &core,
+                       const sharc::NativeImage &image,
+                       FlagReturn locations,
+                       std::uint32_t mode,
+                       bool taken) {
+  constexpr unsigned flag0 = 1U;
+  constexpr unsigned zero = 1U;
+  core.reset(locations.entry, locations.set);
+  sharc::Registers initial;
+  initial.pc = locations.entry;
+  initial.mode1 = mode;
+  initial.flags = taken ? flag0 : 0U;
+  initial.pe[0].astat = taken ? 0U : zero;
+  initial.pe[1].astat = initial.pe[0].astat;
+  initial.pc_stack_pointer = 1;
+  initial.pc_stack[0] = locations.target | locations.tag;
+  fixture::install(core, image, initial);
+  const auto before = core.save();
+  const auto cycles = taken ? 4U : 1U;
+  check(fixture::completed(core.run(1), 1, cycles) &&
+            core.registers().pc == (taken ? locations.target : locations.entry + 1) &&
+            core.registers().pc_stack_pointer == (taken ? 0U : 1U) &&
+            (taken || core.registers().pc_stack[0] == initial.pc_stack[0]),
+        "FLAG RTS chose the wrong instruction boundary or changed an untaken stack");
+  const auto returned = core.state();
+  core.restore(before);
+  check(fixture::completed(core.run(1), 1, cycles) && core.state() == returned,
+        "FLAG RTS changed its decision after snapshot restore");
+}
+
+void flag_return() {
+  constexpr auto classic_entry = fixture::code_address;
+  constexpr auto classic_target = classic_entry + 2;
+  constexpr std::uint32_t visa_entry = 0x1202a0;
+  constexpr auto visa_target = visa_entry + 2;
+  constexpr unsigned simd = 1U << 21;
+  constexpr unsigned call_tag = 1U << 24;
+  constexpr std::uint64_t classic_rts = 0x0a1200000000; // IF FLAG0_IN RTS.
+  constexpr std::array<std::uint16_t, 3> visa{0x0a92, 0x0001, 0x0001};
+  fixture::Program program(std::array{classic_rts, std::uint64_t{0}, idle});
+  program.code.variants.front().entries = {classic_entry, classic_target, visa_entry, visa_target};
+  add_visa_code(program, visa_entry, visa);
+  const auto image = sharc::Core::compile(
+      program.code, {.callbacks = {}, .mode1_contexts = std::vector{0U, simd}});
+  constexpr std::array locations{FlagReturn{.set = sharc::InstructionSet::isa,
+                                            .entry = classic_entry,
+                                            .target = classic_target,
+                                            .tag = 0U},
+                                 FlagReturn{.set = sharc::InstructionSet::visa,
+                                            .entry = visa_entry,
+                                            .target = visa_target,
+                                            .tag = call_tag}};
+  for (const auto location : locations) {
+    for (const auto mode : {0U, simd}) {
+      for (const bool taken : {true, false}) {
+        sharc::Core core(program.memory());
+        check_flag_return(core, image, location, mode, taken);
+      }
     }
   }
 }
@@ -5267,7 +5370,8 @@ int main() {
     }
     visa_control_flow();
     loop_reentry_returns();
-    visa_delayed_indirect_call();
+    visa_delayed_indirect_call(false);
+    visa_delayed_indirect_call(true);
     visa_relative_jump();
     visa_delayed_direct_call_and_return(VisaDelayedDirect::equal_call);
     visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_call);
@@ -5288,6 +5392,8 @@ int main() {
     direct_flag_transfers(true);
     classic_delayed_flag_transfer(false);
     classic_delayed_flag_transfer(true);
+    classic_indirect_flag_jump();
+    flag_return();
     parallel_flags::transfer_with_compute(parallel_flags::Source::indexed);
     parallel_flags::transfer_with_compute(parallel_flags::Source::forced_long);
     parallel_flags::transfer_with_compute(parallel_flags::Source::reg);
