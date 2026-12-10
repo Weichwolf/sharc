@@ -4290,6 +4290,84 @@ void mode_load_from_data_register() {
   }
 }
 
+constexpr std::uint32_t predicate_mode_simd = 1U << 21;
+constexpr std::uint32_t predicate_mode_bank = 1U << 10;
+constexpr std::uint32_t predicate_mode_literal = 0x4527;
+
+void verify_predicated_mode_move(sharc::Core &core,
+                                 const sharc::NativeImage &image,
+                                 sharc::InstructionSet encoding,
+                                 bool selected) {
+  constexpr std::uint32_t reserved = 1U << 29;
+  constexpr auto mode_without_bank = predicate_mode_simd | reserved;
+  constexpr auto old_source = std::uint64_t{predicate_mode_simd} << 8;
+  constexpr auto primary_source = std::uint64_t{predicate_mode_simd | predicate_mode_bank} << 8;
+  constexpr auto result = std::uint64_t{predicate_mode_literal} << 8;
+  const bool compact = encoding == sharc::InstructionSet::visa;
+  auto initial = core.registers();
+  initial.mode1 = mode_without_bank | predicate_mode_bank;
+  initial.pe[0].astat = static_cast<std::uint32_t>(selected);
+  initial.pe[1].astat = static_cast<std::uint32_t>(!selected);
+  for (auto &lane : initial.pe) {
+    lane.data[0][4] = primary_source;
+    lane.data[1][4] = primary_source;
+  }
+  initial.pe[compact ? 1 : 0].data[1][4] = old_source;
+  fixture::install(core, image, initial);
+
+  const auto first = core.run(1);
+  const auto after = core.registers();
+  check(fixture::completed(first, 1, 1) && after.pc == initial.pc + (compact ? 2U : 1U) &&
+            after.mode1 == (selected ? mode_without_bank : initial.mode1) &&
+            after.pe[0].astat == initial.pe[0].astat && after.pe[1].astat == initial.pe[1].astat,
+        "A predicated MODE1 move lost its PEx predicate, old source bank or reserved bits");
+  const auto pending = core.save();
+  const auto clocks = selected ? 3U : 2U;
+  check(fixture::completed(core.run(2), 2, clocks),
+        "A predicated MODE1 move applied the wrong Decode hold");
+  for (const auto &lane : core.registers().pe) {
+    check(lane.data[0][2] == (selected ? result : 0) && lane.data[1][2] == (selected ? 0 : result),
+          "A predicated MODE1 move selected the wrong bank for the successor");
+  }
+  const auto finished = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run(2), 2, clocks) && core.state() == finished,
+        "A predicated MODE1 move changed its hold or result on replay");
+}
+
+void predicated_mode_register_moves() {
+  constexpr std::uint32_t visa = 0x130650;
+  constexpr std::uint64_t classic = 0x704039000000; // IF EQ MODE1 = R4.
+  constexpr std::uint64_t nop = 0;
+  constexpr std::array<std::uint16_t, 7> parcels{0x7540,
+                                                 0x393f, // IF EQ MODE1 = S4.
+                                                 1,      // Compact NOP.
+                                                 0x0f02,
+                                                 0,
+                                                 predicate_mode_literal,
+                                                 1};
+  fixture::Program program(
+      std::array{classic, nop, fixture::immediate(2, predicate_mode_literal), nop});
+  add_visa_code(program, visa, parcels);
+  program.code.variants.front().entries.push_back(visa);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native =
+        sharc::Core::compile(program.code,
+                             {.mode = mode,
+                              .callbacks = {},
+                              .mode1_contexts = std::vector{
+                                  predicate_mode_simd, predicate_mode_simd | predicate_mode_bank}});
+    for (const auto encoding : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      const auto entry = encoding == sharc::InstructionSet::visa ? visa : fixture::code_address;
+      for (const bool selected : {false, true}) {
+        sharc::Core core(program.memory(), mode);
+        core.reset(entry, encoding);
+        verify_predicated_mode_move(core, native, encoding, selected);
+      }
+    }
+  }
+}
+
 void disabled_core_timer_registers() {
   constexpr unsigned period_ureg = 0x6e;
   constexpr std::uint32_t period = 0x74638192;
@@ -4924,6 +5002,7 @@ int main() {
     mode_register_moves();
     mode_memory_loads();
     mode_load_from_data_register();
+    predicated_mode_register_moves();
     disabled_core_timer_registers();
     visa_interrupt_return();
     for (const auto &arith : fixture::return_arithmetic) { visa_parallel_rti(arith); }

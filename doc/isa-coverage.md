@@ -159,6 +159,12 @@ Immediate writes, unconditional data-register and USTAT transfers, and absolute
 memory loads preserve bits outside the writable register and guard changes to
 other control fields. The Classic Type 5a and compact VISA Type 5b fixtures
 load MODE1 from the issuing R or S bank before the mode takes effect.
+Classic and full-width VISA Type 5a and compact Type 5b also accept a
+predicate on an explicit MODE1 transfer without parallel compute. PEx selects
+the shared write and the explicit old R or S bank supplies the value. A false
+predicate preserves the earlier MODE1 effect and introduces no Decode hold.
+Installed Classic and compact VISA fixtures check divergent SIMD predicates,
+old data banks, the successor's selected bank, and snapshot replay.
 Type 14a loads use the same timed effect in ISA and VISA. Other data-mode
 changes require a declared mode-independent successor outside live loops and delay
 slots. A native grant retires the write, preserves the pending effect and
