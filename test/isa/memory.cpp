@@ -459,7 +459,7 @@ constexpr std::array predicated_forms{
 
 struct PacketConfiguration {
   unsigned index, flags, predicates;
-  bool write;
+  bool write, flag_condition = false;
 };
 
 constexpr unsigned packet_index = 5;
@@ -488,7 +488,14 @@ sharc::Registers initial_packet(const PredicatedForm &form, const PacketConfigur
     auto &pe = state.pe[lane];
     pe.data[bank][1] = (left[lane] << byte_bits) | 1;
     pe.data[bank][2] = (right[lane] << byte_bits) | 2;
-    pe.astat = old_status[lane] | ((config.predicates >> lane) & 1);
+    const auto selected = (config.predicates >> lane) & 1;
+    pe.astat = old_status[lane] | (config.flag_condition ? selected ^ 1 : selected);
+  }
+  if (config.flag_condition) {
+    constexpr std::uint32_t flag2 = 1U << 4;
+    const bool high = config.predicates != 0;
+    state.flags = (flag2 << 1) | (high ? flag2 : 0);
+    state.flag_latches = high ? 0 : flag2;
   }
   return state;
 }
@@ -536,13 +543,16 @@ void expect_packet(sharc::Registers &state,
 void predicated_packets(const PredicatedForm &form,
                         sharc::MemorySpace space,
                         sharc::ExecutionMode mode,
-                        bool write) {
+                        bool write,
+                        bool flag_condition = false) {
   constexpr unsigned capacity = 128;
   constexpr unsigned configurations = 16;
   constexpr unsigned predicate_count = 4;
+  constexpr unsigned flag_predicate_count = 2;
+  constexpr auto flag2_in = std::uint64_t{11} << 33;
   const auto index = space == sharc::MemorySpace::data ? 1U : 9U;
   const auto word = form.dm_read | (space == sharc::MemorySpace::program ? form.program_bit : 0) |
-                    (write ? form.store_bit : 0);
+                    (write ? form.store_bit : 0) | (flag_condition ? flag2_in : 0);
   const std::array code{word, std::uint64_t{0}};
   fixture::Program program(code);
   auto region = fixture::normal_region(ram_address, words.size(), ram_id);
@@ -558,9 +568,13 @@ void predicated_packets(const PredicatedForm &form,
   (void)core.install(native, fixture::Program::variant_id);
   const auto beginning = core.save();
   for (unsigned flags = 0; flags < configurations; ++flags) {
-    for (unsigned predicates = 0; predicates < predicate_count; ++predicates) {
-      const PacketConfiguration config{
-          .index = index, .flags = flags, .predicates = predicates, .write = write};
+    const auto count = flag_condition ? flag_predicate_count : predicate_count;
+    for (unsigned selection = 0; selection < count; ++selection) {
+      const PacketConfiguration config{.index = index,
+                                       .flags = flags,
+                                       .predicates = flag_condition ? selection * 3U : selection,
+                                       .write = write,
+                                       .flag_condition = flag_condition};
       auto state = initial_packet(form, config);
       auto expected_ram = seed;
       expect_packet(state, expected_ram, form, config);
@@ -568,11 +582,11 @@ void predicated_packets(const PredicatedForm &form,
         core.restore(beginning);
         core.set_registers(initial_packet(form, config));
         std::ranges::copy(seed, ram.begin());
-        const auto count = cycles ? 1U : 2U;
-        const auto result = cycles ? core.run_until(count) : core.run(count);
+        const auto limit = cycles ? 1U : 2U;
+        const auto result = cycles ? core.run_until(limit) : core.run(limit);
         auto final_state = state;
-        fixture::boundary(final_state, {.pc = fixture::code_address + count, .clock = count});
-        check(fixture::completed(result, count, count) && core.registers() == final_state &&
+        fixture::boundary(final_state, {.pc = fixture::code_address + limit, .clock = limit});
+        check(fixture::completed(result, limit, limit) && core.registers() == final_state &&
                   ram == expected_ram,
               "predicated memory packet lost a lane, old operand, priority, or index update");
       }
@@ -588,6 +602,12 @@ void predicated_packets(sharc::ExecutionMode mode) {
       for (const bool write : directions) { predicated_packets(form, space, mode, write); }
     }
   }
+  constexpr unsigned immediate_offset = 2;
+  constexpr unsigned shift_with_memory = 4;
+  predicated_packets(
+      predicated_forms[immediate_offset], sharc::MemorySpace::program, mode, false, true);
+  predicated_packets(
+      predicated_forms[shift_with_memory], sharc::MemorySpace::data, mode, true, true);
 }
 
 void predicated_short_lane(sharc::ExecutionMode mode) {
