@@ -531,7 +531,8 @@ bool writes_mode_bits(const Instruction &op) {
 bool supports_control_move_compute(const Compute &compute) {
   return compute.kind == ComputeKind::none ||
          (compute.kind == ComputeKind::alu &&
-          std::ranges::contains(fixed_operations, compute.opcode));
+          (std::ranges::contains(fixed_operations, compute.opcode) ||
+           floating_alu(compute.opcode)));
 }
 
 bool writes_mode_value(const Instruction &op) {

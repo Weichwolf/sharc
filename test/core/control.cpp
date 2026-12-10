@@ -4436,6 +4436,93 @@ void predicated_mode_register_moves(bool parallel) {
   }
 }
 
+enum class FloatingControlTarget : std::uint8_t { mode1, flags };
+
+void verify_floating_control_move(sharc::Core &core,
+                                  const sharc::NativeImage &image,
+                                  FloatingControlTarget target,
+                                  std::uint64_t x_sum,
+                                  bool select_x) {
+  constexpr auto simd = 1U << 21;
+  constexpr auto rnd32 = 1U << 16;
+  constexpr auto output = 2U;
+  constexpr auto level = 1U;
+  constexpr auto floating_status = 1U << 10;
+  constexpr auto two_and_quarter_plus_ulp = 0x4010000001ULL;
+  constexpr auto one = 0x3f80000000ULL;
+  constexpr auto half = 0x3f00000000ULL;
+  constexpr auto quarter = 0x3e80000000ULL;
+  constexpr auto three_quarters = 0x3f40000000ULL;
+  const bool writes_mode = target == FloatingControlTarget::mode1;
+  const auto parcels = core.state().instruction_set == sharc::InstructionSet::visa ? 3U : 1U;
+  auto initial = core.registers();
+  initial.mode1 = simd;
+  initial.flags = output;
+  initial.pe[0].astat = select_x ? 1 : 0;
+  initial.pe[1].astat = select_x ? 0 : 1;
+  initial.pe[0].data[0][1] = two_and_quarter_plus_ulp;
+  initial.pe[0].data[0][2] = one;
+  initial.pe[1].data[0][1] = half;
+  initial.pe[1].data[0][2] = quarter;
+  const std::uint32_t source = writes_mode ? simd | rnd32 : output | level;
+  initial.pe[0].data[0][6] = std::uint64_t{source} << 8;
+  fixture::install(core, image, initial);
+  const auto saved = core.save();
+
+  const auto first = core.run(1);
+  const auto after = core.registers();
+  check(fixture::completed(first, 1, 1) && after.pc == initial.pc + parcels &&
+            after.pe[0].data[0][6] == (select_x ? x_sum : initial.pe[0].data[0][6]) &&
+            after.pe[1].data[0][6] == (select_x ? 0 : three_quarters) &&
+            after.pe[0].astat == (select_x ? floating_status : 0) &&
+            after.pe[1].astat == (select_x ? 0 : floating_status),
+        "Parallel control move lost the old float context, operands or SIMD predicates");
+  const auto expected_mode = writes_mode && select_x ? simd | rnd32 : simd;
+  const auto expected_level = !writes_mode && select_x ? level : 0;
+  check(after.mode1 == expected_mode && after.flags == output &&
+            after.flag_latches == expected_level && core.flag_outputs() == output,
+        "Parallel floating ALU changed the old aliased control value or early pin drive");
+  const auto follower_cycles = writes_mode && select_x ? 2U : 1U;
+  check(fixture::completed(core.run(1), 1, follower_cycles) &&
+            core.flag_outputs() == (output | expected_level),
+        "Parallel floating control move advanced the wrong number of clocks");
+  const auto finished = core.state();
+  core.restore(saved);
+  check(fixture::completed(core.run(2), 2, 1U + follower_cycles) && core.state() == finished,
+        "Parallel floating control move changed under snapshot replay");
+}
+
+void floating_control_moves() {
+  constexpr auto visa = 0x1306a0U;
+  constexpr auto simd = 1U << 21;
+  constexpr auto rnd32 = 1U << 16;
+  constexpr std::uint64_t mode_move = 0x704139081612; // IF EQ F6 = F1 + F2, MODE1 = R6.
+  constexpr std::uint64_t flag_move = 0x70413a881612; // IF EQ F6 = F1 + F2, FLAGS = R6.
+  constexpr auto compact_nop = 0x000100000000ULL;
+  for (const auto target : {FloatingControlTarget::mode1, FloatingControlTarget::flags}) {
+    const auto packet = target == FloatingControlTarget::mode1 ? mode_move : flag_move;
+    fixture::Program program(std::array{packet, std::uint64_t{0}});
+    sharc::CodeSpan body;
+    fixture::append(body, packet);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    add_visa_code(program, visa, body.parcels);
+    program.code.variants.front().entries.push_back(visa);
+    for (const auto mode : fixture::numeric_modes) {
+      const auto image = sharc::Core::compile(
+          program.code,
+          {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{simd, simd | rnd32}});
+      const auto x_sum = mode == sharc::ExecutionMode::strict ? 0x4050000001ULL : 0x4050000000ULL;
+      for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+        for (const bool select_x : {false, true}) {
+          sharc::Core core(program.memory(), mode);
+          core.reset(set == sharc::InstructionSet::visa ? visa : fixture::code_address, set);
+          verify_floating_control_move(core, image, target, x_sum, select_x);
+        }
+      }
+    }
+  }
+}
+
 void disabled_core_timer_registers() {
   constexpr unsigned period_ureg = 0x6e;
   constexpr std::uint32_t period = 0x74638192;
@@ -5073,6 +5160,7 @@ int main() {
     mode_load_from_data_register();
     predicated_mode_register_moves(false);
     predicated_mode_register_moves(true);
+    floating_control_moves();
     disabled_core_timer_registers();
     visa_interrupt_return();
     for (const auto &arith : fixture::return_arithmetic) { visa_parallel_rti(arith); }
