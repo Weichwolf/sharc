@@ -4220,6 +4220,7 @@ constexpr auto classic = fixture::code_address;
 constexpr std::uint32_t visa = 0x130540;
 constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa;
 constexpr std::uint64_t conditional_dm = 0x52c039000000; // IF EQ MODE1 = DM(I1,M3).
+constexpr std::uint64_t add_r6_r4_r5 = 0x1645;
 constexpr auto program_bus = std::uint64_t{1} << 32;
 constexpr std::uint64_t compact_nop = 0x000100000000;
 constexpr std::uint32_t mode_cell = 0x80740;
@@ -4231,6 +4232,12 @@ constexpr std::uint32_t loaded_mode = simd | alternate_bank;
 constexpr std::uint32_t equal = 1;
 constexpr std::uint32_t modifier = 2;
 constexpr std::uint32_t result = 0x5631;
+constexpr unsigned int word_shift = 8;
+
+struct Packet {
+  bool visa{};
+  bool add{};
+};
 
 struct Expected {
   bool x;
@@ -4238,21 +4245,33 @@ struct Expected {
   std::uint32_t index;
 };
 
+void check_arithmetic(const sharc::Registers &registers, const Expected &item, bool add) {
+  const auto expected_x = add && item.x ? 3U << word_shift : 0;
+  const auto expected_y = add && item.y ? 7U << word_shift : 0;
+  check(registers.pe[0].data[0][6] == expected_x && registers.pe[0].data[1][6] == 0 &&
+            registers.pe[1].data[0][6] == expected_y && registers.pe[1].data[1][6] == 0,
+        "Parallel MODE1 load redirected the compute or used the wrong condition");
+}
+
 void check_case(sharc::Core &core,
                 const sharc::NativeImage &image,
                 const Expected &item,
                 unsigned int dag,
-                bool use_visa) {
-  const auto following = use_visa ? visa + 3 : classic + 1;
+                Packet packet) {
+  const auto following = packet.visa ? visa + 3 : classic + 1;
   sharc::Registers initial;
   initial.pc = classic;
   initial.mode1 = simd;
   initial.pe[0].astat = item.x ? equal : 0;
   initial.pe[1].astat = item.y ? equal : 0;
+  initial.pe[0].data[0][4] = 1U << word_shift;
+  initial.pe[0].data[0][5] = 2U << word_shift;
+  initial.pe[1].data[0][4] = 3U << word_shift;
+  initial.pe[1].data[0][5] = 4U << word_shift;
   initial.dag[0][dag + 1].index = item.x ? mode_cell : unknown_cell;
   initial.dag[0][dag + 3].modifier = modifier;
   fixture::install(core, image, initial);
-  if (use_visa) {
+  if (packet.visa) {
     check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa,
           "Classic entry did not reach the predicated VISA MODE1 load");
   }
@@ -4261,6 +4280,7 @@ void check_case(sharc::Core &core,
             core.registers().mode1 == (item.x ? loaded_mode : simd) &&
             core.registers().dag[0][dag + 1].index == item.index,
         "Predicated MODE1 transfer or DAG update used the wrong lane");
+  check_arithmetic(core.registers(), item, packet.add);
   const auto clocks = item.x ? 3U : 2U;
   const auto bank = item.x ? 1U : 0U;
   check(fixture::completed(core.run(2), 2, clocks) &&
@@ -4273,14 +4293,15 @@ void check_case(sharc::Core &core,
         "Predicated MODE1 load changed under snapshot replay");
 }
 
-void indexed_load(bool use_visa, sharc::MemorySpace bus) {
+void indexed_load(Packet packet, sharc::MemorySpace bus) {
   const bool program_space = bus == sharc::MemorySpace::program;
-  const auto conditional_load = conditional_dm | (program_space ? program_bus : 0);
+  const auto conditional_load =
+      conditional_dm | (program_space ? program_bus : 0) | (packet.add ? add_r6_r4_r5 : 0);
   const auto dag = program_space ? 8U : 0U;
   const auto marker = fixture::immediate(2, result);
   fixture::Program program(
-      std::array{use_visa ? jump_to_visa : conditional_load, std::uint64_t{}, marker, idle});
-  if (use_visa) {
+      std::array{packet.visa ? jump_to_visa : conditional_load, std::uint64_t{}, marker, idle});
+  if (packet.visa) {
     sharc::CodeSpan body;
     fixture::append(body, conditional_load);
     fixture::append(body, compact_nop, fixture::Width::short_word);
@@ -4303,7 +4324,7 @@ void indexed_load(bool use_visa, sharc::MemorySpace bus) {
         {.mode = arithmetic, .callbacks = {}, .mode1_contexts = std::vector{simd, loaded_mode}});
     for (const auto item : cases) {
       sharc::Core core(program.memory(storage, mode_word), arithmetic);
-      check_case(core, image, item, dag, use_visa);
+      check_case(core, image, item, dag, packet);
     }
   }
 }
@@ -4536,8 +4557,10 @@ int main() {
           indexed_mode_load(address, bus, form);
         }
       }
-      predicated_mode::indexed_load(false, bus);
-      predicated_mode::indexed_load(true, bus);
+      for (const bool add : {false, true}) {
+        predicated_mode::indexed_load({.add = add}, bus);
+        predicated_mode::indexed_load({.visa = true, .add = add}, bus);
+      }
     }
     mode_load_before_interrupt_return();
     visa_code_alias();

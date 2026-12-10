@@ -543,8 +543,7 @@ bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
   const bool register_offset = op.type == register_offset_memory_type;
   if (!absolute && !register_offset && op.type != memory_move_type) { return false; }
   const auto move = memory_move(op);
-  if (move.write || move.reg != reg || (!absolute && move.force_long)) { return false; }
-  return !register_offset || reg == flags_ureg || op.compute.kind == ComputeKind::none;
+  return !move.write && move.reg == reg && (absolute || !move.force_long);
 }
 
 bool loads_mode_from_memory(const Instruction &op) {
