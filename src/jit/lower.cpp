@@ -532,10 +532,13 @@ bool writes_mode_value(const Instruction &op) {
   if (op.type == immediate_move_type) {
     return ((op.word >> immediate_register_shift) & ureg_mask) == mode1_ureg;
   }
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  if (op.type != register_move_type) { return false; }
   const auto move = register_move(op);
   return !move.swap && move.destination == mode1_ureg &&
-         (user_status(move.source) || data_register(move.source));
+         (user_status(move.source) || data_register(move.source)) &&
+         (op.compute.kind == ComputeKind::none ||
+          (op.compute.kind == ComputeKind::alu &&
+           std::ranges::contains(fixed_operations, op.compute.opcode)));
 }
 
 bool loads_scalar_from_memory(const Instruction &op, unsigned reg) {
@@ -728,7 +731,8 @@ bool delayed(const Instruction &op) {
 }
 
 std::uint32_t mode_write_successor_mask(const Instruction &op) {
-  if (op.type == nop_type || writes_mode_bits(op) || writes_mode_value(op)) {
+  if (op.type == nop_type || writes_mode_bits(op) ||
+      (writes_mode_value(op) && op.compute.kind == ComputeKind::none)) {
     return supported_mode_data_bits;
   }
   // A plain unconditional RTI uses only the saved interrupt frame.
@@ -1490,7 +1494,7 @@ llvm::Value *resolved_phi(llvm::PHINode *phi) {
   return value;
 }
 
-struct ModeLoad {
+struct ModeWriteInput {
   llvm::Value *word{};
   llvm::Value *selected{};
 };
@@ -2252,11 +2256,13 @@ private:
                         llvm::Value *word,
                         bool partial,
                         llvm::Value *stall);
+  void
+  write_mode_instruction(Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void write_mode(const Values &values,
                   const Instruction &op,
                   llvm::Value *stall,
                   bool partial,
-                  ModeLoad memory = {});
+                  ModeWriteInput input = {});
   llvm::Value *
   mode_write_loop_ready(const Values &values, const Instruction &op, std::uint32_t write_mask);
   std::optional<std::uint32_t> mode_write_jump_target(const Instruction &op) const;
@@ -2742,17 +2748,36 @@ llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
   return builder_.CreateOr(loop_free, builder_.CreateAnd(single, owned));
 }
 
+void Lowering::write_mode_instruction(Values &values,
+                                      const Instruction &op,
+                                      llvm::Value *stall,
+                                      bool partial) {
+  if (op.compute.kind == ComputeKind::none) {
+    write_mode(values, op, stall, partial);
+    return;
+  }
+  const auto before = values;
+  auto *selected = compute_condition(before, op);
+  write_mode(before,
+             op,
+             stall,
+             partial,
+             {.selected = builder_.CreateExtractElement(selected, builder_.getInt32(0))});
+  compute_instruction(values, before, op.compute, selected);
+}
+
 void Lowering::write_mode(const Values &values,
                           const Instruction &op,
                           llvm::Value *stall,
                           bool partial,
-                          ModeLoad memory) {
-  const bool full = writes_mode_value(op) || memory.word != nullptr;
+                          ModeWriteInput input) {
+  const bool full = writes_mode_value(op) || input.word != nullptr;
   const auto write_mask = full ? writable_mode_bits : static_cast<std::uint32_t>(op.word);
   auto *previous = load(32, mode_slot);
-  auto *updated = updated_mode(values, op, previous, write_mask, memory.word);
-  auto *selected = memory.selected;
-  if (op.type == register_move_type && branch_condition(op) != true_condition) {
+  auto *updated = updated_mode(values, op, previous, write_mask, input.word);
+  auto *selected = input.selected;
+  if (selected == nullptr && op.type == register_move_type &&
+      branch_condition(op) != true_condition) {
     selected = scalar_move_condition(values, op);
   }
   if (selected != nullptr) { updated = builder_.CreateSelect(selected, updated, previous); }
@@ -4008,7 +4033,7 @@ void Lowering::instruction(Values &values,
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
   if (writes_mode(op)) {
-    write_mode(values, op, stall, partial);
+    write_mode_instruction(values, op, stall, partial);
     return;
   }
   if (writes_flag_value(op)) {
