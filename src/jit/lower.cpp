@@ -964,7 +964,7 @@ unsigned branch_modifier(const Instruction &op) {
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
   if (flag_condition(branch_condition(instruction)) &&
-      instruction.type != conditional_compute_type) {
+      instruction.type != conditional_compute_type && instruction.type != register_move_type) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,

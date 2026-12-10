@@ -2722,6 +2722,90 @@ void flag_predicated_compute() {
   }
 }
 
+enum class FlagRegisterMove : std::uint8_t { parallel, compact };
+constexpr std::uint32_t flag_move_visa = 0x130720;
+
+void check_flag_register_move(sharc::Core &core, FlagRegisterMove form, bool selected) {
+  const auto before = core.registers();
+  check(fixture::completed(core.run(1), 1, 1), "FLAG register move changed instruction timing");
+  const auto after = core.registers();
+  const bool parallel = form == FlagRegisterMove::parallel;
+  const unsigned source = parallel ? 1U : 2U;
+  constexpr std::array<std::uint64_t, 2> sums{5U << 8, 12U << 8};
+  for (unsigned lane = 0; lane < sums.size(); ++lane) {
+    const bool active = selected && (lane == 0 || before.mode1 == flag_compute_simd);
+    const auto &old_data = before.pe[lane].data[0];
+    const auto &data = after.pe[lane].data[0];
+    const auto move = active ? old_data[source] : old_data[3];
+    const bool computes = active && parallel;
+    const auto compute = computes ? sums[lane] : old_data[4];
+    check(data[3] == move && data[4] == compute &&
+              (computes || after.pe[lane].astat == before.pe[lane].astat),
+          "FLAG register move lost its pin predicate, lane or parallel operand");
+  }
+}
+
+void exercise_flag_register_moves(sharc::Core &core,
+                                  bool simd,
+                                  sharc::InstructionSet isa,
+                                  bool high) {
+  constexpr std::uint32_t pin = 1U << 4;
+  constexpr std::uint64_t source_x = 0x0000000d31;
+  constexpr std::uint64_t source_y = 0x00000011c6;
+  core.reset(isa == sharc::InstructionSet::visa ? flag_move_visa : fixture::code_address, isa);
+  auto state = core.registers();
+  state.mode1 = simd ? flag_compute_simd : 0;
+  state.flags = (pin << 1) | (high ? pin : 0);
+  state.flag_latches = high ? 0 : pin;
+  state.pe[0].astat = 1;
+  auto &x = state.pe[0].data[0];
+  auto &y = state.pe[1].data[0];
+  x[1] = source_x;
+  y[1] = source_y;
+  x[2] = 3U << 8;
+  y[2] = 7U << 8;
+  x[3] = 2U << 8;
+  y[3] = 5U << 8;
+  x[4] = raw_seed;
+  y[4] = raw_seed;
+  core.set_registers(state);
+  check_flag_register_move(core, FlagRegisterMove::parallel, high);
+  check_flag_register_move(core, FlagRegisterMove::parallel, !high);
+  if (isa == sharc::InstructionSet::visa) {
+    check_flag_register_move(core, FlagRegisterMove::compact, high);
+    check_flag_register_move(core, FlagRegisterMove::compact, !high);
+    check(core.registers().pc == flag_move_visa + 10,
+          "FLAG register moves lost the VISA parcel boundary");
+  }
+}
+
+void flag_predicated_register_moves() {
+  constexpr std::uint64_t positive = 0x701681801432; // IF FLAG2_IN R4 = R3 + R2, R3 = R1.
+  constexpr std::uint64_t negative = 0x703681801432; // IF NOT FLAG2_IN with the same operations.
+  fixture::Program program(std::array{positive, negative});
+  sharc::CodeSpan body;
+  fixture::append(body, positive);
+  fixture::append(body, negative);
+  // Type 5b IF FLAG2_IN / IF NOT FLAG2_IN R3 = R2.
+  constexpr std::array<std::uint16_t, 4> compact{0x7017, 0x01bf, 0x7037, 0x01bf};
+  body.parcels.insert(body.parcels.end(), compact.begin(), compact.end());
+  add_visa_code(program, flag_move_visa, body.parcels);
+  program.code.variants.front().entries.push_back(flag_move_visa);
+  for (const auto numeric : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code,
+        {.mode = numeric, .callbacks = {}, .mode1_contexts = std::vector{0U, flag_compute_simd}});
+    sharc::Core core(program.memory(), numeric);
+    (void)core.install(image, fixture::Program::variant_id);
+    for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      for (const bool simd : {false, true}) {
+        exercise_flag_register_moves(core, simd, isa, false);
+        exercise_flag_register_moves(core, simd, isa, true);
+      }
+    }
+  }
+}
+
 void visa_compact_compute() {
   constexpr std::uint32_t visa = 0x120220;
   constexpr std::uint64_t jump = 0x063e00000000;
@@ -4676,6 +4760,7 @@ int main() {
     flag_driver_latency();
     flag_toggle_feedback();
     flag_predicated_compute();
+    flag_predicated_register_moves();
     delayed_call_in_four_word_do();
     deferred_arithmetic_do_setup();
     deferred_delay_wake();
