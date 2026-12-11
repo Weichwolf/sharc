@@ -1481,6 +1481,9 @@ void loop_reentry_returns() {
                                          .operand = 0xfffffffd00,
                                          .first_result = 0xfffffffd00,
                                          .final_result = 0xfffffffd00};
+  // R5 = LEFTZ R1 counts the 31 zeros before R1's lowest bit.
+  constexpr LoopReturnArithmetic leading{
+      .compute = 0x288510, .operand = 0, .first_result = 0x1f00, .final_result = 0x1f00};
   constexpr LoopReturnArithmetic fast{.compute = floating.compute,
                                       .operand = floating.operand,
                                       .first_result = 0x4010000000,
@@ -1489,7 +1492,7 @@ void loop_reentry_returns() {
   for (const auto mode : fixture::numeric_modes) {
     const auto &float_sum = mode == sharc::ExecutionMode::strict ? floating : fast;
     for (const bool delayed : {false, true}) {
-      for (const auto &pattern : {fixed, float_sum, shift, product}) {
+      for (const auto &pattern : {fixed, float_sum, shift, product, leading}) {
         loop_reentry_return(sharc::InstructionSet::visa, pattern, delayed, mode);
         loop_reentry_return(sharc::InstructionSet::isa, pattern, delayed, mode);
       }
