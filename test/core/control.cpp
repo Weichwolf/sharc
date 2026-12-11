@@ -1476,6 +1476,11 @@ void loop_reentry_returns() {
   // R5 = LSHIFT R1 BY R2 with R1=1 and R2=2 on both loop passes.
   constexpr LoopReturnArithmetic shift{
       .compute = 0x200512, .operand = 0x200, .first_result = 0x400, .final_result = 0x400};
+  // R5 = R1 * R2 (SSI) multiplies 1 by -3 on both loop passes.
+  constexpr LoopReturnArithmetic product{.compute = 0x170512,
+                                         .operand = 0xfffffffd00,
+                                         .first_result = 0xfffffffd00,
+                                         .final_result = 0xfffffffd00};
   constexpr LoopReturnArithmetic fast{.compute = floating.compute,
                                       .operand = floating.operand,
                                       .first_result = 0x4010000000,
@@ -1484,7 +1489,7 @@ void loop_reentry_returns() {
   for (const auto mode : fixture::numeric_modes) {
     const auto &float_sum = mode == sharc::ExecutionMode::strict ? floating : fast;
     for (const bool delayed : {false, true}) {
-      for (const auto &pattern : {fixed, float_sum, shift}) {
+      for (const auto &pattern : {fixed, float_sum, shift, product}) {
         loop_reentry_return(sharc::InstructionSet::visa, pattern, delayed, mode);
         loop_reentry_return(sharc::InstructionSet::isa, pattern, delayed, mode);
       }

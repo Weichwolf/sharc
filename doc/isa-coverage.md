@@ -398,12 +398,15 @@ stack exceptions remain open.
 Type 11a RTS accepts single-function fixed and floating-point ALU computation,
 register-count LSHIFT, ASHIFT, ROT and the OR forms of LSHIFT and ASHIFT, and
 register-selected BSET, BCLR, BTGL and BTST in Classic and full-width VISA.
-Immediate and delayed transfers use the same compute subset. The return
-tests the old flags. Without ELSE, SISD computes unconditionally and SIMD
-computes in lanes that satisfy the condition. ELSE selects active lanes with
-the inverse condition. A refused stack pop publishes no compute effect.
-Installed fixtures cover the lane predicates, old SZ, split delays, snapshot
-replay, and a return from VISA to Classic with a short and a wide delay slot.
+Integer, fractional and floating-point multiplication to a data register also
+execute in both formats. Immediate and delayed transfers use the same compute
+subset. The return tests the old flags. Without ELSE, SISD computes
+unconditionally and SIMD computes in lanes that satisfy the condition. ELSE
+selects active lanes with the inverse condition. A refused stack pop publishes
+no compute effect.
+Installed fixtures cover the lane predicates, old SZ and MV, split delays,
+snapshot replay, and a return from VISA to Classic with a short and a wide
+delay slot.
 
 Type 11a RTI accepts the same compute subset in Classic and full-width VISA.
 Installed tests exercise IRQ2 status restore, P6 immediate and delayed
