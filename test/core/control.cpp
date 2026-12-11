@@ -1102,18 +1102,18 @@ void cache_rejects_program_follower() {
 constexpr auto parallel_return_entry = fixture::code_address;
 constexpr auto parallel_return_target = parallel_return_entry + 4;
 constexpr unsigned parallel_return_simd = 1U << 21;
-constexpr std::uint64_t rts_on_equal = 0x0a0000000000;
+constexpr std::uint64_t conditional_rts = 0x0a0000000000;
 constexpr std::uint64_t rts_else_compute = std::uint64_t{1} << 25;
 constexpr std::uint64_t rts_delayed = std::uint64_t{1} << 26;
 
-sharc::Registers parallel_return_registers(unsigned row, const fixture::ReturnArithmetic &arith) {
+sharc::Registers parallel_return_registers(unsigned row, const fixture::ReturnCompute &arith) {
   sharc::Registers regs;
   regs.pc = parallel_return_entry;
   regs.pc_stack[0] = parallel_return_target;
   regs.pc_stack_pointer = 1;
   regs.mode1 = (row & 4) != 0 ? parallel_return_simd : 0;
-  regs.pe[0].astat = row & 1;
-  regs.pe[1].astat = (row & 2) >> 1;
+  regs.pe[0].astat = (row & 1) != 0 ? arith.flag : 0;
+  regs.pe[1].astat = (row & 2) != 0 ? arith.flag : 0;
   for (auto &pe : regs.pe) { std::ranges::copy(arith.input, pe.data[0].begin()); }
   return regs;
 }
@@ -1122,7 +1122,7 @@ void verify_parallel_rts(sharc::Core &core,
                          unsigned row,
                          bool otherwise,
                          bool slots,
-                         const fixture::ReturnArithmetic &arith) {
+                         const fixture::ReturnCompute &arith) {
   const auto start = parallel_return_registers(row, arith);
   const bool dual = start.mode1 == parallel_return_simd;
   const bool x = (row & 1) != 0;
@@ -1141,8 +1141,10 @@ void verify_parallel_rts(sharc::Core &core,
   for (unsigned int lane = 0; lane < (dual ? 2U : 1U); ++lane) {
     const bool predicate = lane == 0 ? x : y;
     const bool selected = otherwise ? !predicate : !dual || predicate;
-    fixture::check(state.pe[lane].data[0][0] == (selected ? arith.sum : arith.input[0]),
+    fixture::check(state.pe[lane].data[0][0] == (selected ? arith.result : arith.input[0]),
                    "RTS selected the wrong compute lane");
+    fixture::check((state.pe[lane].astat & arith.flag) == (selected || !predicate ? 0 : arith.flag),
+                   "RTS computed with the wrong old status flag");
   }
   core.restore(before);
   fixture::check(!core.run(1).has_fault && core.registers() == state,
@@ -1159,9 +1161,9 @@ void verify_parallel_rts(sharc::Core &core,
   }
 }
 
-void parallel_rts(bool otherwise, bool slots, const fixture::ReturnArithmetic &arith) {
-  const auto word =
-      rts_on_equal | arith.compute | (otherwise ? rts_else_compute : 0) | (slots ? rts_delayed : 0);
+void parallel_rts(bool otherwise, bool slots, const fixture::ReturnCompute &arith) {
+  const auto word = conditional_rts | arith.predicate | arith.compute |
+                    (otherwise ? rts_else_compute : 0) | (slots ? rts_delayed : 0);
   const std::array words{
       word, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}};
   fixture::Program program(words);
@@ -1187,7 +1189,7 @@ void parallel_rts(bool otherwise, bool slots, const fixture::ReturnArithmetic &a
   }
 }
 
-void visa_parallel_rts(bool delayed_return, const fixture::ReturnArithmetic &arith) {
+void visa_parallel_rts(bool delayed_return, const fixture::ReturnCompute &arith) {
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::uint64_t jump = 0x063e00000000;
   constexpr std::uint32_t first_slot = visa + 3;
@@ -1199,7 +1201,7 @@ void visa_parallel_rts(bool delayed_return, const fixture::ReturnArithmetic &ari
       jump | visa, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}, std::uint64_t{0}};
   const std::uint16_t modifier = delayed_return ? 0x0400 : 0;
   const std::array<std::uint16_t, 7> parcels{
-      0x0a00,
+      static_cast<std::uint16_t>((conditional_rts | arith.predicate) >> 32),
       static_cast<std::uint16_t>(modifier | (arith.compute >> 16)),
       static_cast<std::uint16_t>(arith.compute),
       0x0001,
@@ -1216,7 +1218,7 @@ void visa_parallel_rts(bool delayed_return, const fixture::ReturnArithmetic &ari
         "Classic jump missed the full-width VISA return");
   check(fixture::completed(core.run(1), 1, delayed_return ? 1 : 4) &&
             core.registers().pc == (delayed_return ? first_slot : parallel_return_target) &&
-            core.registers().pe[0].data[0][0] == arith.sum &&
+            core.registers().pe[0].data[0][0] == arith.result &&
             core.registers().pc_stack_pointer == 0,
         "VISA return did not compute and pop at the instruction boundary");
   if (!delayed_return) { return; }
@@ -1370,8 +1372,8 @@ void finish_loop_return_delay(sharc::Core &core,
 struct LoopReturnArithmetic {
   std::uint64_t compute;
   std::uint64_t operand;
-  std::uint64_t first_sum;
-  std::uint64_t final_sum;
+  std::uint64_t first_result;
+  std::uint64_t final_result;
 };
 
 void loop_reentry_return(sharc::InstructionSet callee_set,
@@ -1434,7 +1436,7 @@ void loop_reentry_return(sharc::InstructionSet callee_set,
         "classic DO did not enter its declared loop callee");
   const auto pending = core.save();
   check(core.run(2).progress.instructions == 2 &&
-            core.registers().pe[0].data[0][5] == arithmetic.first_sum,
+            core.registers().pe[0].data[0][5] == arithmetic.first_result,
         "RTS (LR) did not publish the parallel arithmetic with the return");
   if (delayed_return) { finish_loop_return_delay(core, routine + (visa ? 6 : 2), callee_set); }
   check(core.registers().pc == continuation &&
@@ -1451,7 +1453,7 @@ void loop_reentry_return(sharc::InstructionSet callee_set,
             core.registers().pe[0].data[0][0] == 2 * raw_one &&
             core.registers().pe[0].data[0][3] == 2 * raw_one &&
             core.registers().pe[0].data[0][4] == 2 * raw_one &&
-            core.registers().pe[0].data[0][5] == arithmetic.final_sum &&
+            core.registers().pe[0].data[0][5] == arithmetic.final_result &&
             core.registers().pe[0].data[0][6] == (delayed_return ? 2 * raw_one : 0),
         "RTS (LR) repeated or skipped a classic iteration or its callee");
   const auto completed = core.state();
@@ -1465,23 +1467,26 @@ void loop_reentry_return(sharc::InstructionSet callee_set,
 void loop_reentry_returns() {
   constexpr LoopReturnArithmetic compact{};
   constexpr LoopReturnArithmetic fixed{
-      .compute = 0x1551, .operand = 0, .first_sum = 0x100, .final_sum = 0x200};
+      .compute = 0x1551, .operand = 0, .first_result = 0x100, .final_result = 0x200};
   // F5 = F5 + F2 with 2.25 plus one 40-bit unit in the last place.
   constexpr LoopReturnArithmetic floating{.compute = 0x81552,
                                           .operand = 0x4010000001,
-                                          .first_sum = 0x4010000001,
-                                          .final_sum = 0x4090000001};
+                                          .first_result = 0x4010000001,
+                                          .final_result = 0x4090000001};
+  // R5 = LSHIFT R1 BY R2 with R1=1 and R2=2 on both loop passes.
+  constexpr LoopReturnArithmetic shift{
+      .compute = 0x200512, .operand = 0x200, .first_result = 0x400, .final_result = 0x400};
   constexpr LoopReturnArithmetic fast{.compute = floating.compute,
                                       .operand = floating.operand,
-                                      .first_sum = 0x4010000000,
-                                      .final_sum = 0x4090000000};
+                                      .first_result = 0x4010000000,
+                                      .final_result = 0x4090000000};
   loop_reentry_return(sharc::InstructionSet::visa, compact, false, sharc::ExecutionMode::strict);
   for (const auto mode : fixture::numeric_modes) {
     const auto &float_sum = mode == sharc::ExecutionMode::strict ? floating : fast;
     for (const bool delayed : {false, true}) {
-      for (const auto &sum : {fixed, float_sum}) {
-        loop_reentry_return(sharc::InstructionSet::visa, sum, delayed, mode);
-        loop_reentry_return(sharc::InstructionSet::isa, sum, delayed, mode);
+      for (const auto &pattern : {fixed, float_sum, shift}) {
+        loop_reentry_return(sharc::InstructionSet::visa, pattern, delayed, mode);
+        loop_reentry_return(sharc::InstructionSet::isa, pattern, delayed, mode);
       }
     }
   }
@@ -5589,18 +5594,18 @@ void visa_interrupt_return() {
         "unframed compact RTI lost its fault encoding or consumed a stack cell");
 }
 
-void visa_parallel_rti(const fixture::ReturnArithmetic &arith) {
+void visa_parallel_rti(const fixture::ReturnCompute &arith) {
   constexpr std::uint32_t handler = 0x120400;
   constexpr std::uint64_t jump_to_visa = 0x063e00000000;
   constexpr std::uint32_t interrupt_enable = 1U << 12;
   constexpr std::uint32_t p6_enable = 1U << 10;
   constexpr sharc::InterruptRequest request{.source = 17, .vector = fixture::code_address + 0x20};
-  const std::array return_add{std::uint16_t{0x0b3e},
-                              static_cast<std::uint16_t>(arith.compute >> 16),
-                              static_cast<std::uint16_t>(arith.compute)};
+  const std::array return_parcels{std::uint16_t{0x0b3e},
+                                  static_cast<std::uint16_t>(arith.compute >> 16),
+                                  static_cast<std::uint16_t>(arith.compute)};
   fixture::Program program(std::array{std::uint64_t{0}});
   program.add_span(request.vector, std::array{jump_to_visa | handler});
-  add_visa_code(program, handler, return_add);
+  add_visa_code(program, handler, return_parcels);
   program.code.variants.front().interrupt_vectors = {request};
   const auto native = sharc::Core::compile(program.code);
   sharc::Core core(program.memory());
@@ -5617,7 +5622,7 @@ void visa_parallel_rti(const fixture::ReturnArithmetic &arith) {
         "Classic interrupt vector missed full-width VISA RTI");
   check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == fixture::code_address &&
             core.state().instruction_set == sharc::InstructionSet::isa &&
-            core.registers().pe[0].data[0][0] == arith.sum &&
+            core.registers().pe[0].data[0][0] == arith.result &&
             core.registers().pc_stack_pointer == 0 && core.registers().lirptl == p6_enable,
         "VISA arithmetic RTI did not restore the Classic continuation and acknowledge P6");
 }
@@ -6036,7 +6041,7 @@ int main() {
     deferred_delay_wake();
     cache_invalidation();
     cache_rejects_program_follower();
-    for (const auto &arith : fixture::return_arithmetic) {
+    for (const auto &arith : fixture::return_computations) {
       for (const bool slots : {false, true}) {
         visa_parallel_rts(slots, arith);
         for (const bool otherwise : {false, true}) { parallel_rts(otherwise, slots, arith); }
@@ -6108,7 +6113,7 @@ int main() {
     floating_control_moves();
     disabled_core_timer_registers();
     visa_interrupt_return();
-    for (const auto &arith : fixture::return_arithmetic) { visa_parallel_rti(arith); }
+    for (const auto &arith : fixture::return_computations) { visa_parallel_rti(arith); }
     for (const auto bus : {sharc::MemorySpace::data, sharc::MemorySpace::program}) {
       for (const auto form :
            {IndexedModeForm::isa, IndexedModeForm::visa_full, IndexedModeForm::visa_compact}) {

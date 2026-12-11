@@ -396,22 +396,23 @@ reentry uses RTS (LR), and admitted interrupt return uses RTI. Architectural
 stack exceptions remain open.
 
 Type 11a RTS accepts single-function fixed and floating-point ALU computation
+and register-count LSHIFT, ASHIFT, ROT, and the OR forms of LSHIFT and ASHIFT
 in Classic and full-width VISA, with immediate and delayed transfers. The return
-tests the old flags. Without ELSE, SISD computes unconditionally and SIMD computes in lanes
-that satisfy the condition. ELSE selects active lanes with the inverse
-condition. A refused stack pop publishes no arithmetic effect. Installed
-fixtures cover the lane predicates, split delays, snapshot replay, and a
-return from VISA to Classic with a short and a wide delay slot.
+tests the old flags. Without ELSE, SISD computes unconditionally and SIMD
+computes in lanes that satisfy the condition. ELSE selects active lanes with
+the inverse condition. A refused stack pop publishes no compute effect.
+Installed fixtures cover the lane predicates, old SZ, split delays, snapshot
+replay, and a return from VISA to Classic with a short and a wide delay slot.
 
-Type 11a RTI accepts the same ALU subset in Classic and full-width VISA.
+Type 11a RTI accepts the same compute subset in Classic and full-width VISA.
 Installed tests exercise IRQ2 status restore, P6 immediate and delayed
 return, and refusal before compute for an invalid frame. The programming
 restriction on delayed return from an IRQx or timer ISR with an automatic
 status frame produces a precise refusal before the return or either slot.
 See Programming Reference 2.4, page 4-15.
 
-Type 11a RTS (LR) accepts the same fixed and single-function floating ALU subset
-in Classic and full-width VISA, with immediate and delayed reentry. Installed
+Type 11a RTS (LR) accepts the same compute subset in Classic and full-width
+VISA, with immediate and delayed reentry. Installed
 fixtures check writeback before the delay slots, the inherited loop endpoints
 and counters, the termination frame, and replay from a split delay into a
 Classic counted loop in Strict and FastFP32.

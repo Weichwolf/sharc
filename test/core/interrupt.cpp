@@ -1362,12 +1362,12 @@ void irq_delayed_flag_return(sharc::ExecutionMode mode, DelayedIrqEncoding encod
 
 void irq_parallel_return(sharc::InterruptRequest request,
                          bool slots,
-                         const fixture::ReturnArithmetic &arith) {
-  constexpr std::uint32_t az = 1;
-  constexpr std::uint64_t return_equal = 0x0b0000000000;
+                         const fixture::ReturnCompute &arith) {
+  constexpr std::uint64_t conditional_rti = 0x0b0000000000;
   constexpr std::uint64_t delay_modifier = std::uint64_t{1} << 26;
   const std::array main{std::uint64_t{0}};
-  const std::array handler{return_equal | arith.compute | (slots ? delay_modifier : 0),
+  const std::array handler{conditional_rti | arith.predicate | arith.compute |
+                               (slots ? delay_modifier : 0),
                            std::uint64_t{0},
                            std::uint64_t{0}};
   fixture::Program program(main);
@@ -1381,7 +1381,7 @@ void irq_parallel_return(sharc::InterruptRequest request,
   initial.imask = irq2_mask;
   initial.irptl = irq2_mask;
   initial.lirptl = p6_enable | p6_latch;
-  initial.pe[0].astat = az;
+  initial.pe[0].astat = arith.flag;
   std::ranges::copy(arith.input, initial.pe[0].data[0].begin());
   fixture::install(core, native, initial);
   core.interrupt(request);
@@ -1394,7 +1394,7 @@ void irq_parallel_return(sharc::InterruptRequest request,
         "an invalid interrupt frame published parallel arithmetic");
   core.restore(entered);
   check(fixture::completed(core.run(1), 1, slots ? 1 : 4) &&
-            core.registers().pe[0].data[0][0] == arith.sum &&
+            core.registers().pe[0].data[0][0] == arith.result &&
             core.registers().pc_stack_pointer == 0,
         "RTI did not commit its parallel arithmetic and stack pop together");
   const auto returned = core.state();
@@ -1405,10 +1405,10 @@ void irq_parallel_return(sharc::InterruptRequest request,
     check(core.registers().pc == request.vector + 1 && fixture::completed(core.run(2), 2, 3),
           "parallel RTI did not retire both delay slots");
   }
-  const auto expected_flags = request.source == irq2.source ? az : 0;
+  const auto expected_flags = request.source == irq2.source ? arith.flag : 0;
   const auto restored = core.registers();
   check(restored.pc == base && restored.status_depth == 0 &&
-            (restored.pe[0].astat & az) == expected_flags &&
+            (restored.pe[0].astat & arith.flag) == expected_flags &&
             !core.interrupt_latched(request.source),
         "parallel RTI corrupted the original continuation, ASTAT or source latch");
 }
@@ -1676,7 +1676,7 @@ int main() {
     irq_stack_limits();
     irq_during_pc_stack_write();
     irq_conditional_return();
-    for (const auto &arith : fixture::return_arithmetic) {
+    for (const auto &arith : fixture::return_computations) {
       irq_parallel_return(irq2, false, arith);
       irq_parallel_return(p6, false, arith);
       irq_parallel_return(p6, true, arith);
