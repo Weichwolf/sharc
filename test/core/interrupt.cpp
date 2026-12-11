@@ -1395,6 +1395,7 @@ void irq_parallel_return(sharc::InterruptRequest request,
   core.restore(entered);
   check(fixture::completed(core.run(1), 1, slots ? 1 : 4) &&
             core.registers().pe[0].data[0][0] == arith.result &&
+            core.registers().pe[0].data[0][3] == arith.difference &&
             core.registers().pc_stack_pointer == 0,
         "RTI did not commit its parallel arithmetic and stack pop together");
   const auto returned = core.state();
