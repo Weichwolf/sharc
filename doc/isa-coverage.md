@@ -385,10 +385,12 @@ condition. A refused stack pop publishes no arithmetic effect. Installed
 fixtures cover the lane predicates, split delays, snapshot replay, and a
 return from VISA to Classic with a short and a wide delay slot.
 
-Type 11a RTI accepts the same ALU subset in Classic and immediate
-full-width VISA. Installed tests exercise IRQ2 status restore, P6 immediate and
-Classic delayed return, and refusal before compute for an invalid frame.
-RTI with delayed restoration of a saved status frame remains open.
+Type 11a RTI accepts the same ALU subset in Classic and full-width VISA.
+Installed tests exercise IRQ2 status restore, P6 immediate and delayed
+return, and refusal before compute for an invalid frame. The programming
+restriction on delayed return from an IRQx or timer ISR with an automatic
+status frame produces a precise refusal before the return or either slot.
+See Programming Reference 2.4, page 4-15.
 
 Type 11a RTS (LR) accepts the same fixed and single-function floating ALU subset
 in Classic and full-width VISA, with immediate and delayed reentry. Installed
@@ -707,12 +709,14 @@ the branch has no parallel compute. The fixtures check the signed index
 modifier, unchanged DAG state, both branch decisions, two VISA caller slots
 and the tagged continuation. Plain Classic Type 11a and compact Type 11c RTS
 sample the same pin. Their installed fixtures check the saved call frame,
-untaken fallthrough and snapshot replay in SISD and SIMD. Immediate RTI
-also accepts pin predicates in Classic, full-width VISA and compact VISA
+untaken fallthrough and snapshot replay in SISD and SIMD. RTI also accepts
+pin predicates in Classic, full-width VISA and compact VISA
 (Programming Reference 2.4, pages 9-44 through 9-47).
 The installed fixtures verify taken and untaken paths, the sampled pin
 versus the output latch, status frame ownership, the original continuation,
-and snapshot replay in both numeric modes. Pin-predicated delayed RTI, RTS
+and snapshot replay in both numeric modes. Delayed P6 fixtures restore the
+interrupted instruction set after both slots and verify mixed VISA slot
+widths, the refill clock and replay from the second slot. Pin-predicated RTS
 with loop reentry, parallel compute with a pin-predicated branch, loop-abort
 jumps and hardware DO/UNTIL remain open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
