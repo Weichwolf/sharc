@@ -58,12 +58,12 @@ branches in both directions, pushes a short-word CALL return address, runs a
 single uncompressed counted body and returns through compact RTS. Mixed-length
 sequential PC, buffered loop state, grouped execution, changed parcel detection
 and code alias refusal have independent expectations. The single-instruction
-loop uses an immediate count of at least two and a three-parcel body. A
-two-instruction VISA counted loop also uses an immediate count of at least two
-and two full-width instructions. Its first issue includes the one-clock
-Decode stall from Tables 4-22 and 4-23. The buffered tail follows the declared
-parcel widths after the last iteration. Fixtures cover both count cases,
-Fetch1 and Decode addresses, counter expiry, arithmetic and grouped replay.
+loop and the two-instruction loop use full-width bodies and accept immediate
+and register counts. The first issue includes the Decode stall from Tables
+4-17 through 4-24. The buffered tail follows the declared parcel widths
+after the last iteration. Fixtures cover the zero-count wrap prefix, the
+extra stalls at count one, the count register's upper 32 bits, Fetch1 and
+Decode addresses, counter expiry, arithmetic and grouped replay.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction

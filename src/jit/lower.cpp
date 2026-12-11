@@ -6927,12 +6927,19 @@ Lowering::ShortLookahead Lowering::short_lookahead(std::uint32_t pc,
   } else if (shape.length == 2) {
     auto *compact_fill = builder_.CreateAnd(startup, compact);
     decode = builder_.CreateSelect(compact_fill, builder_.getInt64(shape.end), decode);
-    fetch = builder_.CreateSelect(compact_fill, builder_.getInt64(shape.end + 2), fetch);
+    const auto following = shape.short_visa_tail ? (*shape.short_visa_tail)[1] : shape.end + 2;
+    fetch = builder_.CreateSelect(compact_fill, builder_.getInt64(following), fetch);
   } else if (shape.length == 3) {
     auto *compact_fetch = builder_.CreateSelect(
         startup, builder_.getInt64(shape.end), builder_.getInt64(shape.end + 1));
     fetch = builder_.CreateSelect(compact, compact_fetch, fetch);
     decode = builder_.CreateSelect(compact, builder_.getInt64(shape.end), decode);
+  }
+  if (shape.length == 1 && shape.short_visa_tail) {
+    auto *done = builder_.CreateICmpEQ(left, builder_.getInt64(0));
+    const auto &tail = *shape.short_visa_tail;
+    fetch = builder_.CreateSelect(done, builder_.getInt64(tail[loop_fetch_distance]), fetch);
+    decode = builder_.CreateSelect(done, builder_.getInt64(tail[loop_decode_distance]), decode);
   }
   return {.fetch = fetch, .decode = decode};
 }
@@ -8978,12 +8985,11 @@ void measure_visa_loop(const InstructionMap &code,
     }
   }
   if (shape.length >= tail.size()) { shape.fetch_sample = tail[shape.length % tail.size()]; }
-  const auto count = static_cast<std::uint16_t>(setup.word >> immediate_count_shift);
-  if (shape.short_body() && (shape.length > 2 || register_count(setup) || count < 2)) {
+  if (shape.short_body() && shape.length > 2) {
     reject(setup, identity, FaultReason::unsupported_instruction, "short VISA DO is unqualified");
   }
-  if (shape.length == 2) {
-    // Both body instructions are full width. The instructions after the
+  if (shape.short_body()) {
+    // The short body uses full-width instructions. The instructions after the
     // endpoint can have any VISA width when the buffered final turn drains.
     auto &addresses = shape.short_visa_tail.emplace();
     auto next = (shape.end + shape.address_units) & maximum_pc;
