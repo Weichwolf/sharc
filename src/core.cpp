@@ -525,6 +525,13 @@ struct Core::Impl {
     }
     pointers[detail::interrupt_frame_slot] = &interrupt_frame_guard;
     pointers[detail::status_depth_slot] = &state.registers.status_depth;
+    for (std::size_t index = 0; index < state.registers.status_stack.size(); ++index) {
+      auto &frame = state.registers.status_stack[index];
+      const auto slot = detail::status_frame_slot + (index * detail::status_frame_words);
+      pointers[slot] = &frame.mode1;
+      pointers[slot + 1] = &frame.astat_x;
+      pointers[slot + 2] = &frame.astat_y;
+    }
     pointers[detail::progress_cycle_slot] = &state.progress.base_cycles;
     pointers[detail::interrupt_deadline_slot] = &loops.interrupt_deadline;
     pointers[detail::previous_interrupt_mask_slot] = &interrupt_mask_effect.previous;
@@ -618,6 +625,22 @@ struct Core::Impl {
     return result;
   }
 
+  RunResult memory_failure(const detail::ControlWords &control, detail::NativeExit reason) {
+    const char *message = ": access denied or no prepared data binding";
+    if (reason == detail::NativeExit::code_alias) {
+      message = ": store may alias prepared instruction storage";
+    } else if (reason == detail::NativeExit::unsupported_memory_width) {
+      message = ": combined PX requires a short, packed 48-bit or long-word access";
+    }
+    return encoded_failure(
+        control,
+        "memory space " + std::to_string(control[detail::memory_space]) + ", address " +
+            std::to_string(control[detail::memory_address]) +
+            (control[detail::fault_memory_write] != 0 ? ", write" : ", read") + message,
+        reason == detail::NativeExit::access_fault ? FaultReason::access_fault
+                                                   : FaultReason::unsupported_feature);
+  }
+
   std::optional<RunResult> native_failure(const detail::ControlWords &control, Progress progress) {
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
     RunResult result;
@@ -625,25 +648,13 @@ struct Core::Impl {
       case detail::NativeExit::unsupported_memory:
       case detail::NativeExit::unsupported_memory_width:
       case detail::NativeExit::access_fault:
-      case detail::NativeExit::code_alias: {
-        const char *message = ": access denied or no prepared data binding";
-        if (reason == detail::NativeExit::code_alias) {
-          message = ": store may alias prepared instruction storage";
-        } else if (reason == detail::NativeExit::unsupported_memory_width) {
-          message = ": combined PX requires a short, packed 48-bit or long-word access";
-        }
-        result = encoded_failure(
-            control,
-            "memory space " + std::to_string(control[detail::memory_space]) + ", address " +
-                std::to_string(control[detail::memory_address]) +
-                (control[detail::fault_memory_write] != 0 ? ", write" : ", read") + message,
-            reason == detail::NativeExit::access_fault ? FaultReason::access_fault
-                                                       : FaultReason::unsupported_feature);
-        break;
-      }
+      case detail::NativeExit::code_alias: result = memory_failure(control, reason); break;
       case detail::NativeExit::unsupported_stack:
         result = fail(FaultReason::unsupported_feature,
                       "PC stack underflow, overflow or tagged continuation is not implemented");
+        break;
+      case detail::NativeExit::unsupported_status_stack:
+        result = encoded_failure(control, "status stack overflow or underflow");
         break;
       case detail::NativeExit::unsupported_pc_stack_write:
       case detail::NativeExit::unsupported_pc_stack_pointer_write:
@@ -1369,7 +1380,8 @@ void Core::set_registers(const Registers &registers) {
       registers.daddr > detail::maximum_pc ||
       registers.pc_stack_pointer > overflowed_pc_stack_pointer ||
       registers.loop_address_depth > 6 || registers.loop_counter_depth > 6 ||
-      registers.status_depth > 15 || (registers.flag_latches & detail::flag_direction_mask) != 0) {
+      registers.status_depth > Registers::status_stack_capacity ||
+      (registers.flag_latches & detail::flag_direction_mask) != 0) {
     throw std::invalid_argument("register address, stack pointer or FLAGS latch out of range");
   }
   for (const auto frame : registers.pc_stack) {

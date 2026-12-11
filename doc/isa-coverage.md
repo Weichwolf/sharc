@@ -300,7 +300,14 @@ MODE1 restoration on RTI. Classic and VISA Type 14a, Type 15a/15b and
 Type 3a/3b memory transfers use the same shared register. Internal data has
 one effect clock and external data has two (Table A-11). The fixtures cover
 Classic and compact VISA addressing, PEx selection, fault ordering, postmodification,
-overlapping effect deadlines and snapshot replay. Explicit PUSH STS remains open.
+overlapping effect deadlines and snapshot replay.
+
+Standalone Classic and full-width VISA Type 20a PUSH STS and POP STS save
+and restore MODE1 and both ASTAT lanes. PUSH STS applies the effective MMASK
+and the following decode cycle accounts for the MODE1 write on either
+operation. The installed fixtures check both numeric modes, exact clock
+counts, snapshots and precise refusal at the stack limits. Combined stack
+opcodes and hardware overflow side effects remain open.
 
 Standalone classic Type 20a FLUSH CACHE invalidates the tracked cache after
 one processor clock from internal RAM or two from external memory. The

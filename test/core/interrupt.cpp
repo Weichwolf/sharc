@@ -253,6 +253,122 @@ void irq_mode_mask_load(sharc::ExecutionMode mode) {
         "selected MMASK read did not postmodify the DAG once");
 }
 
+constexpr std::uint64_t push_status = 0x172000000000;
+constexpr std::uint64_t pop_status = 0x171000000000;
+constexpr auto status_test_mode = interrupt_enable | saturate | simd;
+constexpr auto status_test_mask = saturate | simd;
+
+void check_software_status_stack(sharc::Core &core,
+                                 std::uint32_t entry,
+                                 sharc::InstructionSet isa) {
+  core.reset(entry, isa);
+  auto initial = core.registers();
+  initial.mode1 = status_test_mode;
+  initial.mmask = status_test_mask;
+  initial.pe[0].astat = 1;
+  initial.pe[1].astat = 4;
+  core.set_registers(initial);
+  const auto before = core.save();
+  check(fixture::completed(core.run(1), 1, 1), "PUSH STS did not retire");
+  const auto pushed = core.registers();
+  check(pushed.mode1 == interrupt_enable && pushed.mmask == status_test_mask &&
+            pushed.status_depth == 1 && (pushed.pe[0].stky & status_empty) == 0 &&
+            pushed.status_stack[0] ==
+                sharc::StatusFrame{.mode1 = status_test_mode, .astat_x = 1, .astat_y = 4},
+        "PUSH STS did not save both status lanes and apply the mode mask");
+  check(fixture::completed(core.run(1), 1, 2), "PUSH STS did not hold Decode once");
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().pe[0].astat == 2 &&
+            core.registers().pe[1].astat == 8,
+        "fixture did not change both status lanes after pushing them");
+  check(fixture::completed(core.run(1), 1, 1), "POP STS did not retire");
+  const auto popped = core.registers();
+  check(popped.mode1 == status_test_mode && popped.mmask == status_test_mask &&
+            popped.status_depth == 0 && (popped.pe[0].stky & status_empty) != 0 &&
+            popped.pe[0].astat == 1 && popped.pe[1].astat == 4,
+        "POP STS did not restore the saved mode and both status lanes");
+  check(fixture::completed(core.run(1), 1, 2), "POP STS did not hold Decode once");
+  const auto final = core.state();
+  core.restore(before);
+  check(fixture::completed(core.run(6), 6, 8) && core.state() == final,
+        "software status stack changed under a grouped execution grant");
+}
+
+void check_status_stack_limit(sharc::Core &core, std::uint32_t pc, bool full) {
+  core.reset(pc);
+  auto initial = core.registers();
+  if (full) { initial.status_depth = sharc::Registers::status_stack_capacity; }
+  initial.mode1 = status_test_mode;
+  core.set_registers(initial);
+  const auto stop = core.run(1);
+  check(stop.has_fault && stop.progress == sharc::Progress{} && stop.fault.address == pc &&
+            stop.fault.instruction == (full ? push_status : pop_status) &&
+            core.registers() == initial,
+        "software status stack limit did not report a precise instruction fault");
+}
+
+void check_pending_status_mask(sharc::Core &core, std::uint32_t entry) {
+  core.reset(entry);
+  auto initial = core.registers();
+  initial.mode1 = status_test_mode;
+  initial.mmask = saturate;
+  core.set_registers(initial);
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().mmask == simd &&
+            core.registers().mode1 == (interrupt_enable | simd) &&
+            core.registers().status_stack[0].mode1 == status_test_mode,
+        "PUSH STS sampled an external mask before its effect clock");
+  check(fixture::completed(core.run(1), 1, 2) &&
+            core.registers().mode1 == (interrupt_enable | simd),
+        "The deferred mask changed MODE1 after the push had already sampled it");
+}
+
+void software_status_stack(sharc::ExecutionMode mode) {
+  constexpr unsigned astat_x = 0x76;
+  constexpr unsigned astat_y = 0x77;
+  constexpr std::uint32_t visa = 0x120800;
+  constexpr auto pop_entry = base + 4;
+  constexpr auto pending_entry = base + 0x30;
+  constexpr std::uint32_t ram_id = 49;
+  constexpr std::uint64_t read_external_mask = 0x107300000000 | external_mask_address;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::array<std::uint16_t, 16> parcels{0x1720,
+                                                  0x0000,
+                                                  0x0000,
+                                                  0x0001, // PUSH STS; NOP.
+                                                  0x0f76,
+                                                  0x0000,
+                                                  0x0002, // ASTATx = 2.
+                                                  0x0f77,
+                                                  0x0000,
+                                                  0x0008, // ASTATy = 8.
+                                                  0x1710,
+                                                  0x0000,
+                                                  0x0000,
+                                                  0x0001, // POP STS; NOP.
+                                                  0x0081,
+                                                  0x0001}; // IDLE; NOP.
+  fixture::Program program(std::array{push_status,
+                                      nop,
+                                      fixture::immediate(astat_x, 2),
+                                      fixture::immediate(astat_y, 8),
+                                      pop_status,
+                                      nop,
+                                      idle});
+  program.add_span(pending_entry, std::array{read_external_mask, push_status, nop, idle});
+  auto &variant = program.code.variants.front();
+  variant.entries.insert(variant.entries.end(), {pop_entry, pending_entry, visa});
+  variant.layout.regions.push_back(fixture::normal_region(external_mask_address, 1, ram_id));
+  fixture::add_visa_code(program, visa, parcels);
+  const auto native = fixture::compile(program.code, mode);
+  std::array external{simd};
+  sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(external))), mode);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  check_software_status_stack(core, base, sharc::InstructionSet::isa);
+  check_software_status_stack(core, visa, sharc::InstructionSet::visa);
+  check_pending_status_mask(core, pending_entry);
+  check_status_stack_limit(core, base, true);
+  check_status_stack_limit(core, pop_entry, false);
+}
+
 void lirptl_mask_write(sharc::ExecutionMode mode) {
   constexpr std::uint64_t set = 0x140d00000000 | p6_enable;
   constexpr std::uint64_t clear = 0x142d00000000 | p6_enable;
@@ -1059,6 +1175,7 @@ int main() {
       irq_mode_bit_write(mode);
       irq_mode_mask_write(mode);
       irq_mode_mask_load(mode);
+      software_status_stack(mode);
       irq_control_bits(mode);
       irq_mask_write(mode);
       lirptl_mask_write(mode);
