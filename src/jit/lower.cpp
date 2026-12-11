@@ -1198,16 +1198,19 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
            FaultReason::unsupported_instruction,
            "memory transfer involving a system register is not lowered");
   }
-  // An immediate-offset DM load uses the index without consuming the modifier.
-  // Admit the narrow full-width modifier load required by ADSP-21489 programs.
+  // An immediate-offset DM load reads the address index before writeback.
+  // The ADSP-21489 compatibility forms write a modifier or a distinct base/index pair.
   constexpr unsigned modifier_register_class = 2;
-  const bool immediate_modifier_load =
-      instruction.type == memory_move_type && instruction.bits == full_instruction_bits &&
-      move.space == MemorySpace::data && !move.write && !move.force_long &&
-      (move.reg >> 4) == modifier_register_class;
-  const bool same_address_dag = (move.reg & 15) / 8 == move.index / 8;
-  if (move.addressing != MemoryAddressing::absolute && same_address_dag &&
-      !immediate_modifier_load) {
+  constexpr unsigned base_register_class = 4;
+  const auto register_class = move.reg >> 4;
+  const auto target_index = move.reg & 15;
+  const bool base_load = register_class == base_register_class && target_index != move.index;
+  const bool compatible_load = instruction.type == memory_move_type &&
+                               instruction.bits == full_instruction_bits &&
+                               move.space == MemorySpace::data && !move.write && !move.force_long &&
+                               (register_class == modifier_register_class || base_load);
+  const bool same_address_dag = target_index / 8 == move.index / 8;
+  if (move.addressing != MemoryAddressing::absolute && same_address_dag && !compatible_load) {
     reject(instruction,
            identity,
            FaultReason::invalid_encoding,
