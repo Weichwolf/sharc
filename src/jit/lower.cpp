@@ -1160,7 +1160,11 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
       instruction.compute.kind == ComputeKind::alu && (fixed || floating_alu(opcode));
   const bool qualified_shift = instruction.compute.kind == ComputeKind::shifter &&
                                std::ranges::contains(shift::count_ops, opcode);
-  const bool qualified_compute = qualified_alu || qualified_shift;
+  const bool register_product =
+      opcode >= product_opcode && opcode < mac_opcode && (opcode & destination_mr) == 0;
+  const bool qualified_product = instruction.compute.kind == ComputeKind::multiplier &&
+                                 (opcode == float_multiply_opcode || register_product);
+  const bool qualified_compute = qualified_alu || qualified_shift || qualified_product;
   const auto supported = delayed_branch | (interrupt_return(instruction) ? 0 : loop_reentry) |
                          (qualified_compute ? else_compute : 0);
   if ((instruction.word & (modifiers & ~supported)) != 0 || (parallel && !qualified_compute) ||

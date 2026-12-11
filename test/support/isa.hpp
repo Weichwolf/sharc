@@ -40,6 +40,17 @@ return_shift(std::uint64_t compute, std::array<std::uint64_t, 3> input, std::uin
           .flag = 0x1000};
 }
 
+constexpr ReturnCompute
+return_product(std::uint64_t compute, std::array<std::uint64_t, 3> input, std::uint64_t result) {
+  // Type 11a tests MV (condition 5), the old multiplier overflow flag at ASTAT bit 7.
+  constexpr auto mv_condition = 0x000a00000000;
+  return {.compute = compute,
+          .input = input,
+          .result = result,
+          .predicate = mv_condition,
+          .flag = 0x80};
+}
+
 // The floating inputs are 1.5 and 2.25. The shifters use R1 and R2 as operands.
 inline constexpr std::array return_computations{
     ReturnCompute{.compute = 0x1012, .input = {0x800, 0x300, 0x400}, .result = 0x700},
@@ -55,7 +66,10 @@ inline constexpr std::array return_computations{
     return_shift(0x2c4012, {0x1200, 0xa00, 0x300}, 0x200),
     return_shift(0x2c8012, {0x1300, 0x300, 0x300}, 0xb00),
     // BTST clears SZ when bit 3 is set and leaves R0 unchanged.
-    return_shift(0x2cc012, {0x1500, 0x800, 0x300}, 0x1500)};
+    return_shift(0x2cc012, {0x1500, 0x800, 0x300}, 0x1500),
+    return_product(0x170012, {0x800, 0xfffffffe00, 0x300}, 0xfffffffa00),
+    return_product(0x179012, {0x800, 0x4000000000, 0x4000000000}, 0x2000000000),
+    return_product(0x130012, {0x4100000000, 0x3fc0000000, 0x4010000000}, 0x4058000000)};
 
 void control_flow();
 void computed_control_flow();
