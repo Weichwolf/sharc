@@ -1158,8 +1158,9 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   const bool fixed = std::ranges::find(fixed_operations, opcode) != fixed_operations.end();
   const bool qualified_alu =
       instruction.compute.kind == ComputeKind::alu && (fixed || floating_alu(opcode));
+  const bool leading_count = opcode == shift::leading_zero || opcode == shift::leading_one;
   const bool qualified_shift = instruction.compute.kind == ComputeKind::shifter &&
-                               std::ranges::contains(shift::count_ops, opcode);
+                               (std::ranges::contains(shift::count_ops, opcode) || leading_count);
   const bool register_product =
       opcode >= product_opcode && opcode < mac_opcode && (opcode & destination_mr) == 0;
   const bool qualified_product = instruction.compute.kind == ComputeKind::multiplier &&

@@ -51,7 +51,7 @@ return_product(std::uint64_t compute, std::array<std::uint64_t, 3> input, std::u
           .flag = 0x80};
 }
 
-// The floating inputs are 1.5 and 2.25. The shifters use R1 and R2 as operands.
+// The floating inputs are 1.5 and 2.25. The shifts read R1 and use R2 where required.
 inline constexpr std::array return_computations{
     ReturnCompute{.compute = 0x1012, .input = {0x800, 0x300, 0x400}, .result = 0x700},
     ReturnCompute{.compute = 0x81012,
@@ -67,6 +67,8 @@ inline constexpr std::array return_computations{
     return_shift(0x2c8012, {0x1300, 0x300, 0x300}, 0xb00),
     // BTST clears SZ when bit 3 is set and leaves R0 unchanged.
     return_shift(0x2cc012, {0x1500, 0x800, 0x300}, 0x1500),
+    return_shift(0x288010, {0x800, 0x0100000000, 0}, 0x700),
+    return_shift(0x28c010, {0x800, 0xffffffff00, 0}, 0x2000),
     return_product(0x170012, {0x800, 0xfffffffe00, 0x300}, 0xfffffffa00),
     return_product(0x179012, {0x800, 0x4000000000, 0x4000000000}, 0x2000000000),
     return_product(0x130012, {0x4100000000, 0x3fc0000000, 0x4010000000}, 0x4058000000)};
