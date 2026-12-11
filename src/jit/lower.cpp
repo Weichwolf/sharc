@@ -580,8 +580,10 @@ bool loads_flags_from_memory(const Instruction &op) {
   return loads_scalar_from_memory(op, flags_ureg);
 }
 
-bool loads_mode_mask_from_memory(const Instruction &op) {
-  return loads_scalar_from_memory(op, mode_mask_ureg);
+bool loads_interrupt_control_from_memory(const Instruction &op) {
+  return loads_scalar_from_memory(op, interrupt_mask_ureg) ||
+         loads_scalar_from_memory(op, interrupt_latch_ureg) ||
+         loads_scalar_from_memory(op, mode_mask_ureg);
 }
 
 bool interrupt_control_register(unsigned reg) {
@@ -617,7 +619,7 @@ bool dag_memory_read(const MemoryMove &move) {
 
 bool unpaired_control_load(unsigned reg) {
   return direct_control_write_slot(reg).has_value() || reg == mode1_ureg || reg == flags_ureg ||
-         reg == mode_mask_ureg || stack_register(reg);
+         interrupt_control_register(reg) || stack_register(reg);
 }
 
 bool selects_packed_view(const MemoryMove &move) {
@@ -1182,11 +1184,12 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
            FaultReason::unsupported_instruction,
            "indexed FLAGS memory load is not lowered");
   }
-  if (move.reg == mode_mask_ureg && !move.write && !loads_mode_mask_from_memory(instruction)) {
+  if (interrupt_control_register(move.reg) && !move.write &&
+      !loads_interrupt_control_from_memory(instruction)) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
-           "MMASK memory load is not lowered in this instruction format");
+           "interrupt-control memory load is not lowered in this instruction format");
   }
   if (data_register(move.reg) || paired_system_register(move.reg) || move.reg == px_register ||
       unpaired_control_load(move.reg) || lane_status_register(move.reg) ||
@@ -1556,7 +1559,7 @@ llvm::Value *resolved_phi(llvm::PHINode *phi) {
   return value;
 }
 
-struct ModeWriteInput {
+struct ControlWriteInput {
   llvm::Value *word{};
   llvm::Value *selected{};
   llvm::Value *address{};
@@ -2329,7 +2332,7 @@ private:
                   const Instruction &op,
                   llvm::Value *stall,
                   bool partial,
-                  ModeWriteInput input = {});
+                  ControlWriteInput input = {});
   llvm::Value *
   mode_write_loop_ready(const Values &values, const Instruction &op, std::uint32_t write_mask);
   std::optional<std::uint32_t> mode_write_jump_target(const Instruction &op) const;
@@ -2380,8 +2383,11 @@ private:
   llvm::Value *stack_top(llvm::Value *depth, std::size_t slot, llvm::ConstantInt *empty_value);
   void write_register(Values &values, unsigned reg, llvm::Value *raw, llvm::Value *selected);
   void immediate_instruction(Values &values, const Instruction &op, bool partial);
-  void write_interrupt_control(Values &values, const Instruction &op, llvm::Value *stall);
-  void write_mode_mask(const Values &values, ModeWriteInput input, llvm::Value *stall);
+  void write_interrupt_control(Values &values,
+                               const Instruction &op,
+                               llvm::Value *stall,
+                               ControlWriteInput input = {});
+  void write_mode_mask(const Values &values, ControlWriteInput input, llvm::Value *stall);
   void
   write_lirptl_mask(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
@@ -2837,7 +2843,7 @@ void Lowering::write_mode(const Values &values,
                           const Instruction &op,
                           llvm::Value *stall,
                           bool partial,
-                          ModeWriteInput input) {
+                          ControlWriteInput input) {
   const bool full = writes_mode_value(op) || input.word != nullptr;
   const auto write_mask = full ? writable_mode_bits : static_cast<std::uint32_t>(op.word);
   auto *previous = load(32, mode_slot);
@@ -4425,8 +4431,8 @@ void Lowering::memory_instruction(Values &values,
   const auto read = memory_transfer(values, op, move, operands);
   const bool mode_load = loads_mode_from_memory(op);
   const bool flag_load = loads_flags_from_memory(op);
-  const bool mask_load = loads_mode_mask_from_memory(op);
-  const bool timed_load = mode_load || flag_load || mask_load;
+  const bool interrupt_load = loads_interrupt_control_from_memory(op);
+  const bool timed_load = mode_load || flag_load || interrupt_load;
   if (timed_load) {
     auto *raw = primary_memory_raw(move, operands, read);
     auto *word = builder_.CreateTrunc(
@@ -4440,10 +4446,11 @@ void Lowering::memory_instruction(Values &values,
     } else if (flag_load) {
       write_flag_value(values, op, word, partial, stall);
     } else {
-      write_mode_mask(
+      write_interrupt_control(
           values,
-          {.word = word, .selected = operands.selected[0], .address = operands.words[0].address},
-          stall);
+          op,
+          stall,
+          {.word = word, .selected = operands.selected[0], .address = operands.words[0].address});
     }
   }
   if (op.compute.kind != ComputeKind::none) {
@@ -4458,7 +4465,7 @@ void Lowering::memory_instruction(Values &values,
   }
   if (move.force_long) { observe_memory_alignment(values, operands); }
   if (move.addressing == MemoryAddressing::postmodified) {
-    auto *implicit = builder_.CreateAnd(operands.selected[1], builder_.getInt1(!mask_load));
+    auto *implicit = builder_.CreateAnd(operands.selected[1], builder_.getInt1(!interrupt_load));
     postmodify_memory(values, move, builder_.CreateOr(operands.first_enabled, implicit));
   }
 }
@@ -6036,20 +6043,27 @@ InterruptWrite interrupt_write(unsigned reg) {
   }
 }
 
-void Lowering::write_interrupt_control(Values &values, const Instruction &op, llvm::Value *stall) {
+void Lowering::write_interrupt_control(Values &values,
+                                       const Instruction &op,
+                                       llvm::Value *stall,
+                                       ControlWriteInput input) {
   const bool bit_write = op.type == system_bit_type;
   const auto reg = bit_write ? system_bit_register(op) : loaded_register(op);
   const auto write = interrupt_write(reg);
   const bool latch = reg == interrupt_latch_ureg;
   auto *old = latch ? values[interrupt_latch_value] : load(32, write.current);
-  auto *requested = bit_write
-                        ? change_system_bits(old,
-                                             builder_.getInt32(static_cast<std::uint32_t>(op.word)),
-                                             system_bit_operation(op))
-                        : scalar_move_word(values, op);
-  auto *selected = scalar_move_condition(values, op);
+  auto *requested = input.word;
+  if (requested == nullptr) {
+    requested = bit_write
+                    ? change_system_bits(old,
+                                         builder_.getInt32(static_cast<std::uint32_t>(op.word)),
+                                         system_bit_operation(op))
+                    : scalar_move_word(values, op);
+  }
+  auto *selected = input.selected == nullptr ? scalar_move_condition(values, op) : input.selected;
   if (reg == mode_mask_ureg) {
-    write_mode_mask(values, {.word = requested, .selected = selected}, stall);
+    write_mode_mask(
+        values, {.word = requested, .selected = selected, .address = input.address}, stall);
     return;
   }
   auto *visible =
@@ -6073,7 +6087,7 @@ void Lowering::write_interrupt_control(Values &values, const Instruction &op, ll
   }
 }
 
-void Lowering::write_mode_mask(const Values &values, ModeWriteInput input, llvm::Value *stall) {
+void Lowering::write_mode_mask(const Values &values, ControlWriteInput input, llvm::Value *stall) {
   auto *deadline = control_effect_deadline(values, stall);
   auto *retirement = builder_.CreateSub(deadline, builder_.getInt64(1));
   if (input.address != nullptr) {
@@ -8498,14 +8512,15 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
-        loads_mode_mask_from_memory(op) || writes_mode(op) || writes_lirptl_mask(op)) {
+        writes_mode(op) || writes_lirptl_mask(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op)) { timed_control_writes_.insert(op.address); }
     unsigned control{};
     if (writes_interrupt_bits(op)) {
       control = system_bit_register(op);
-    } else if (op.type == immediate_move_type || writes_interrupt_move(op)) {
+    } else if (op.type == immediate_move_type || writes_interrupt_move(op) ||
+               loads_interrupt_control_from_memory(op)) {
       control = loaded_register(op);
     }
     if (interrupt_control_register(control)) {

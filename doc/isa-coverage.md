@@ -293,9 +293,13 @@ effect in order, preserve reserved bits and verify snapshot replay in both
 numeric modes. Classic and full-width VISA Type 5a also admit the supported
 single ALU operations with a data-register write to IMASK, IRPTL or MMASK.
 The move takes the old PEx source and predicate, and each arithmetic lane uses
-its own old predicate. The fixtures cover overlapping arithmetic and move operands,
-opposite lane predicates, the effect clock and snapshot replay. Memory loads
-of IMASK and IRPTL remain open.
+its own old predicate. The fixtures cover overlapping arithmetic and move
+operands, opposite lane predicates, the effect clock and snapshot replay.
+Classic and VISA Type 14a, Type 15a/15b and Type 3a/3b also load IMASK and
+IRPTL through PEx. Both internal and external memory loads have one effect
+clock for these registers (Table A-11). The installed fixtures check visible
+readback, reserved bits, delayed eligibility or latching, PEx selection,
+postmodification, precise refusal and snapshot replay.
 Immediate and data-register writes, BIT SET, BIT CLR and BIT TGL also admit
 MMASK. Register readback updates at retirement. An interrupt that
 pushes the status stack samples the mask after its one-clock effect latency
