@@ -3808,7 +3808,7 @@ void visa_indexed_memory() {
   }
 }
 
-void immediate_offset_same_dag_modifier() {
+void immediate_offset_same_dag_loads() {
   constexpr std::uint32_t visa = 0x1204c0;
   constexpr std::uint32_t data = 0x90900;
   constexpr unsigned storage = 11;
@@ -3817,9 +3817,15 @@ void immediate_offset_same_dag_modifier() {
   constexpr auto expected_modifier = 0x33;
   constexpr auto untouched_neighbor = 0x199;
   constexpr std::array<std::uint32_t, 4> initial_memory{0x11, 0x22, expected_modifier, 0x44};
-  constexpr std::uint64_t isa_load = 0xa22400000002;                        // M4 = DM(2,I1).
-  constexpr std::array<std::uint16_t, 3> visa_load{0xa224, 0xffff, 0xfffe}; // M4 = DM(-2,I1).
-  fixture::Program program(std::array{isa_load});
+  constexpr std::uint64_t isa_modifier = 0xa22400000002; // M4 = DM(2,I1).
+  constexpr std::uint64_t isa_base = 0xa24400000002;     // B4 = DM(2,I1).
+  constexpr std::array<std::uint16_t, 6> visa_load{0xa224,
+                                                   0xffff,
+                                                   0xfffe, // M4 = DM(-2,I1).
+                                                   0xa244,
+                                                   0xffff,
+                                                   0xfffe}; // B4 = DM(-2,I1).
+  fixture::Program program(std::array{isa_modifier, isa_base});
   program.code.variants.front().entries.push_back(visa);
   add_visa_code(program, visa, visa_load);
   auto ram = initial_memory;
@@ -3839,12 +3845,20 @@ void immediate_offset_same_dag_modifier() {
         registers.dag[0][1].index = classic ? data : data + 4;
         registers.dag[0][4].modifier = old_modifier;
         registers.dag[0][5].modifier = untouched_neighbor;
+        registers.dag[0][4].base = data;
+        registers.dag[0][4].index = data + 1;
         fixture::install(core, native, registers);
         registers.dag[0][4].modifier = expected_modifier;
         check(fixture::completed(core.run(1), 1, 1) &&
                   core.registers().pc == entry + (classic ? 1U : 3U) &&
                   core.registers().dag == registers.dag,
               "Type 15a same-DAG modifier load lost the explicit word or changed the index");
+        registers.dag[0][4].base = expected_modifier;
+        registers.dag[0][4].index = expected_modifier;
+        check(fixture::completed(core.run(1), 1, 1) &&
+                  core.registers().pc == entry + (classic ? 2U : 6U) &&
+                  core.registers().dag == registers.dag,
+              "Type 15a same-DAG base load changed the address index or lost the paired update");
       }
     }
   }
@@ -5517,7 +5531,7 @@ int main() {
     visa_register_offset_memory(RegisterMemoryPredicate::flag_set);
     visa_parallel_memory_packets();
     visa_indexed_memory();
-    immediate_offset_same_dag_modifier();
+    immediate_offset_same_dag_loads();
     visa_compact_register_memory();
     visa_compact_register_memory(RegisterMemoryPredicate::flag_clear);
     visa_short_dm_transfer();

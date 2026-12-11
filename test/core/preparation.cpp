@@ -298,7 +298,8 @@ void invalid_visa_loop_geometry() {
 
 void dag_transfer_encoding() {
   constexpr std::array same_address_dag{0x52c008800000ULL,  // IF EQ I1 = DM(I1,M3).
-                                        0xb33900000002ULL}; // PM(2,I9) = L9.
+                                        0xb33900000002ULL,  // PM(2,I9) = L9.
+                                        0xa24100000002ULL}; // B1 = DM(2,I1).
   for (const auto word : same_address_dag) {
     const auto fault = refusal(fixture::image(InstructionSet::isa, word));
     check(fault.reason == FaultReason::invalid_encoding && fault.instruction == word &&
