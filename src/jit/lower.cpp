@@ -155,6 +155,8 @@ constexpr unsigned idle_type = 22;
 constexpr std::uint64_t idle_word = std::uint64_t{1} << 39;
 constexpr auto compact_idle_word = idle_word | (std::uint64_t{1} << 32);
 constexpr std::uint64_t flush_cache_word = 0x170200000000;
+constexpr std::uint64_t push_status_word = 0x172000000000;
+constexpr std::uint64_t pop_status_word = 0x171000000000;
 constexpr unsigned direct_branch_type = 8;
 constexpr unsigned computed_branch_type = 9;
 constexpr unsigned return_branch_type = 11;
@@ -559,8 +561,13 @@ bool loads_mode_from_memory(const Instruction &op) {
   return loads_scalar_from_memory(op, mode1_ureg);
 }
 
+bool status_stack_operation(const Instruction &op) {
+  return op.type == stack_cache_type && (op.word == push_status_word || op.word == pop_status_word);
+}
+
 bool writes_mode(const Instruction &op) {
-  return writes_mode_bits(op) || writes_mode_value(op) || loads_mode_from_memory(op);
+  return writes_mode_bits(op) || writes_mode_value(op) || loads_mode_from_memory(op) ||
+         status_stack_operation(op);
 }
 
 bool loads_flags_from_memory(const Instruction &op) {
@@ -739,7 +746,8 @@ bool observes_astat_condition(const Instruction &op) {
 bool writes_astat(const Instruction &op) {
   return astat_register(loaded_register(op)) ||
          (op.type == system_bit_type && astat_register(system_bit_register(op)) &&
-          !tests_system_bits(system_bit_operation(op)));
+          !tests_system_bits(system_bit_operation(op))) ||
+         op.word == pop_status_word;
 }
 
 bool delayed(const Instruction &op) {
@@ -751,7 +759,7 @@ bool delayed(const Instruction &op) {
 }
 
 std::uint32_t mode_write_successor_mask(const Instruction &op) {
-  if (op.type == nop_type || writes_mode_bits(op) ||
+  if (op.type == nop_type || writes_mode_bits(op) || status_stack_operation(op) ||
       (writes_mode_value(op) && op.compute.kind == ComputeKind::none)) {
     return supported_mode_data_bits;
   }
@@ -1354,12 +1362,13 @@ bool visa_classic_lowering(const Instruction &op) {
          op.type == register_move_type || op.type == register_modify_type ||
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
          op.type == immediate_move_type || op.type == index_modify_type ||
-         op.type == immediate_shift_type || op.type == system_bit_type || op.type == nop_type;
+         op.type == immediate_shift_type || op.type == system_bit_type || op.type == nop_type ||
+         status_stack_operation(op);
 }
 
 void validate_classic_fields(const Instruction &instruction, std::string_view identity) {
   if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction) ||
-      flush_cache(instruction)) {
+      flush_cache(instruction) || status_stack_operation(instruction)) {
     return;
   }
   if (instruction.type == index_modify_type) { return; }
@@ -1803,11 +1812,12 @@ private:
         llvm::ConstantInt::get(llvm::IntegerType::get(module_.getContext(), bits), value));
   }
 
-  llvm::Value *pointer(std::size_t slot) {
-    auto *address =
-        builder_.CreateGEP(builder_.getPtrTy(), function_->getArg(0), builder_.getInt64(slot));
+  llvm::Value *pointer(llvm::Value *slot) {
+    auto *address = builder_.CreateGEP(builder_.getPtrTy(), function_->getArg(0), slot);
     return builder_.CreateLoad(builder_.getPtrTy(), address);
   }
+
+  llvm::Value *pointer(std::size_t slot) { return pointer(builder_.getInt64(slot)); }
 
   llvm::Value *load(unsigned bits, std::size_t slot) {
     return builder_.CreateLoad(llvm::IntegerType::get(module_.getContext(), bits), pointer(slot));
@@ -2246,6 +2256,9 @@ private:
                          NativeExit reason = NativeExit::unsupported_stack);
   void stack_status(Values &values);
   void push_pc(Values &values, llvm::Value *address);
+  void
+  status_stack_instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  llvm::Value *effective_mode_mask(llvm::Value *cycle);
   void call(Values &values, const Instruction &op, bool partial);
   llvm::Value *loop_call_address(Values &values, const Instruction &op, const LoopShape &shape);
   llvm::Value *parent_exit_before_call(const LoopShape &shape, std::uint32_t pc);
@@ -4099,6 +4112,10 @@ void Lowering::instruction(Values &values,
     return;
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
+  if (status_stack_operation(op)) {
+    status_stack_instruction(values, op, partial, stall);
+    return;
+  }
   if (writes_mode(op) || writes_flag_value(op)) {
     write_mode_or_flags(values, op, stall, partial);
     return;
@@ -5309,6 +5326,65 @@ void Lowering::push_pc(Values &values, llvm::Value *address) {
                             builder_.getInt32(stack_overflow_interrupt),
                             builder_.getInt32(0)));
   stack_status(values);
+}
+
+llvm::Value *Lowering::effective_mode_mask(llvm::Value *cycle) {
+  auto *latest =
+      builder_.CreateSelect(builder_.CreateICmpULT(cycle, load(64, mode_mask_effect_slot)),
+                            load(32, previous_mode_mask_slot),
+                            load(32, mode_mask_slot));
+  return builder_.CreateSelect(
+      builder_.CreateICmpULT(cycle, load(64, earlier_mode_mask_effect_slot)),
+      load(32, earlier_mode_mask_slot),
+      latest);
+}
+
+void Lowering::status_stack_instruction(Values &values,
+                                        const Instruction &op,
+                                        bool partial,
+                                        llvm::Value *stall) {
+  const bool push = op.word == push_status_word;
+  auto *depth = load(8, status_depth_slot);
+  const auto capacity = static_cast<std::uint8_t>(Registers::status_stack_capacity);
+  auto *valid = push ? builder_.CreateICmpULT(depth, builder_.getInt8(capacity))
+                     : builder_.CreateIsNotNull(depth);
+  instruction_guard(values, op, valid, partial, NativeExit::unsupported_status_stack);
+  auto *index = push ? depth : builder_.CreateSub(depth, builder_.getInt8(1));
+  auto *frame = builder_.CreateMul(builder_.CreateZExt(index, builder_.getInt64Ty()),
+                                   builder_.getInt64(status_frame_words));
+  auto *mode = pointer(builder_.CreateAdd(frame, builder_.getInt64(status_frame_slot)));
+  auto *x = pointer(builder_.CreateAdd(frame, builder_.getInt64(status_frame_slot + 1)));
+  auto *y = pointer(builder_.CreateAdd(frame, builder_.getInt64(status_frame_slot + 2)));
+  if (push) {
+    auto *previous = load(32, mode_slot);
+    auto *retirement =
+        builder_.CreateSub(control_effect_deadline(values, stall), builder_.getInt64(1));
+    auto *masked =
+        builder_.CreateAnd(previous, builder_.CreateNot(effective_mode_mask(retirement)));
+    write_mode(values, op, stall, partial, {.word = masked});
+    builder_.CreateStore(previous, mode);
+    builder_.CreateStore(builder_.CreateExtractElement(values[status_value], builder_.getInt32(0)),
+                         x);
+    builder_.CreateStore(builder_.CreateExtractElement(values[status_value], builder_.getInt32(1)),
+                         y);
+  } else {
+    write_mode(
+        values, op, stall, partial, {.word = builder_.CreateLoad(builder_.getInt32Ty(), mode)});
+    store(builder_.CreateBitCast(values[status_value], builder_.getInt64Ty()), astat_effect_slot);
+    values[status_value] = pair(builder_.CreateLoad(builder_.getInt32Ty(), x),
+                                builder_.CreateLoad(builder_.getInt32Ty(), y),
+                                32);
+    values[astat_written_value] = builder_.getTrue();
+  }
+  auto *next = push ? builder_.CreateAdd(index, builder_.getInt8(1)) : index;
+  store(next, status_depth_slot);
+  constexpr auto empty = 1U << 24;
+  auto *sticky = builder_.CreateExtractElement(values[sticky_value], builder_.getInt32(0));
+  auto *flag = builder_.CreateSelect(
+      builder_.CreateIsNull(next), builder_.getInt32(empty), builder_.getInt32(0));
+  sticky = builder_.CreateOr(builder_.CreateAnd(sticky, builder_.getInt32(~empty)), flag);
+  values[sticky_value] =
+      builder_.CreateInsertElement(values[sticky_value], sticky, builder_.getInt32(0));
 }
 
 void Lowering::call(Values &values, const Instruction &op, bool partial) {

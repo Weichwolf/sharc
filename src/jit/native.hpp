@@ -91,7 +91,10 @@ inline constexpr std::size_t previous_mode_mask_slot = timer_count_slot + 1;
 inline constexpr std::size_t mode_mask_effect_slot = previous_mode_mask_slot + 1;
 inline constexpr std::size_t earlier_mode_mask_slot = mode_mask_effect_slot + 1;
 inline constexpr std::size_t earlier_mode_mask_effect_slot = earlier_mode_mask_slot + 1;
-inline constexpr std::size_t register_pointer_count = earlier_mode_mask_effect_slot + 1;
+inline constexpr std::size_t status_frame_slot = earlier_mode_mask_effect_slot + 1;
+inline constexpr std::size_t status_frame_words = 3;
+inline constexpr std::size_t register_pointer_count =
+    status_frame_slot + (Registers::status_stack_capacity * status_frame_words);
 inline constexpr std::uint32_t flag_level_mask = 0x55555555;
 inline constexpr std::uint32_t flag_direction_mask = ~flag_level_mask;
 inline constexpr std::uint32_t interrupt_mode_bits = (1U << 11) | (1U << 12);
@@ -234,7 +237,8 @@ enum class NativeExit : std::uint8_t {
   invalid_cache_follower,
   mode_transition,
   unsupported_mode_write,
-  unsupported_lirptl_write
+  unsupported_lirptl_write,
+  unsupported_status_stack
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

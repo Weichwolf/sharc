@@ -64,6 +64,7 @@ struct StatusFrame {
 
 struct Registers {
   static constexpr std::size_t pc_stack_capacity = 30;
+  static constexpr std::size_t status_stack_capacity = 15;
   std::array<ProcessingElement, 2> pe{};                 // PEx, PEy.
   std::array<std::array<AddressGenerator, 16>, 2> dag{}; // Primary, alternate.
   std::uint32_t pc{}, faddr{}, daddr{};
@@ -71,7 +72,7 @@ struct Registers {
   std::uint8_t pc_stack_pointer{};
   std::array<std::uint32_t, 6> loop_address_stack{}, loop_counter_stack{};
   std::uint8_t loop_address_depth{}, loop_counter_depth{};
-  std::array<StatusFrame, 15> status_stack{};
+  std::array<StatusFrame, status_stack_capacity> status_stack{};
   std::uint8_t status_depth{};
   std::uint32_t lcntr{};
   std::uint64_t px{}; // PX1 = low 32 bits; PX2 = high 32 bits.
