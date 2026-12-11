@@ -353,6 +353,155 @@ void irq_mode_mask_load(sharc::ExecutionMode mode) {
         "selected MMASK read did not postmodify the DAG once");
 }
 
+struct PrimaryControlRegister {
+  unsigned number;
+  std::uint32_t sharc::Registers::*value;
+};
+
+void start_primary_control_load(sharc::Core &core,
+                                std::uint32_t pc,
+                                sharc::InstructionSet set,
+                                const PrimaryControlRegister &control,
+                                std::uint32_t index,
+                                bool pex) {
+  core.reset(pc, set);
+  auto registers = core.registers();
+  registers.mode1 = interrupt_enable | simd;
+  const bool mask = control.value == &sharc::Registers::imask;
+  registers.imask |= mask ? 0U : irq2_mask;
+  registers.irptl = 1U | (mask ? irq2_mask : 0U);
+  registers.pe[0].astat = pex ? 1U : 0U;
+  registers.pe[1].astat = pex ? 0U : 1U;
+  constexpr unsigned raw_shift = 8;
+  registers.pe[0].data[0][1] = 1U << raw_shift;
+  registers.pe[0].data[0][2] = 4U << raw_shift;
+  registers.pe[0].data[0][7] = 9U << raw_shift;
+  registers.pe[1].data[0][1] = 3U << raw_shift;
+  registers.pe[1].data[0][2] = 4U << raw_shift;
+  registers.pe[1].data[0][7] = 9U << raw_shift;
+  registers.dag[0][1].index = index;
+  registers.dag[0][3].modifier = 1;
+  core.set_registers(registers);
+}
+
+void check_primary_control_load(sharc::Core &core,
+                                const PrimaryControlRegister &control,
+                                std::uint32_t expected_index) {
+  const auto before = core.registers();
+  const auto effective = [&] {
+    return control.value == &sharc::Registers::imask ? core.interrupt_ready(irq2)
+                                                     : core.interrupt_latched(irq2.source);
+  };
+  const auto initial = core.save();
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().*control.value == ((before.*control.value) | irq2_mask) &&
+            core.registers().dag[0][1].index == expected_index && !effective(),
+        "interrupt-control load changed reserved bits, DAG or early effect");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && effective(),
+        "interrupt-control load missed its one-clock effect");
+  const auto settled = core.state();
+  core.restore(pending);
+  check(!effective() && fixture::completed(core.run(1), 1, 1) && effective() &&
+            core.state() == settled,
+        "snapshot lost the pending interrupt-control load effect");
+  core.restore(initial);
+  check(fixture::completed(core.run(2), 2, 2) && effective() && core.state() == settled,
+        "interrupt-control memory load changed under a grouped grant");
+}
+
+void check_unselected_and_faulting_load(sharc::Core &core,
+                                        std::uint32_t pc,
+                                        const PrimaryControlRegister &control) {
+  constexpr auto unavailable = external_mask_address + 2;
+  for (const bool pex : {false, true}) {
+    start_primary_control_load(core, pc, sharc::InstructionSet::isa, control, unavailable, pex);
+    const auto before = core.registers();
+    const auto result = core.run(1);
+    const auto after = core.registers();
+    if (pex) {
+      check(result.has_fault && result.fault.address == pc && result.progress.instructions == 0 &&
+                after.pe[0].data[0][7] == before.pe[0].data[0][7],
+            "unmapped selected interrupt-control load retired");
+    } else {
+      constexpr std::uint64_t y_sum = 7U << 8;
+      check(fixture::completed(result, 1, 1) && after.pe[1].data[0][7] == y_sum,
+            "PEy-only interrupt-control load accessed memory or suppressed parallel compute");
+    }
+    check(after.*control.value == before.*control.value && after.dag[0][1].index == unavailable,
+          "inactive interrupt-control load modified the register or DAG");
+  }
+}
+
+void irq_primary_control_load(sharc::ExecutionMode mode) {
+  constexpr std::array controls{
+      PrimaryControlRegister{.number = 0x7b, .value = &sharc::Registers::imask},
+      PrimaryControlRegister{.number = 0x7a, .value = &sharc::Registers::irptl}};
+  constexpr std::uint32_t absolute_external = base + 2;
+  constexpr std::uint32_t indexed_entry = base + 4;
+  constexpr std::uint32_t conditional_entry = base + 0x20;
+  constexpr std::uint32_t visa_entry = 0x120c00;
+  constexpr std::uint32_t visa_absolute = visa_entry + 4;
+  constexpr std::uint32_t ram_id = 47;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  for (const auto &control : controls) {
+    const std::uint64_t reg = control.number;
+    const auto load = 0x100000000000 | (reg << 32);        // SREG = DM(address).
+    const auto conditional = 0x52c000001712 | (reg << 23); // IF EQ R7 = R1 + R2, SREG = DM(I1,M3).
+    const auto indexed = 0xa20000000001 | (reg << 32);     // SREG = DM(1,I1).
+    const auto compact_indexed = (0x92080001 | (reg << 7)) << 16;
+    fixture::Program program(std::array{
+        load | internal_mask_address, nop, load | external_mask_address, nop, indexed, nop, idle});
+    program.add_span(irq2.vector, std::array{rti});
+    program.add_span(conditional_entry, std::array{conditional, nop, idle});
+    sharc::CodeSpan body;
+    fixture::append(body, compact_indexed, fixture::Width::wide_word);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    fixture::append(body, load | internal_mask_address);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    fixture::add_visa_code(program, visa_entry, body.parcels);
+    auto &variant = program.code.variants.front();
+    variant.entries.insert(
+        variant.entries.end(),
+        {absolute_external, indexed_entry, conditional_entry, visa_entry, visa_absolute});
+    variant.interrupt_vectors = {irq2};
+    variant.layout.regions.push_back(fixture::normal_region(internal_mask_address, 1, ram_id));
+    auto external = fixture::normal_region(external_mask_address, 2, ram_id);
+    external.byte_offset = sizeof(std::uint32_t);
+    variant.layout.regions.push_back(external);
+    constexpr std::uint32_t word = irq2_mask | 0x83U;
+    std::array words{word, word, word};
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(words))), mode);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    for (const auto pc : {base, absolute_external, conditional_entry}) {
+      start_primary_control_load(
+          core, pc, sharc::InstructionSet::isa, control, internal_mask_address, true);
+      const auto index =
+          pc == conditional_entry ? internal_mask_address + 1 : internal_mask_address;
+      check_primary_control_load(core, control, index);
+    }
+    constexpr std::uint64_t x_sum = 5U << 8;
+    constexpr std::uint64_t old_y = 9U << 8;
+    const auto selected = core.registers();
+    check(selected.pe[0].data[0][7] == x_sum && selected.pe[1].data[0][7] == old_y,
+          "parallel interrupt-control load computed in the wrong lane");
+    start_primary_control_load(
+        core, visa_entry, sharc::InstructionSet::visa, control, external_mask_address, true);
+    check_primary_control_load(core, control, external_mask_address);
+    start_primary_control_load(
+        core, indexed_entry, sharc::InstructionSet::isa, control, external_mask_address, true);
+    check_primary_control_load(core, control, external_mask_address);
+    start_primary_control_load(
+        core, visa_absolute, sharc::InstructionSet::visa, control, internal_mask_address, true);
+    check_primary_control_load(core, control, internal_mask_address);
+    check_unselected_and_faulting_load(core, conditional_entry, control);
+  }
+}
+
 constexpr std::uint64_t push_status = 0x172000000000;
 constexpr std::uint64_t pop_status = 0x171000000000;
 constexpr std::uint64_t push_status_flush = 0x172200000000;
@@ -1309,6 +1458,7 @@ int main() {
       irq_mode_mask_write(mode);
       irq_parallel_control_move(mode);
       irq_mode_mask_load(mode);
+      irq_primary_control_load(mode);
       software_status_stack(mode);
       irq_control_bits(mode);
       irq_mask_write(mode);
