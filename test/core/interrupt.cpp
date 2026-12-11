@@ -1235,6 +1235,131 @@ void irq_flag_return(sharc::ExecutionMode mode) {
   }
 }
 
+enum class DelayedIrqEncoding : std::uint8_t { classic, visa_full, visa_compact };
+
+constexpr std::uint32_t visa_interrupted_pc = 0x120100;
+constexpr std::uint16_t delay_slot_marker = 0x1234;
+
+struct DelayedIrqFixture {
+  sharc::InstructionSet foreground_set{};
+  std::uint32_t foreground_pc{}, handler_pc{}, first_slot{}, second_slot{}, fallthrough{};
+  bool visa{};
+};
+
+void enter_delayed_flag_irq(sharc::Core &core,
+                            const DelayedIrqFixture &layout,
+                            sharc::InterruptRequest request,
+                            bool pin_high) {
+  constexpr std::uint32_t direction = 2;
+  constexpr std::uint32_t level = 1;
+  core.reset(layout.foreground_pc, layout.foreground_set);
+  auto initial = core.registers();
+  initial.mode1 = interrupt_enable | simd;
+  initial.imask = irq2_mask;
+  initial.lirptl = p6_enable;
+  initial.flags = direction | (pin_high ? level : 0U);
+  initial.flag_latches = pin_high ? 0U : level;
+  initial.pe[0].data[0][3] = 0;
+  core.set_registers(initial);
+  core.latch_interrupt(request.source);
+  core.interrupt(request);
+  if (layout.visa) {
+    check(fixture::completed(core.run(1), 1, 4), "IRQ vector did not enter the VISA handler");
+  }
+}
+
+void check_delayed_flag_irq(sharc::Core &core,
+                            const DelayedIrqFixture &layout,
+                            std::uint64_t encoded_return) {
+  constexpr std::uint64_t marker_raw = std::uint64_t{delay_slot_marker} << 8;
+  enter_delayed_flag_irq(core, layout, p6, false);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == layout.first_slot &&
+            core.registers().pc_stack_pointer == 1 &&
+            core.registers().lirptl == (p6_enable | p6_active),
+        "False delayed RTI changed the active interrupt frame");
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == layout.fallthrough &&
+            core.registers().pe[0].data[0][3] == marker_raw,
+        "Untaken RTI did not execute its following instructions sequentially");
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == layout.foreground_pc,
+        "Immediate fallback did not return after the untaken delayed instruction");
+
+  enter_delayed_flag_irq(core, layout, p6, true);
+  const auto issued = core.save();
+  check(core.registers().pc == layout.handler_pc && fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pc == layout.first_slot && core.registers().pc_stack_pointer == 0 &&
+            core.registers().lirptl == p6_enable && core.registers().pe[0].data[0][3] == 0,
+        "Taken delayed RTI did not commit only its own return effects");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == layout.second_slot &&
+            core.registers().pe[0].data[0][3] == 0,
+        "Delayed RTI did not advance from the first to the second slot");
+  const auto slot = core.save();
+  check(fixture::completed(core.run(1), 1, 2) && core.registers().pc == layout.foreground_pc &&
+            core.state().instruction_set == layout.foreground_set &&
+            core.registers().pe[0].data[0][3] == marker_raw,
+        "Delayed RTI missed a slot effect or the saved instruction set");
+  const auto returned = core.state();
+  core.restore(slot);
+  check(fixture::completed(core.run(1), 1, 2) && core.state() == returned,
+        "Delayed RTI changed across a second-slot snapshot");
+  core.restore(issued);
+  check(fixture::completed(core.run(3), 3, 4) && core.state() == returned,
+        "Delayed RTI changed across grouped and stepped execution");
+
+  enter_delayed_flag_irq(core, layout, irq2, true);
+  const auto prohibited = core.registers();
+  const auto fault = core.run(1);
+  check(prohibited.status_depth == 1 && fault.has_fault &&
+            fault.fault.instruction == encoded_return && fault.progress == sharc::Progress{} &&
+            core.registers() == prohibited,
+        "Delayed RTI from an automatic status frame published a partial return");
+}
+
+void irq_delayed_flag_return(sharc::ExecutionMode mode, DelayedIrqEncoding encoding) {
+  constexpr std::uint64_t classic_return = 0x0b1204000000;
+  constexpr std::uint64_t compact_return = 0x0bd200000000;
+  constexpr std::uint16_t compact_nop = 0x0001;
+  constexpr std::uint16_t compact_rti = 0x0bbe;
+  constexpr std::uint16_t compact_slot_immediate = 0x0f83;
+  constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa_flag_handler;
+  fixture::Program program(std::array{std::uint64_t{0}});
+  const bool visa = encoding != DelayedIrqEncoding::classic;
+  const bool compact = encoding == DelayedIrqEncoding::visa_compact;
+  const auto handler_pc = visa ? visa_flag_handler : p6.vector;
+  const auto first_slot = handler_pc + (encoding == DelayedIrqEncoding::visa_full ? 3U : 1U);
+  if (visa) {
+    program.add_span(p6.vector, std::array{jump_to_visa});
+    program.add_span(irq2.vector, std::array{jump_to_visa});
+    sharc::CodeSpan body;
+    fixture::append(body,
+                    compact ? compact_return : classic_return,
+                    compact ? fixture::Width::short_word : fixture::Width::full_word);
+    body.parcels.insert(body.parcels.end(),
+                        {compact_nop, compact_slot_immediate, delay_slot_marker, compact_rti});
+    fixture::add_visa_code(program, handler_pc, body.parcels);
+  } else {
+    const std::array words{
+        classic_return, std::uint64_t{0}, fixture::immediate(3, delay_slot_marker), rti};
+    program.add_span(p6.vector, words);
+    program.add_span(irq2.vector, words);
+    fixture::add_visa_code(program, visa_interrupted_pc, std::array{compact_nop});
+    program.code.variants.front().entries.push_back(visa_interrupted_pc);
+  }
+  program.code.variants.front().interrupt_vectors = {p6, irq2};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  check_delayed_flag_irq(
+      core,
+      {.foreground_set = visa ? sharc::InstructionSet::isa : sharc::InstructionSet::visa,
+       .foreground_pc = visa ? base : visa_interrupted_pc,
+       .handler_pc = handler_pc,
+       .first_slot = first_slot,
+       .second_slot = first_slot + 1,
+       .fallthrough = first_slot + (visa ? 3U : 2U),
+       .visa = visa},
+      compact ? compact_return : classic_return);
+}
+
 void irq_parallel_return(sharc::InterruptRequest request,
                          bool slots,
                          const fixture::ReturnArithmetic &arith) {
@@ -1541,6 +1666,11 @@ int main() {
       irq_deadlines(mode);
       irq_in_counted_loop(mode);
       irq_flag_return(mode);
+      for (const auto encoding : {DelayedIrqEncoding::classic,
+                                  DelayedIrqEncoding::visa_full,
+                                  DelayedIrqEncoding::visa_compact}) {
+        irq_delayed_flag_return(mode, encoding);
+      }
       irq_shadow_after_arithmetic_abort(mode);
     }
     irq_stack_limits();
