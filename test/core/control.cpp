@@ -2078,114 +2078,228 @@ void visa_short_count_inputs() {
   }
 }
 
-constexpr std::uint32_t visa_three_start = 0x120b00;
-constexpr auto visa_three_body_1 = visa_three_start + 3;
-constexpr auto visa_three_body_2 = visa_three_start + 6;
-constexpr auto visa_three_body_3 = visa_three_start + 9;
-constexpr auto visa_three_after_1 = visa_three_start + 12;
+constexpr std::uint32_t visa_pipeline_start = 0x120b00;
+constexpr auto visa_loop_body_1 = visa_pipeline_start + 3;
+constexpr auto visa_loop_body_2 = visa_pipeline_start + 6;
+constexpr auto visa_loop_body_3 = visa_pipeline_start + 9;
+constexpr auto visa_three_after_1 = visa_pipeline_start + 12;
 constexpr auto visa_three_after_2 = visa_three_after_1 + 1;
 constexpr auto visa_three_after_3 = visa_three_after_2 + 2;
 constexpr auto visa_three_after_4 = visa_three_after_3 + 1;
 constexpr auto visa_three_after_5 = visa_three_after_4 + 3;
-constexpr std::uint64_t visa_three_unit = 1U << 8;
+constexpr std::uint64_t visa_pipeline_unit = 1U << 8;
 
-struct VisaThreeBoundary {
+struct VisaLoopBoundary {
   std::uint32_t pc, fetch, decode;
   unsigned depth;
+  unsigned counter{};
+  unsigned cycles{1};
 };
 
 // Table 4-25. The post-loop instructions occupy 1, 2, 1, 3 and 1 parcels.
 constexpr std::array visa_three_steps{
-    VisaThreeBoundary{.pc = visa_three_body_1,
-                      .fetch = visa_three_body_2,
-                      .decode = visa_three_body_3,
-                      .depth = 1},
-    VisaThreeBoundary{.pc = visa_three_body_2,
-                      .fetch = visa_three_body_3,
-                      .decode = visa_three_body_1,
-                      .depth = 0},
-    VisaThreeBoundary{.pc = visa_three_body_3,
-                      .fetch = visa_three_after_1,
-                      .decode = visa_three_body_2,
-                      .depth = 0},
-    VisaThreeBoundary{.pc = visa_three_body_1,
-                      .fetch = visa_three_after_2,
-                      .decode = visa_three_body_3,
-                      .depth = 0},
-    VisaThreeBoundary{.pc = visa_three_body_2,
-                      .fetch = visa_three_after_3,
-                      .decode = visa_three_after_1,
-                      .depth = 0},
-    VisaThreeBoundary{.pc = visa_three_body_3,
-                      .fetch = visa_three_after_4,
-                      .decode = visa_three_after_2,
-                      .depth = 0},
-    VisaThreeBoundary{.pc = visa_three_after_1,
-                      .fetch = visa_three_after_5,
-                      .decode = visa_three_after_3,
-                      .depth = 0},
+    VisaLoopBoundary{.pc = visa_loop_body_1,
+                     .fetch = visa_loop_body_2,
+                     .decode = visa_loop_body_3,
+                     .depth = 1,
+                     .counter = 2},
+    VisaLoopBoundary{
+        .pc = visa_loop_body_2, .fetch = visa_loop_body_3, .decode = visa_loop_body_1, .depth = 0},
+    VisaLoopBoundary{.pc = visa_loop_body_3,
+                     .fetch = visa_three_after_1,
+                     .decode = visa_loop_body_2,
+                     .depth = 0},
+    VisaLoopBoundary{.pc = visa_loop_body_1,
+                     .fetch = visa_three_after_2,
+                     .decode = visa_loop_body_3,
+                     .depth = 0},
+    VisaLoopBoundary{.pc = visa_loop_body_2,
+                     .fetch = visa_three_after_3,
+                     .decode = visa_three_after_1,
+                     .depth = 0},
+    VisaLoopBoundary{.pc = visa_loop_body_3,
+                     .fetch = visa_three_after_4,
+                     .decode = visa_three_after_2,
+                     .depth = 0},
+    VisaLoopBoundary{.pc = visa_three_after_1,
+                     .fetch = visa_three_after_5,
+                     .decode = visa_three_after_3,
+                     .depth = 0},
 };
 
-fixture::Program visa_three_program() {
-  constexpr std::uint64_t setup = 0x0c0002000009;
+// Table 4-26. During the suppressed Decode slot the previous address stays
+// visible. The three bubbles after the final body word drain in the same grant.
+constexpr std::array visa_three_single_turn{
+    VisaLoopBoundary{.pc = visa_loop_body_1,
+                     .fetch = visa_loop_body_2,
+                     .decode = visa_loop_body_3,
+                     .depth = 1,
+                     .counter = 1},
+    VisaLoopBoundary{.pc = visa_loop_body_2,
+                     .fetch = visa_loop_body_3,
+                     .decode = visa_loop_body_3,
+                     .depth = 1,
+                     .counter = 1},
+    VisaLoopBoundary{.pc = visa_loop_body_3,
+                     .fetch = visa_three_after_1,
+                     .decode = visa_loop_body_3,
+                     .depth = 0},
+    VisaLoopBoundary{.pc = visa_three_after_1,
+                     .fetch = visa_three_after_5,
+                     .decode = visa_three_after_3,
+                     .depth = 0,
+                     .cycles = 4},
+};
+
+// Zero counts wrap through the 32-bit counter and continue the rolling fetch.
+constexpr std::array visa_three_wrap_prefix{
+    VisaLoopBoundary{
+        .pc = visa_loop_body_1, .fetch = visa_loop_body_2, .decode = visa_loop_body_3, .depth = 1},
+    VisaLoopBoundary{.pc = visa_loop_body_2,
+                     .fetch = visa_loop_body_3,
+                     .decode = visa_loop_body_1,
+                     .depth = 1,
+                     .counter = 0xffffffffU},
+    VisaLoopBoundary{.pc = visa_loop_body_3,
+                     .fetch = visa_loop_body_1,
+                     .decode = visa_loop_body_2,
+                     .depth = 1,
+                     .counter = 0xfffffffeU},
+    VisaLoopBoundary{.pc = visa_loop_body_1,
+                     .fetch = visa_loop_body_2,
+                     .decode = visa_loop_body_3,
+                     .depth = 1,
+                     .counter = 0xfffffffeU},
+};
+
+constexpr auto visa_four_body_4 = visa_pipeline_start + 12;
+constexpr auto visa_four_after_1 = visa_four_body_4 + 3;
+constexpr auto visa_four_after_2 = visa_four_after_1 + 1;
+constexpr auto visa_four_after_3 = visa_four_after_2 + 2;
+constexpr auto visa_four_after_4 = visa_four_after_3 + 1;
+constexpr auto visa_four_after_5 = visa_four_after_4 + 3;
+
+// Table 4-27. The single startup stall holds the first endpoint fetch.
+constexpr std::array visa_four_single_turn{
+    VisaLoopBoundary{.pc = visa_loop_body_1,
+                     .fetch = visa_four_body_4,
+                     .decode = visa_loop_body_2,
+                     .depth = 1,
+                     .counter = 1},
+    VisaLoopBoundary{.pc = visa_loop_body_2,
+                     .fetch = visa_four_after_2,
+                     .decode = visa_loop_body_3,
+                     .depth = 0,
+                     .cycles = 2},
+    VisaLoopBoundary{
+        .pc = visa_loop_body_3, .fetch = visa_four_after_3, .decode = visa_four_body_4, .depth = 0},
+    VisaLoopBoundary{.pc = visa_four_body_4,
+                     .fetch = visa_four_after_4,
+                     .decode = visa_four_after_1,
+                     .depth = 0},
+    VisaLoopBoundary{.pc = visa_four_after_1,
+                     .fetch = visa_four_after_5,
+                     .decode = visa_four_after_2,
+                     .depth = 0},
+};
+
+fixture::Program visa_pipeline_program(VisaShortCount input) {
+  constexpr std::uint64_t do_immediate = 0x0c0000000000;
+  constexpr std::uint64_t do_r0 = 0x0d0000000000;
+  constexpr unsigned count_shift = 24;
   constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
   sharc::CodeSpan code;
-  fixture::append(code, setup);
+  const auto opcode =
+      input.use_register ? do_r0 : do_immediate | (std::uint64_t{input.count} << count_shift);
+  fixture::append(code, opcode | (std::uint64_t{input.body_words} * visa_full_parcels));
   fixture::append(code, fixture::add(2, 2, 1));
   fixture::append(code, fixture::add(3, 3, 2));
   fixture::append(code, fixture::add(4, 4, 3));
+  if (input.body_words == 4) { fixture::append(code, fixture::add(5, 5, 4)); }
   fixture::append(code, compact_nop, fixture::Width::short_word);
   fixture::append(code, compact_immediate, fixture::Width::wide_word);
   fixture::append(code, compact_nop, fixture::Width::short_word);
-  fixture::append(code, fixture::add(5, 5, 4));
+  fixture::append(code, fixture::add(6, 6, 4));
   fixture::append(code, compact_nop, fixture::Width::short_word);
   fixture::Program program(std::array{std::uint64_t{0}});
-  program.code.variants.front().entries = {visa_three_start};
-  fixture::add_visa_code(program, visa_three_start, code.parcels);
+  program.code.variants.front().entries = {visa_pipeline_start};
+  fixture::add_visa_code(program, visa_pipeline_start, code.parcels);
   return program;
 }
 
-void check_visa_three_instruction_loop(fixture::Program &program,
-                                       const sharc::NativeImage &image,
-                                       sharc::ExecutionMode mode) {
+struct VisaPipelineCount {
+  unsigned body_words, count;
+  std::span<const VisaLoopBoundary> steps;
+  std::array<unsigned, 4> sums;
+  unsigned clocks;
+};
+
+void check_visa_pipeline_loop(const VisaPipelineCount &input,
+                              bool use_register,
+                              sharc::ExecutionMode mode) {
+  auto program = visa_pipeline_program(
+      {.body_words = input.body_words, .count = input.count, .use_register = use_register});
+  const auto image = fixture::compile(program.code, mode);
   sharc::Core core(program.memory(), mode);
-  core.reset(visa_three_start, sharc::InstructionSet::visa);
+  core.reset(visa_pipeline_start, sharc::InstructionSet::visa);
   auto regs = core.registers();
-  regs.pe[0].data[0][1] = visa_three_unit;
+  constexpr auto count_extension = 0x9b;
+  regs.pe[0].data[0][0] = (input.count * visa_pipeline_unit) | count_extension;
+  regs.pe[0].data[0][1] = visa_pipeline_unit;
   fixture::install(core, image, regs);
   const auto initial = core.save();
   unsigned step = 0;
-  for (const auto &expected : visa_three_steps) {
+  for (const auto &expected : input.steps) {
     ++step;
     const auto progress = core.run(1);
     const auto &actual = core.registers();
-    fixture::check(fixture::completed(progress, 1, 1) && actual.pc == expected.pc &&
+    fixture::check(fixture::completed(progress, 1, expected.cycles) && actual.pc == expected.pc &&
                        actual.faddr == expected.fetch && actual.daddr == expected.decode &&
                        actual.loop_address_depth == expected.depth &&
                        actual.loop_counter_depth == expected.depth &&
+                       (expected.depth == 0 || actual.loop_counter_stack[0] == expected.counter) &&
                        actual.pc_stack_pointer == expected.depth,
-                   "Three-instruction VISA DO PC, Fetch1, Decode or stack depth differs at step " +
-                       std::to_string(step));
+                   "VISA DO PC, Fetch1, Decode or counter differs at step " + std::to_string(step));
   }
   const auto final = core.state();
-  fixture::check(final.registers.pe[0].data[0][2] == 2 * visa_three_unit &&
-                     final.registers.pe[0].data[0][3] == 3 * visa_three_unit &&
-                     final.registers.pe[0].data[0][4] == 4 * visa_three_unit,
-                 "Three-instruction VISA DO arithmetic differs after both turns");
+  for (unsigned index = 0; index < input.sums.size(); ++index) {
+    fixture::check(final.registers.pe[0].data[0][index + 2] ==
+                       input.sums[index] * visa_pipeline_unit,
+                   "VISA DO arithmetic differs after the observed turns");
+  }
   core.restore(initial);
-  fixture::check(fixture::completed(core.run(visa_three_steps.size()),
-                                    visa_three_steps.size(),
-                                    visa_three_steps.size()) &&
-                     core.state() == final,
-                 "Three-instruction VISA DO changed after a grouped grant");
+  fixture::check(
+      fixture::completed(core.run(input.steps.size()), input.steps.size(), input.clocks) &&
+          core.state() == final,
+      "VISA DO changed after a grouped grant");
 }
 
-void visa_three_instruction_loop() {
-  auto program = visa_three_program();
+void visa_three_and_four_instruction_loops() {
+  constexpr std::array cases{
+      VisaPipelineCount{.body_words = 3,
+                        .count = 0,
+                        .steps = visa_three_wrap_prefix,
+                        .sums = {1, 1, 1},
+                        .clocks = 4},
+      VisaPipelineCount{.body_words = 3,
+                        .count = 1,
+                        .steps = visa_three_single_turn,
+                        .sums = {1, 1, 1},
+                        .clocks = 7},
+      VisaPipelineCount{
+          .body_words = 3, .count = 2, .steps = visa_three_steps, .sums = {2, 3, 4}, .clocks = 7},
+      VisaPipelineCount{.body_words = 4,
+                        .count = 1,
+                        .steps = visa_four_single_turn,
+                        .sums = {1, 1, 1, 1},
+                        .clocks = 6},
+  };
   for (const auto mode : fixture::numeric_modes) {
-    const auto image = fixture::compile(program.code, mode);
-    check_visa_three_instruction_loop(program, image, mode);
+    for (const auto &input : cases) {
+      check_visa_pipeline_loop(input, false, mode);
+      check_visa_pipeline_loop(input, true, mode);
+    }
   }
 }
 
@@ -2227,7 +2341,7 @@ void visa_short_counted_loops() {
   visa_two_instruction_counted_loop(2, two);
   visa_two_instruction_counted_loop(3, three);
   visa_short_count_inputs();
-  visa_three_instruction_loop();
+  visa_three_and_four_instruction_loops();
 }
 
 void visa_mixed_width_loop_fetch() {
