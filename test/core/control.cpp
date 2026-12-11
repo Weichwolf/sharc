@@ -1141,8 +1141,11 @@ void verify_parallel_rts(sharc::Core &core,
   for (unsigned int lane = 0; lane < (dual ? 2U : 1U); ++lane) {
     const bool predicate = lane == 0 ? x : y;
     const bool selected = otherwise ? !predicate : !dual || predicate;
-    fixture::check(state.pe[lane].data[0][0] == (selected ? arith.result : arith.input[0]),
-                   "RTS selected the wrong compute lane");
+    const auto expected = selected ? std::array{arith.result, arith.difference}
+                                   : std::array{arith.input[0], std::uint64_t{0}};
+    const auto &registers = state.pe[lane].data[0];
+    fixture::check(std::array{registers[0], registers[3]} == expected,
+                   "RTS selected the wrong lane for the compute results");
     fixture::check((state.pe[lane].astat & arith.flag) == (selected || !predicate ? 0 : arith.flag),
                    "RTS computed with the wrong old status flag");
   }
@@ -1219,6 +1222,7 @@ void visa_parallel_rts(bool delayed_return, const fixture::ReturnCompute &arith)
   check(fixture::completed(core.run(1), 1, delayed_return ? 1 : 4) &&
             core.registers().pc == (delayed_return ? first_slot : parallel_return_target) &&
             core.registers().pe[0].data[0][0] == arith.result &&
+            core.registers().pe[0].data[0][3] == arith.difference &&
             core.registers().pc_stack_pointer == 0,
         "VISA return did not compute and pop at the instruction boundary");
   if (!delayed_return) { return; }
@@ -5634,6 +5638,7 @@ void visa_parallel_rti(const fixture::ReturnCompute &arith) {
   check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == fixture::code_address &&
             core.state().instruction_set == sharc::InstructionSet::isa &&
             core.registers().pe[0].data[0][0] == arith.result &&
+            core.registers().pe[0].data[0][3] == arith.difference &&
             core.registers().pc_stack_pointer == 0 && core.registers().lirptl == p6_enable,
         "VISA arithmetic RTI did not restore the Classic continuation and acknowledge P6");
 }

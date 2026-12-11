@@ -28,6 +28,7 @@ struct ReturnCompute {
   std::uint64_t result;
   std::uint64_t predicate{};
   std::uint32_t flag{1};
+  std::uint64_t difference{};
 };
 
 constexpr ReturnCompute
@@ -78,7 +79,14 @@ inline constexpr std::array return_computations{
     return_shift(0x26c012, {0x500500, 0xab00, 0x10800}, 0xfffffb0500),
     return_product(0x170012, {0x800, 0xfffffffe00, 0x300}, 0xfffffffa00),
     return_product(0x179012, {0x800, 0x4000000000, 0x4000000000}, 0x2000000000),
-    return_product(0x130012, {0x4100000000, 0x3fc0000000, 0x4010000000}, 0x4058000000)};
+    return_product(0x130012, {0x4100000000, 0x3fc0000000, 0x4010000000}, 0x4058000000),
+    // The sum goes to R0 and the difference goes to R3.
+    ReturnCompute{
+        .compute = 0x73012, .input = {0x800, 0x700, 0x300}, .result = 0xa00, .difference = 0x400},
+    ReturnCompute{.compute = 0xf3012,
+                  .input = {0x4100000000, 0x3fc0000000, 0x4010000000},
+                  .result = 0x4070000000,
+                  .difference = 0xbf40000000}};
 
 void control_flow();
 void computed_control_flow();
