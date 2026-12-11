@@ -22,18 +22,35 @@ inline constexpr std::array numeric_modes{sharc::ExecutionMode::strict,
                                           sharc::ExecutionMode::fast_fp32};
 inline constexpr std::uint32_t code_address = 0x100;
 
-struct ReturnArithmetic {
+struct ReturnCompute {
   std::uint64_t compute;
   std::array<std::uint64_t, 3> input;
-  std::uint64_t sum;
+  std::uint64_t result;
+  std::uint64_t predicate{};
+  std::uint32_t flag{1};
 };
 
-// Parallel R0 = R1 + R2 and F0 = F1 + F2. The floating inputs are 1.5 and 2.25.
-inline constexpr std::array return_arithmetic{
-    ReturnArithmetic{.compute = 0x1012, .input = {0x800, 0x300, 0x400}, .sum = 0x700},
-    ReturnArithmetic{.compute = 0x81012,
-                     .input = {0x4100000000, 0x3fc0000000, 0x4010000000},
-                     .sum = 0x4070000000}};
+constexpr ReturnCompute
+return_shift(std::uint64_t compute, std::array<std::uint64_t, 3> input, std::uint64_t result) {
+  // Type 11a tests SZ (condition 8), the old shifter zero flag at ASTAT bit 12.
+  return {.compute = compute,
+          .input = input,
+          .result = result,
+          .predicate = 0x001000000000,
+          .flag = 0x1000};
+}
+
+// The floating inputs are 1.5 and 2.25. The shifters use R1 and register count R2.
+inline constexpr std::array return_computations{
+    ReturnCompute{.compute = 0x1012, .input = {0x800, 0x300, 0x400}, .result = 0x700},
+    ReturnCompute{.compute = 0x81012,
+                  .input = {0x4100000000, 0x3fc0000000, 0x4010000000},
+                  .result = 0x4070000000},
+    return_shift(0x200012, {0x800, 0x300, 0x200}, 0xc00),
+    return_shift(0x204012, {0x800, 0x8000000000, 0xfffffffc00}, 0xf800000000),
+    return_shift(0x208012, {0x800, 0x8000000100, 0x100}, 0x300),
+    return_shift(0x220012, {0x100, 0x300, 0x200}, 0xd00),
+    return_shift(0x224012, {0x100, 0x8000000000, 0xfffffffc00}, 0xf800000100)};
 
 void control_flow();
 void computed_control_flow();

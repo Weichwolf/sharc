@@ -1156,8 +1156,13 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   const bool parallel = instruction.compute.kind != ComputeKind::none;
   const auto opcode = instruction.compute.opcode;
   const bool fixed = std::ranges::find(fixed_operations, opcode) != fixed_operations.end();
-  const bool qualified_compute =
+  const bool qualified_alu =
       instruction.compute.kind == ComputeKind::alu && (fixed || floating_alu(opcode));
+  constexpr std::array return_shifts{
+      shift::logical, shift::arithmetic, shift::rotate, shift::logical_or, shift::arithmetic_or};
+  const bool qualified_shift = instruction.compute.kind == ComputeKind::shifter &&
+                               std::ranges::find(return_shifts, opcode) != return_shifts.end();
+  const bool qualified_compute = qualified_alu || qualified_shift;
   const auto supported = delayed_branch | (interrupt_return(instruction) ? 0 : loop_reentry) |
                          (qualified_compute ? else_compute : 0);
   if ((instruction.word & (modifiers & ~supported)) != 0 || (parallel && !qualified_compute) ||
