@@ -290,10 +290,14 @@ Classic Type 5a and compact VISA Type 5b moves from data registers to IMASK
 or IRPTL use the same effect clock. PEx selects the shared write. The
 installed fixtures check that a PEy-only predicate leaves an older pending
 effect in order, preserve reserved bits and verify snapshot replay in both
-numeric modes. Parallel compute with an interrupt-control register move and
-memory loads of IMASK and IRPTL remain open.
-Immediate and compute-free data-register writes, BIT SET, BIT CLR and BIT TGL
-also admit MMASK. Register readback updates at retirement. An interrupt that
+numeric modes. Classic and full-width VISA Type 5a also admit the supported
+single ALU operations with a data-register write to IMASK, IRPTL or MMASK.
+The move takes the old PEx source and predicate, and each arithmetic lane uses
+its own old predicate. The fixtures cover overlapping arithmetic and move operands,
+opposite lane predicates, the effect clock and snapshot replay. Memory loads
+of IMASK and IRPTL remain open.
+Immediate and data-register writes, BIT SET, BIT CLR and BIT TGL also admit
+MMASK. Register readback updates at retirement. An interrupt that
 pushes the status stack samples the mask after its one-clock effect latency
 (Programming Reference 2.4, section 4-40 and Table A-11). Installed fixtures
 check entry before and after that clock, pending-mask snapshot replay, and

@@ -594,9 +594,10 @@ bool writes_interrupt_bits(const Instruction &op) {
 }
 
 bool writes_interrupt_move(const Instruction &op) {
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  if (op.type != register_move_type) { return false; }
   const auto move = register_move(op);
-  return !move.swap && data_register(move.source) && interrupt_control_register(move.destination);
+  return !move.swap && data_register(move.source) && interrupt_control_register(move.destination) &&
+         supports_control_move_compute(op.compute);
 }
 
 bool writes_lirptl_mask(const Instruction &op) {
@@ -4073,7 +4074,11 @@ void Lowering::system_instruction(Values &values,
   if (writes_flag_bits(op)) {
     write_flag_bits(values, op, partial, stall);
   } else if (writes_interrupt_bits(op) || writes_interrupt_move(op)) {
+    const auto before = values;
     write_interrupt_control(values, op, stall);
+    if (op.compute.kind != ComputeKind::none) {
+      compute_instruction(values, before, op.compute, compute_condition(before, op));
+    }
   } else if (writes_lirptl_mask(op)) {
     write_lirptl_mask(values, op, stall, partial);
   } else {
