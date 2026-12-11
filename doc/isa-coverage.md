@@ -399,6 +399,8 @@ Type 11a RTS accepts single-function fixed and floating-point ALU computation,
 register-count LSHIFT, ASHIFT, ROT and the OR forms of LSHIFT and ASHIFT, and
 register-selected BSET, BCLR, BTGL and BTST in Classic and full-width VISA.
 LEFTZ and LEFTO count leading zeros and ones in the same return forms.
+Register-selected FEXT and FDEP also execute, including sign extension and
+deposit combined with OR into the previous destination.
 Integer, fractional and floating-point multiplication to a data register also
 execute in both formats. Immediate and delayed transfers use the same compute
 subset. The return tests the old flags. Without ELSE, SISD computes
