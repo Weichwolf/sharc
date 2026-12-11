@@ -277,8 +277,7 @@ a compute adds one interlock cycle, including when not taken (Programming
 Reference 2.4, 4-19–4-21 and 4-115–4-116). The preceding-compute history is SSA
 state, stored at exits and included in snapshots. Cycle bounds may cross the
 deadline to finish the current instruction; cycle credit cannot wrap under zero.
-External conditions refuse preparation. VISA, timer evolution and remaining
-shifter and memory forms remain unimplemented.
+Timer evolution and additional shifter and memory forms remain open.
 
 Type 17a writes and Type 18a BIT SET, CLR and TGL on IMASK and IRPTL preserve
 read-only and reserved bits. The new value is readable at retirement, with one
@@ -706,11 +705,16 @@ saved continuation. VISA also checks compact RTS with a restored snapshot.
 Classic Type 9a and two-parcel VISA Type 9b also sample FLAG predicates when
 the branch has no parallel compute. The fixtures check the signed index
 modifier, unchanged DAG state, both branch decisions, two VISA caller slots
-and the tagged continuation. Plain Classic Type 11a and compact Type 11b RTS
+and the tagged continuation. Plain Classic Type 11a and compact Type 11c RTS
 sample the same pin. Their installed fixtures check the saved call frame,
-untaken fallthrough and snapshot replay in SISD and SIMD. Pin-predicated RTI,
-RTS with loop reentry, parallel compute with a pin-predicated branch,
-loop-abort jumps and hardware DO/UNTIL remain open.
+untaken fallthrough and snapshot replay in SISD and SIMD. Immediate RTI
+also accepts pin predicates in Classic, full-width VISA and compact VISA
+(Programming Reference 2.4, pages 9-44 through 9-47).
+The installed fixtures verify taken and untaken paths, the sampled pin
+versus the output latch, status frame ownership, the original continuation,
+and snapshot replay in both numeric modes. Pin-predicated delayed RTI, RTS
+with loop reentry, parallel compute with a pin-predicated branch, loop-abort
+jumps and hardware DO/UNTIL remain open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.

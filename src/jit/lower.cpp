@@ -1006,8 +1006,8 @@ unsigned branch_modifier(const Instruction &op) {
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
   const auto type = instruction.type;
-  const bool plain_return = type == return_branch_type && !interrupt_return(instruction) &&
-                            !return_reenters_loop(instruction);
+  const bool plain_return = type == return_branch_type && !return_reenters_loop(instruction) &&
+                            (!interrupt_return(instruction) || !delayed(instruction));
   const bool sequencer_only =
       type == direct_branch_type || ((type == computed_branch_type || plain_return) &&
                                      instruction.compute.kind == ComputeKind::none);

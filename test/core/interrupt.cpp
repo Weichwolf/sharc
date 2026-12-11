@@ -1161,6 +1161,80 @@ void irq_conditional_return() {
         "taken RTI failed to restore the frame after the compute interlock");
 }
 
+constexpr std::uint32_t visa_flag_handler = 0x120513;
+
+void check_flag_return(sharc::Core &core,
+                       sharc::InterruptRequest request,
+                       std::uint32_t mode1,
+                       bool pin_high) {
+  constexpr std::uint32_t flag0_direction = 2;
+  constexpr std::uint32_t flag0_level = 1;
+  core.reset(base);
+  auto initial = core.registers();
+  initial.mode1 = mode1 | interrupt_enable;
+  initial.imask = irq2_mask;
+  initial.lirptl = p6_enable;
+  initial.flags = flag0_direction | (pin_high ? flag0_level : 0U);
+  initial.flag_latches = pin_high ? 0U : flag0_level;
+  core.set_registers(initial);
+  core.latch_interrupt(request.source);
+  core.interrupt(request);
+  const bool saves_status = request.source == irq2.source;
+  const auto return_site = saves_status ? request.vector : visa_flag_handler;
+  const auto fallthrough_width = saves_status ? 1U : 3U;
+  if (!saves_status) {
+    check(fixture::completed(core.run(1), 1, 4), "Interrupt handler did not enter VISA");
+  }
+  const auto before = core.save();
+  check(core.registers().pc == return_site, "Interrupt did not reach the first FLAG RTI");
+  if (!pin_high) {
+    check(fixture::completed(core.run(1), 1, 1) &&
+              core.registers().pc == return_site + fallthrough_width &&
+              core.registers().pc_stack_pointer == 1 &&
+              core.registers().status_depth == static_cast<unsigned>(saves_status) &&
+              (saves_status ? core.registers().imaskp == irq2_mask
+                            : core.registers().lirptl == (p6_enable | p6_active)),
+          "Untaken FLAG RTI lost its width, saved stack, or in-service source");
+  }
+  const auto taken = core.save();
+  check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == base &&
+            core.state().instruction_set == sharc::InstructionSet::isa &&
+            core.registers().pc_stack_pointer == 0 && core.registers().status_depth == 0 &&
+            core.registers().mode1 == initial.mode1 && core.registers().imaskp == 0 &&
+            core.registers().lirptl == p6_enable && core.registers().flags == initial.flags,
+        "Taken FLAG RTI did not restore the interrupted context and finish the source");
+  const auto returned = core.state();
+  core.restore(taken);
+  check(fixture::completed(core.run(1), 1, 4) && core.state() == returned,
+        "Taken FLAG RTI changed across snapshot restore");
+  core.restore(before);
+  const auto instructions = pin_high ? 1U : 2U;
+  check(fixture::completed(core.run(instructions), instructions, pin_high ? 4U : 5U) &&
+            core.state() == returned,
+        "FLAG RTI changed across grouped and stepped instructions");
+}
+
+void irq_flag_return(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t rti_flag0 = 0x0b1200000000;
+  constexpr std::uint64_t rti_not_flag0 = 0x0b3200000000;
+  constexpr std::uint64_t jump_to_visa = 0x063e00000000 | visa_flag_handler;
+  constexpr std::array<std::uint16_t, 4> visa_returns{0x0b12, 0, 0, 0x0bb2};
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.add_span(irq2.vector, std::array{rti_flag0, rti_not_flag0});
+  program.add_span(p6.vector, std::array{jump_to_visa});
+  fixture::add_visa_code(program, visa_flag_handler, visa_returns);
+  program.code.variants.front().interrupt_vectors = {irq2, p6};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  for (const auto mode1 : {0U, simd}) {
+    for (const bool pin_high : {false, true}) {
+      check_flag_return(core, irq2, mode1, pin_high);
+      check_flag_return(core, p6, mode1, pin_high);
+    }
+  }
+}
+
 void irq_parallel_return(sharc::InterruptRequest request,
                          bool slots,
                          const fixture::ReturnArithmetic &arith) {
@@ -1466,6 +1540,7 @@ int main() {
       irq_latch_write(mode);
       irq_deadlines(mode);
       irq_in_counted_loop(mode);
+      irq_flag_return(mode);
       irq_shadow_after_arithmetic_abort(mode);
     }
     irq_stack_limits();
