@@ -154,6 +154,7 @@ constexpr unsigned nop_type = 21;
 constexpr unsigned idle_type = 22;
 constexpr std::uint64_t idle_word = std::uint64_t{1} << 39;
 constexpr auto compact_idle_word = idle_word | (std::uint64_t{1} << 32);
+constexpr std::uint64_t flush_cache_bit = std::uint64_t{1} << 33;
 constexpr std::uint64_t flush_cache_word = 0x170200000000;
 constexpr std::uint64_t push_status_word = 0x172000000000;
 constexpr std::uint64_t pop_status_word = 0x171000000000;
@@ -562,7 +563,12 @@ bool loads_mode_from_memory(const Instruction &op) {
 }
 
 bool status_stack_operation(const Instruction &op) {
-  return op.type == stack_cache_type && (op.word == push_status_word || op.word == pop_status_word);
+  const auto word = op.word & ~flush_cache_bit;
+  return op.type == stack_cache_type && (word == push_status_word || word == pop_status_word);
+}
+
+bool pops_status(const Instruction &op) {
+  return op.type == stack_cache_type && (op.word & ~flush_cache_bit) == pop_status_word;
 }
 
 bool writes_mode(const Instruction &op) {
@@ -680,7 +686,9 @@ bool idle(const Instruction &op) {
 }
 
 bool flush_cache(const Instruction &op) {
-  return op.type == stack_cache_type && op.word == flush_cache_word;
+  return op.type == stack_cache_type &&
+         (op.word == flush_cache_word ||
+          ((op.word & flush_cache_bit) != 0 && status_stack_operation(op)));
 }
 
 bool program_data_access(const Instruction &op) {
@@ -747,7 +755,7 @@ bool writes_astat(const Instruction &op) {
   return astat_register(loaded_register(op)) ||
          (op.type == system_bit_type && astat_register(system_bit_register(op)) &&
           !tests_system_bits(system_bit_operation(op))) ||
-         op.word == pop_status_word;
+         pops_status(op);
 }
 
 bool delayed(const Instruction &op) {
@@ -1363,7 +1371,7 @@ bool visa_classic_lowering(const Instruction &op) {
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
          op.type == immediate_move_type || op.type == index_modify_type ||
          op.type == immediate_shift_type || op.type == system_bit_type || op.type == nop_type ||
-         status_stack_operation(op);
+         status_stack_operation(op) || flush_cache(op);
 }
 
 void validate_classic_fields(const Instruction &instruction, std::string_view identity) {
@@ -5343,7 +5351,7 @@ void Lowering::status_stack_instruction(Values &values,
                                         const Instruction &op,
                                         bool partial,
                                         llvm::Value *stall) {
-  const bool push = op.word == push_status_word;
+  const bool push = !pops_status(op);
   auto *depth = load(8, status_depth_slot);
   const auto capacity = static_cast<std::uint8_t>(Registers::status_stack_capacity);
   auto *valid = push ? builder_.CreateICmpULT(depth, builder_.getInt8(capacity))
@@ -7911,10 +7919,11 @@ void Lowering::finish_instruction(Values values,
                                   std::uint32_t next,
                                   bool partial) {
   if (flush_cache(op)) {
-    // The classic internal SRAM window uses one effect clock.
+    // The internal window uses one effect clock, addressed in short words in VISA.
     constexpr std::uint32_t internal_first = 0x80000;
     constexpr std::uint32_t internal_end = 0x100000;
-    const bool internal = op.address >= internal_first && op.address < internal_end;
+    const auto address = op.instruction_set == InstructionSet::visa ? op.address / 2 : op.address;
+    const bool internal = address >= internal_first && address < internal_end;
     auto *latency = builder_.CreateGEP(builder_.getInt64Ty(),
                                        function_->getArg(unit_controls),
                                        builder_.getInt64(cache_flush_latency));
