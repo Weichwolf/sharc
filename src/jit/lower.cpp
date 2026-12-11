@@ -822,6 +822,7 @@ struct LoopShape {
   unsigned length{}, term{};
   unsigned address_units{1};
   std::optional<std::uint32_t> fetch_sample;
+  std::optional<std::array<std::uint32_t, loop_fetch_distance + 1>> short_visa_tail = std::nullopt;
   bool has_reentry{};
   bool has_tail_abort{};
   bool suspends_enclosing_tail{};
@@ -6510,13 +6511,13 @@ void Lowering::plan_jump_refills() {
 
 void Lowering::plan_short_body(const LoopShape &shape) {
   for (unsigned i = 0; i < shape.length; ++i) {
-    const auto pc = (shape.start + i) & maximum_pc;
+    const auto pc = (shape.start + i * shape.address_units) & maximum_pc;
     if (!addresses_.contains(pc)) { continue; }
     const auto [site, inserted] = short_bodies_.try_emplace(pc, shape);
     if (!inserted && shape.length < site->second.length) { site->second = shape; }
   }
-  if (shape.length == loop_fetch_distance) {
-    short_successors_.insert((shape.end + 1) & maximum_pc);
+  if (shape.length == loop_fetch_distance || shape.short_visa_tail) {
+    short_successors_.insert((shape.end + shape.address_units) & maximum_pc);
   }
 }
 
@@ -6752,9 +6753,10 @@ void Lowering::setup_short_loop(const LoopShape &shape, llvm::Value *count) {
   write_short(short_remaining, remaining);
   write_short(short_descriptor, descriptor);
   write_short(short_fetch_progress, builder_.getInt64(0));
-  write_short_addresses({.fetch = builder_.getInt64(shape.start + fetch_offsets[index]),
-                         .decode = builder_.getInt64(shape.start + decode_offsets[index])},
-                        builder_.getTrue());
+  write_short_addresses(
+      {.fetch = builder_.getInt64(shape.start + (fetch_offsets[index] * shape.address_units)),
+       .decode = builder_.getInt64(shape.start + (decode_offsets[index] * shape.address_units))},
+      builder_.getTrue());
 }
 
 void Lowering::short_loop_counter(Values &values,
@@ -6882,6 +6884,16 @@ Lowering::short_stage(const LoopShape &shape, std::uint32_t pc, llvm::Value *lef
   const auto body_pc = shape.start + (((position + lag) % shape.length) * stride);
   auto *following = builder_.CreateSub(builder_.getInt64(shape.end + ((1 + lag) * stride)),
                                        builder_.CreateMul(left, builder_.getInt64(stride)));
+  if (shape.short_visa_tail) {
+    for (unsigned offset = 0; offset <= lag; ++offset) {
+      const auto address = shape.short_visa_tail->at(offset);
+      if (address == ((shape.end + (offset + 1) * stride) & maximum_pc)) { continue; }
+      following =
+          builder_.CreateSelect(builder_.CreateICmpEQ(left, builder_.getInt64(lag - offset)),
+                                builder_.getInt64(address),
+                                following);
+    }
+  }
   return builder_.CreateSelect(
       builder_.CreateICmpUGT(left, builder_.getInt64(lag)), builder_.getInt64(body_pc), following);
 }
@@ -6954,7 +6966,7 @@ void Lowering::observe_short_fetches(Values &values,
   if (has_ancestors) {
     stages = overlapping_short_fetches(values, shape, stages, retirement, after_credit);
   }
-  if (shape.length == loop_fetch_distance) { live = builder_.getTrue(); }
+  if (shape.length == loop_fetch_distance || shape.short_visa_tail) { live = builder_.getTrue(); }
   write_short_addresses(stages, live);
 }
 
@@ -8967,8 +8979,21 @@ void measure_visa_loop(const InstructionMap &code,
   }
   if (shape.length >= tail.size()) { shape.fetch_sample = tail[shape.length % tail.size()]; }
   const auto count = static_cast<std::uint16_t>(setup.word >> immediate_count_shift);
-  if (shape.short_body() && (shape.length != 1 || register_count(setup) || count < 2)) {
+  if (shape.short_body() && (shape.length > 2 || register_count(setup) || count < 2)) {
     reject(setup, identity, FaultReason::unsupported_instruction, "short VISA DO is unqualified");
+  }
+  if (shape.length == 2) {
+    // Both body instructions are full width. The instructions after the
+    // endpoint can have any VISA width when the buffered final turn drains.
+    auto &addresses = shape.short_visa_tail.emplace();
+    auto next = (shape.end + shape.address_units) & maximum_pc;
+    for (auto &address : addresses) {
+      address = next;
+      const auto decoded = code.find(next);
+      next = decoded != code.end() && decoded->second->instruction_set == InstructionSet::visa
+                 ? next_pc(*decoded->second)
+                 : (next + shape.address_units) & maximum_pc;
+    }
   }
 }
 

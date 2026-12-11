@@ -1785,6 +1785,112 @@ void visa_nested_counted_loops() {
   }
 }
 
+constexpr std::uint32_t visa_short_do = 0x120940;
+constexpr unsigned visa_full_parcels = 3;
+constexpr auto visa_short_head = visa_short_do + visa_full_parcels;
+constexpr auto visa_short_end = visa_short_head + visa_full_parcels;
+constexpr auto visa_short_after = visa_short_end + visa_full_parcels;
+constexpr auto visa_short_after2 = visa_short_after + 1;
+constexpr auto visa_short_after3 = visa_short_after2 + 2;
+constexpr auto visa_short_after4 = visa_short_after3 + 1;
+constexpr auto visa_short_after5 = visa_short_after4 + visa_full_parcels;
+
+struct ShortVisaBoundary {
+  std::uint32_t pc, fetch, decode;
+  unsigned cycles{1}, counter{1}, depth{};
+};
+
+void visa_two_instruction_counted_loop(unsigned count, std::span<const ShortVisaBoundary> steps) {
+  constexpr std::uint64_t do_immediate = 0x0c0000000006;
+  constexpr unsigned count_shift = 24;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
+  constexpr std::uint64_t raw_unit = 1U << 8;
+  sharc::CodeSpan code;
+  fixture::append(code, do_immediate | (std::uint64_t{count} << count_shift));
+  fixture::append(code, fixture::add(2, 2, 1));
+  fixture::append(code, fixture::add(3, 3, 2));
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, compact_immediate, fixture::Width::wide_word);
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, fixture::add(4, 4, 3));
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::Program program(std::array{std::uint64_t{0}});
+  add_visa_code(program, visa_short_do, code.parcels);
+  program.code.variants.front().entries.push_back(visa_short_do);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    core.reset(visa_short_do, sharc::InstructionSet::visa);
+    auto initial = core.registers();
+    initial.pe[0].data[0][1] = raw_unit;
+    fixture::install(core, image, initial);
+    const auto start = core.save();
+    auto previous = visa_short_do;
+    std::uint64_t first{};
+    std::uint64_t second{};
+    for (const auto &step : steps) {
+      if (previous == visa_short_head) { first += raw_unit; }
+      if (previous == visa_short_end) { second += first; }
+      const auto report = core.run(1);
+      const auto &observed = core.registers();
+      check(fixture::completed(report, 1, step.cycles) && observed.pc == step.pc &&
+                observed.faddr == step.fetch && observed.daddr == step.decode &&
+                observed.loop_address_depth == step.depth &&
+                observed.loop_counter_depth == step.depth &&
+                observed.pc_stack_pointer == step.depth &&
+                observed.loop_counter_stack[0] == step.counter &&
+                observed.pe[0].data[0][2] == first && observed.pe[0].data[0][3] == second,
+            "VISA two-instruction DO differed from the published pipeline");
+      previous = step.pc;
+    }
+    const auto complete = core.state();
+    core.restore(start);
+    check(fixture::completed(core.run(steps.size()), steps.size(), steps.size() + 1) &&
+              core.state() == complete,
+          "VISA two-instruction DO changed under grouped grants");
+  }
+}
+
+void visa_short_counted_loops() {
+  // ADSP-214xx Programming Reference Tables 4-22 and 4-23. After the two full
+  // body words, the published fetch sequence advances by 1/2/1/3 parcels.
+  constexpr std::array two{
+      ShortVisaBoundary{.pc = visa_short_head,
+                        .fetch = visa_short_end,
+                        .decode = visa_short_end,
+                        .counter = 2,
+                        .depth = 1},
+      ShortVisaBoundary{
+          .pc = visa_short_end, .fetch = visa_short_after2, .decode = visa_short_end, .cycles = 2},
+      ShortVisaBoundary{
+          .pc = visa_short_head, .fetch = visa_short_after3, .decode = visa_short_after},
+      ShortVisaBoundary{
+          .pc = visa_short_end, .fetch = visa_short_after4, .decode = visa_short_after2},
+      ShortVisaBoundary{
+          .pc = visa_short_after, .fetch = visa_short_after5, .decode = visa_short_after3}};
+  constexpr std::array three{
+      ShortVisaBoundary{.pc = visa_short_head,
+                        .fetch = visa_short_end,
+                        .decode = visa_short_end,
+                        .counter = 3,
+                        .depth = 1},
+      ShortVisaBoundary{.pc = visa_short_end,
+                        .fetch = visa_short_end,
+                        .decode = visa_short_end,
+                        .cycles = 2,
+                        .counter = 2,
+                        .depth = 1},
+      ShortVisaBoundary{
+          .pc = visa_short_head, .fetch = visa_short_after, .decode = visa_short_head},
+      ShortVisaBoundary{.pc = visa_short_end, .fetch = visa_short_after2, .decode = visa_short_end},
+      two[2],
+      two[3],
+      two[4]};
+  visa_two_instruction_counted_loop(2, two);
+  visa_two_instruction_counted_loop(3, three);
+}
+
 void visa_mixed_width_loop_fetch() {
   constexpr std::uint32_t visa = 0x120940;
   constexpr std::uint64_t setup = 0x0c000200000f;
@@ -5492,6 +5598,7 @@ int main() {
     visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_call);
     visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_jump);
     visa_nested_counted_loops();
+    visa_short_counted_loops();
     visa_mixed_width_loop_fetch();
     visa_mixed_width_loop_calls(false);
     visa_mixed_width_loop_calls(true);
