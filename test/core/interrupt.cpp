@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <sharc/core.hpp>
 #include <span>
@@ -255,12 +256,15 @@ void irq_mode_mask_load(sharc::ExecutionMode mode) {
 
 constexpr std::uint64_t push_status = 0x172000000000;
 constexpr std::uint64_t pop_status = 0x171000000000;
+constexpr std::uint64_t push_status_flush = 0x172200000000;
+constexpr std::uint64_t pop_status_flush = 0x171200000000;
 constexpr auto status_test_mode = interrupt_enable | saturate | simd;
 constexpr auto status_test_mask = saturate | simd;
 
 void check_software_status_stack(sharc::Core &core,
                                  std::uint32_t entry,
-                                 sharc::InstructionSet isa) {
+                                 sharc::InstructionSet isa,
+                                 bool flush = false) {
   core.reset(entry, isa);
   auto initial = core.registers();
   initial.mode1 = status_test_mode;
@@ -270,6 +274,8 @@ void check_software_status_stack(sharc::Core &core,
   core.set_registers(initial);
   const auto before = core.save();
   check(fixture::completed(core.run(1), 1, 1), "PUSH STS did not retire");
+  check(core.instruction_cache().invalidation_pending == flush,
+        "PUSH STS did not select the expected cache flush effect");
   const auto pushed = core.registers();
   check(pushed.mode1 == interrupt_enable && pushed.mmask == status_test_mask &&
             pushed.status_depth == 1 && (pushed.pe[0].stky & status_empty) == 0 &&
@@ -277,10 +283,14 @@ void check_software_status_stack(sharc::Core &core,
                 sharc::StatusFrame{.mode1 = status_test_mode, .astat_x = 1, .astat_y = 4},
         "PUSH STS did not save both status lanes and apply the mode mask");
   check(fixture::completed(core.run(1), 1, 2), "PUSH STS did not hold Decode once");
+  check(!core.instruction_cache().invalidation_pending,
+        "PUSH STS left the cache flush pending after its effect clock");
   check(fixture::completed(core.run(2), 2, 2) && core.registers().pe[0].astat == 2 &&
             core.registers().pe[1].astat == 8,
         "fixture did not change both status lanes after pushing them");
   check(fixture::completed(core.run(1), 1, 1), "POP STS did not retire");
+  check(core.instruction_cache().invalidation_pending == flush,
+        "POP STS did not select the expected cache flush effect");
   const auto popped = core.registers();
   check(popped.mode1 == status_test_mode && popped.mmask == status_test_mask &&
             popped.status_depth == 0 && (popped.pe[0].stky & status_empty) != 0 &&
@@ -293,7 +303,7 @@ void check_software_status_stack(sharc::Core &core,
         "software status stack changed under a grouped execution grant");
 }
 
-void check_status_stack_limit(sharc::Core &core, std::uint32_t pc, bool full) {
+void check_status_stack_limit(sharc::Core &core, std::uint32_t pc, std::uint64_t word, bool full) {
   core.reset(pc);
   auto initial = core.registers();
   if (full) { initial.status_depth = sharc::Registers::status_stack_capacity; }
@@ -301,8 +311,8 @@ void check_status_stack_limit(sharc::Core &core, std::uint32_t pc, bool full) {
   core.set_registers(initial);
   const auto stop = core.run(1);
   check(stop.has_fault && stop.progress == sharc::Progress{} && stop.fault.address == pc &&
-            stop.fault.instruction == (full ? push_status : pop_status) &&
-            core.registers() == initial,
+            stop.fault.instruction == word && core.registers() == initial &&
+            !core.instruction_cache().invalidation_pending,
         "software status stack limit did not report a precise instruction fault");
 }
 
@@ -325,11 +335,17 @@ void software_status_stack(sharc::ExecutionMode mode) {
   constexpr unsigned astat_x = 0x76;
   constexpr unsigned astat_y = 0x77;
   constexpr std::uint32_t visa = 0x120800;
+  constexpr std::uint32_t visa_flush = 0x124200;
   constexpr auto pop_entry = base + 4;
   constexpr auto pending_entry = base + 0x30;
+  constexpr auto flush_entry = base + 0x40;
+  constexpr auto pop_flush_entry = flush_entry + 4;
   constexpr std::uint32_t ram_id = 49;
   constexpr std::uint64_t read_external_mask = 0x107300000000 | external_mask_address;
   constexpr std::uint64_t nop = 0;
+  constexpr std::uint16_t push_status_flush_parcel = 0x1722;
+  constexpr std::uint16_t pop_status_flush_parcel = 0x1712;
+  constexpr std::size_t pop_parcel_index = 10;
   constexpr std::array<std::uint16_t, 16> parcels{0x1720,
                                                   0x0000,
                                                   0x0000,
@@ -354,19 +370,37 @@ void software_status_stack(sharc::ExecutionMode mode) {
                                       nop,
                                       idle});
   program.add_span(pending_entry, std::array{read_external_mask, push_status, nop, idle});
+  program.add_span(flush_entry,
+                   std::array{push_status_flush,
+                              nop,
+                              fixture::immediate(astat_x, 2),
+                              fixture::immediate(astat_y, 8),
+                              pop_status_flush,
+                              nop,
+                              idle});
   auto &variant = program.code.variants.front();
-  variant.entries.insert(variant.entries.end(), {pop_entry, pending_entry, visa});
+  variant.entries.insert(
+      variant.entries.end(),
+      {pop_entry, pending_entry, visa, flush_entry, pop_flush_entry, visa_flush});
   variant.layout.regions.push_back(fixture::normal_region(external_mask_address, 1, ram_id));
   fixture::add_visa_code(program, visa, parcels);
+  auto flushing_parcels = parcels;
+  flushing_parcels.front() = push_status_flush_parcel;
+  flushing_parcels[pop_parcel_index] = pop_status_flush_parcel;
+  fixture::add_visa_code(program, visa_flush, flushing_parcels);
   const auto native = fixture::compile(program.code, mode);
   std::array external{simd};
   sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(external))), mode);
   static_cast<void>(core.install(native, fixture::Program::variant_id));
   check_software_status_stack(core, base, sharc::InstructionSet::isa);
   check_software_status_stack(core, visa, sharc::InstructionSet::visa);
+  check_software_status_stack(core, flush_entry, sharc::InstructionSet::isa, true);
+  check_software_status_stack(core, visa_flush, sharc::InstructionSet::visa, true);
   check_pending_status_mask(core, pending_entry);
-  check_status_stack_limit(core, base, true);
-  check_status_stack_limit(core, pop_entry, false);
+  check_status_stack_limit(core, base, push_status, true);
+  check_status_stack_limit(core, pop_entry, pop_status, false);
+  check_status_stack_limit(core, flush_entry, push_status_flush, true);
+  check_status_stack_limit(core, pop_flush_entry, pop_status_flush, false);
 }
 
 void lirptl_mask_write(sharc::ExecutionMode mode) {

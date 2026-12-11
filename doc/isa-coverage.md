@@ -302,20 +302,20 @@ one effect clock and external data has two (Table A-11). The fixtures cover
 Classic and compact VISA addressing, PEx selection, fault ordering, postmodification,
 overlapping effect deadlines and snapshot replay.
 
-Standalone Classic and full-width VISA Type 20a PUSH STS and POP STS save
+Classic and full-width VISA Type 20a PUSH STS and POP STS save
 and restore MODE1 and both ASTAT lanes. PUSH STS applies the effective MMASK
 and the following decode cycle accounts for the MODE1 write on either
 operation. The installed fixtures check both numeric modes, exact clock
-counts, snapshots and precise refusal at the stack limits. Combined stack
-opcodes and hardware overflow side effects remain open.
+counts, snapshots and precise refusal at the stack limits. The instructions
+may include FLUSH CACHE. The flush starts only after the stack operation
+retires. Other combined stack opcodes and hardware overflow effects remain open.
 
-Standalone classic Type 20a FLUSH CACHE invalidates the tracked cache after
-one processor clock from internal RAM or two from external memory. The
+Classic and full-width VISA Type 20a FLUSH CACHE invalidate the tracked cache
+after one processor clock from internal RAM or two from external memory. The
 next retired instruction cannot use the program data bus. Snapshots retain
 both the effect deadline and the follower restriction. A PM data access
 can make entry validity unknown until the next flush. Cache tags and
-conflict-dependent fetch timing, combined stack operations and the delay-slot
-forms remain open.
+conflict-dependent fetch timing and delay-slot forms remain open.
 
 Single fixed multiplier computations include register and MR destinations,
 integer and fractional signedness combinations, MAC, MSUB, convergent rounding,

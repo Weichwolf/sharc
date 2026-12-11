@@ -1034,38 +1034,53 @@ fixture::Program cache_program(std::span<const std::uint64_t> words, std::uint32
   return program;
 }
 
+void check_cache_invalidation(sharc::Core &core, bool internal) {
+  check(core.instruction_cache().known_empty, "reset did not invalidate the cache");
+  check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+        "program-memory access hid possible cache contents");
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.instruction_cache() ==
+                sharc::InstructionCacheState{.known_empty = false, .invalidation_pending = true},
+        "FLUSH CACHE effect appeared before the next processor clock");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.instruction_cache().known_empty == internal &&
+            core.instruction_cache().invalidation_pending == !internal,
+        "cache invalidation did not distinguish internal and external clocks");
+  check(fixture::completed(core.run(1), 1, 1) && core.instruction_cache().known_empty,
+        "cache invalidation did not settle after the external effect clock");
+  const auto settled = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == settled &&
+            core.instruction_cache().known_empty,
+        "cache deadline changed across snapshot restore or native grant sizes");
+  check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+        "program data after FLUSH CACHE did not affect cache knowledge");
+}
+
 void cache_invalidation() {
   constexpr std::uint32_t internal = 0x88000;
   constexpr std::uint32_t external = 0x200000;
+  constexpr std::uint32_t visa_internal = 0x124000;
+  constexpr std::uint32_t visa_external = 0x240000;
   constexpr std::uint64_t nop = 0;
-  const std::array words{pm_load, cache_flush, nop, nop, pm_load};
-  for (const auto base : {internal, external}) {
-    auto program = cache_program(words, base);
-    const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
-    sharc::Core core(program.memory());
-    core.reset(base);
-    static_cast<void>(core.install(native, fixture::Program::variant_id));
-    check(core.instruction_cache().known_empty, "reset did not invalidate the cache");
-    check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
-          "program-memory access hid possible cache contents");
-    check(fixture::completed(core.run(1), 1, 1) &&
-              core.instruction_cache() ==
-                  sharc::InstructionCacheState{.known_empty = false, .invalidation_pending = true},
-          "FLUSH CACHE effect appeared before the next processor clock");
-    const auto pending = core.save();
-    check(fixture::completed(core.run(1), 1, 1) &&
-              core.instruction_cache().known_empty == (base == internal) &&
-              core.instruction_cache().invalidation_pending == (base == external),
-          "cache invalidation did not distinguish internal and external clocks");
-    check(fixture::completed(core.run(1), 1, 1) && core.instruction_cache().known_empty,
-          "cache invalidation did not settle after the external effect clock");
-    const auto settled = core.state();
-    core.restore(pending);
-    check(fixture::completed(core.run(2), 2, 2) && core.state() == settled &&
-              core.instruction_cache().known_empty,
-          "cache deadline changed across snapshot restore or native grant sizes");
-    check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
-          "program data after FLUSH CACHE did not affect cache knowledge");
+  constexpr std::array words{pm_load, cache_flush, nop, nop, pm_load};
+  constexpr std::array<std::uint16_t, 11> parcels{
+      0x1200, 0x0009, 0x4000, 0x1702, 0, 0, 1, 1, 0x1200, 0x0009, 0x4000};
+  auto program = cache_program(words, internal);
+  program.add_span(external, words);
+  fixture::add_visa_code(program, visa_internal, parcels);
+  fixture::add_visa_code(program, visa_external, parcels);
+  auto &entries = program.code.variants.front().entries;
+  entries.insert(entries.end(), {external, visa_internal, visa_external});
+  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  sharc::Core core(program.memory());
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  for (const auto address : {internal, external, visa_internal, visa_external}) {
+    const auto set = address == visa_internal || address == visa_external
+                         ? sharc::InstructionSet::visa
+                         : sharc::InstructionSet::isa;
+    core.reset(address, set);
+    check_cache_invalidation(core, address == internal || address == visa_internal);
   }
 }
 
