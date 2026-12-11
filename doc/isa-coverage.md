@@ -64,6 +64,11 @@ and register counts. The first issue includes the Decode stall from Tables
 after the last iteration. Fixtures cover the zero-count wrap prefix, the
 extra stalls at count one, the count register's upper 32 bits, Fetch1 and
 Decode addresses, counter expiry, arithmetic and grouped replay.
+A three-instruction VISA counted loop accepts an immediate count of at least
+two with three full-width body instructions. The two-iteration fixture uses
+the Fetch1 and Decode progression of Table 4-25 and continues into instructions
+with mixed parcel widths. It checks both arithmetic modes, stack expiry and
+stepwise and grouped grants.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
@@ -114,15 +119,21 @@ including the tagged final turn and snapshot replay. Interrupts at an unlooped
 VISA boundary enter the declared native vector. The installed P6 fixture
 jumps from that vector to a compact handler and checks the tagged short-word
 frame, false predicate, precise compact fault and restored continuation.
-Type 8a executes delayed direct CALL with decoded VISA slots. An installed
-fixture checks both outcomes of its predicate, the tagged return address and
-the exact transfer boundary with a two-parcel slot followed by a one-parcel
-slot. Compact RTS (DB) follows the return packet's delay bit and executes both
+Type 8a executes delayed absolute and PC-relative JUMP and CALL with decoded
+VISA slots. The installed fixtures check both outcomes of the predicate, the
+tagged return address and the exact transfer boundary with a two-parcel slot
+followed by a one-parcel slot. The EQ jump fixtures change the flags in the slots
+and check divergent PE predicates in SIMD. Compact RTS (DB) follows the
+return packet's delay bit and executes both
 slots before resuming the caller. The installed tests check ordinary return,
 RTS (DB, LR) within a counted loop, and the saved state after return issue.
 
-Type 9b executes PC-relative and indirect branches without parallel compute.
-Its delayed form follows the two decoded successor instructions and saves the
+Full-width Type 9a and compact Type 9b execute PC-relative and indirect branches
+without parallel compute. Full-width VISA fixtures exercise delayed JUMP and
+CALL with a negative parcel displacement or a signed DAG modifier. They check
+the issued predicate, unchanged DAG registers, mixed-width slots, a tagged
+continuation and compact RTS in both arithmetic modes.
+A delayed Type 9b follows the two decoded successor instructions and saves the
 address after both slots for CALL. The installed fixtures check a backward
 relative jump and a predicated indirect call with mixed-width slots, snapshot
 replay and the compact RTS continuation. Type 19a uses the same immediate
