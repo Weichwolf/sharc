@@ -134,6 +134,105 @@ void irq_mode_mask_write(sharc::ExecutionMode mode) {
   check_mode_mask_write(core, masked_modes, 0);
 }
 
+struct ParallelControlMove {
+  std::uint64_t opcode;
+  std::uint32_t sharc::Registers::*target;
+  std::uint32_t source;
+};
+
+void check_parallel_control_move(sharc::Core &core,
+                                 std::uint32_t entry,
+                                 sharc::InstructionSet set,
+                                 const ParallelControlMove &packet,
+                                 bool select_x) {
+  constexpr unsigned raw_shift = 8;
+  constexpr std::uint32_t az = 1;
+  constexpr std::uint32_t x_sum = 5;
+  constexpr std::uint32_t y_sum = 7;
+  constexpr std::uint32_t y_source = 9;
+  core.reset(entry, set);
+  auto initial = core.registers();
+  initial.mode1 = interrupt_enable | simd;
+  initial.pe[0].astat = select_x ? az : 0;
+  initial.pe[1].astat = select_x ? 0 : az;
+  initial.pe[0].data[0][1] = 1U << raw_shift;
+  initial.pe[0].data[0][2] = 4U << raw_shift;
+  initial.pe[0].data[0][6] = packet.source << raw_shift;
+  initial.pe[1].data[0][1] = 3U << raw_shift;
+  initial.pe[1].data[0][2] = 4U << raw_shift;
+  initial.pe[1].data[0][6] = y_source << raw_shift;
+  initial.mmask = 0;
+  if (packet.target == &sharc::Registers::imask) {
+    initial.irptl |= irq2_mask;
+  } else {
+    initial.imask |= irq2_mask;
+  }
+  core.set_registers(initial);
+  const auto saved = core.save();
+  const auto expected = (initial.*packet.target) | (select_x ? packet.source : 0U);
+  check(fixture::completed(core.run(1), 1, 1), "parallel interrupt-control write did not retire");
+  const auto result = core.registers();
+  check(result.*packet.target == expected &&
+            result.pe[0].data[0][6] == (select_x ? x_sum : packet.source) << raw_shift &&
+            result.pe[1].data[0][6] == (select_x ? y_source : y_sum) << raw_shift &&
+            result.pe[0].astat == 0 && result.pe[1].astat == 0,
+        "parallel interrupt-control write used new operands or the wrong lane predicate");
+  const bool mode_mask = packet.target == &sharc::Registers::mmask;
+  const auto interrupt_effect = [&] {
+    return packet.target == &sharc::Registers::irptl ? core.interrupt_latched(irq2.source)
+                                                     : core.interrupt_ready(irq2);
+  };
+  if (mode_mask) {
+    const auto pending = core.save();
+    check_mode_mask_entry(core, initial.mmask);
+    core.restore(pending);
+  } else {
+    check(!interrupt_effect(), "interrupt-control write took effect before the effect clock");
+  }
+  check(fixture::completed(core.run(1), 1, 1), "interrupt-control effect clock did not retire");
+  if (!mode_mask) {
+    check(interrupt_effect() == select_x, "interrupt-control effect lost the lane selection");
+  }
+  const auto final = core.state();
+  core.restore(saved);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == final,
+        "parallel interrupt-control move changed under grouped snapshot replay");
+  if (mode_mask) { check_mode_mask_entry(core, expected); }
+}
+
+void irq_parallel_control_move(sharc::ExecutionMode mode) {
+  // IF EQ R6 = R1 + R2, <control> = R6.
+  constexpr std::array packets{
+      ParallelControlMove{
+          .opcode = 0x70413d801612, .target = &sharc::Registers::imask, .source = irq2_mask},
+      ParallelControlMove{
+          .opcode = 0x70413d001612, .target = &sharc::Registers::irptl, .source = irq2_mask},
+      ParallelControlMove{
+          .opcode = 0x704139801612, .target = &sharc::Registers::mmask, .source = simd}};
+  constexpr std::uint32_t visa_entry = 0x120a00;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  for (const auto &packet : packets) {
+    fixture::Program program(std::array{packet.opcode, nop, nop});
+    program.add_span(irq2.vector, std::array{rti});
+    auto &variant = program.code.variants.front();
+    variant.entries.push_back(visa_entry);
+    variant.interrupt_vectors = {irq2};
+    sharc::CodeSpan body;
+    fixture::append(body, packet.opcode);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    fixture::append(body, compact_nop, fixture::Width::short_word);
+    fixture::add_visa_code(program, visa_entry, body.parcels);
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    for (const bool select_x : {false, true}) {
+      check_parallel_control_move(core, base, sharc::InstructionSet::isa, packet, select_x);
+      check_parallel_control_move(core, visa_entry, sharc::InstructionSet::visa, packet, select_x);
+    }
+  }
+}
+
 constexpr auto internal_mask_address = 0x92000U;
 constexpr auto external_mask_address = 0x200000U;
 constexpr auto saturate = 1U << 13;
@@ -1208,6 +1307,7 @@ int main() {
     for (const auto mode : fixture::numeric_modes) {
       irq_mode_bit_write(mode);
       irq_mode_mask_write(mode);
+      irq_parallel_control_move(mode);
       irq_mode_mask_load(mode);
       software_status_stack(mode);
       irq_control_bits(mode);
