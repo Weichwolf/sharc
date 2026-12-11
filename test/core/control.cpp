@@ -1852,6 +1852,109 @@ void visa_two_instruction_counted_loop(unsigned count, std::span<const ShortVisa
   }
 }
 
+struct VisaShortCount {
+  unsigned body_words;
+  unsigned count;
+  bool use_register{};
+};
+
+fixture::Program visa_short_count_program(VisaShortCount input) {
+  constexpr std::uint64_t do_immediate = 0x0c0000000000;
+  constexpr std::uint64_t do_r0 = 0x0d0000000000;
+  constexpr unsigned count_shift = 24;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
+  const auto setup =
+      input.use_register ? do_r0 : do_immediate | (std::uint64_t{input.count} << count_shift);
+  sharc::CodeSpan code;
+  fixture::append(code, setup | (std::uint64_t{input.body_words} * visa_full_parcels));
+  fixture::append(code, fixture::add(2, 2, 1));
+  if (input.body_words == 2) { fixture::append(code, fixture::add(3, 3, 1)); }
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, compact_immediate, fixture::Width::wide_word);
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, fixture::add(4, 4, 1));
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::Program program(std::array{std::uint64_t{0}});
+  add_visa_code(program, visa_short_do, code.parcels);
+  program.code.variants.front().entries.push_back(visa_short_do);
+  return program;
+}
+
+void check_visa_short_count(VisaShortCount input, sharc::ExecutionMode mode) {
+  constexpr unsigned extension_bits = 8;
+  constexpr auto count_extension = 0x9b;
+  auto program = visa_short_count_program(input);
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  core.reset(visa_short_do, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.pe[0].data[0][0] = (std::uint64_t{input.count} << extension_bits) | count_extension;
+  registers.pe[0].data[0][1] = 1U << extension_bits;
+  fixture::install(core, image, registers);
+  const auto initial = core.save();
+  const auto end = visa_short_do + (input.body_words * visa_full_parcels);
+  const auto successor = end + visa_full_parcels;
+  const auto setup = core.run(1);
+  check(fixture::completed(setup, 1, 1) && core.registers().lcntr == input.count &&
+            core.registers().loop_counter_stack[0] == input.count &&
+            core.registers().faddr == end && core.registers().daddr == end,
+        "VISA DO count or initial Fetch1 and Decode address differs");
+  if (input.count == 0) {
+    constexpr auto one_word_counter = 0xfffffffeU;
+    constexpr auto two_word_counter = 0xffffffffU;
+    const auto first = core.run(1);
+    const auto current = input.body_words == 1 ? one_word_counter : two_word_counter;
+    check(fixture::completed(first, 1, 2) && core.registers().loop_counter_depth == 1 &&
+              core.registers().loop_counter_stack[0] == current,
+          "Zero count did not wrap through the architectural counter");
+  } else {
+    // Tables 4-21 and 4-24 show the stalls for a count of one.
+    if (input.body_words == 2) {
+      const auto first = core.run(1);
+      check(fixture::completed(first, 1, 2) && core.registers().pc == end &&
+                core.registers().daddr == end && core.registers().faddr == successor + 1,
+            "The first VISA DO stall did not hold Decode at the endpoint");
+    }
+    const auto remaining =
+        input.body_words == 1 ? input.count : (input.body_words * input.count) - 1;
+    const auto single_iteration_clocks = input.body_words == 1 ? 5U : 3U;
+    const auto clocks = input.count == 1 ? single_iteration_clocks : remaining;
+    const auto body = core.run(remaining);
+    const auto second = input.body_words == 2 ? input.count : 0;
+    check(fixture::completed(body, remaining, clocks) && core.registers().pc == successor &&
+              core.registers().loop_counter_depth == 0 && core.registers().pc_stack_pointer == 0 &&
+              core.registers().faddr == successor + 7 && core.registers().daddr == successor + 3 &&
+              core.registers().pe[0].data[0][2] == (input.count << extension_bits) &&
+              core.registers().pe[0].data[0][3] == (second << extension_bits),
+          "VISA DO arithmetic, stack expiry or mixed-width tail differs");
+  }
+  const auto finished = core.state();
+  core.restore(initial);
+  check(fixture::completed(core.run(finished.progress.instructions),
+                           finished.progress.instructions,
+                           finished.progress.base_cycles) &&
+            core.state() == finished,
+        "Stepped and grouped VISA loop retirement differ");
+}
+
+void visa_short_count_inputs() {
+  constexpr std::array cases{
+      VisaShortCount{.body_words = 1, .count = 0},
+      VisaShortCount{.body_words = 1, .count = 1},
+      VisaShortCount{.body_words = 2, .count = 0},
+      VisaShortCount{.body_words = 2, .count = 1},
+      VisaShortCount{.body_words = 1, .count = 0, .use_register = true},
+      VisaShortCount{.body_words = 1, .count = 1, .use_register = true},
+      VisaShortCount{.body_words = 2, .count = 0, .use_register = true},
+      VisaShortCount{.body_words = 2, .count = 1, .use_register = true},
+      VisaShortCount{.body_words = 2, .count = 2, .use_register = true},
+  };
+  for (const auto mode : fixture::numeric_modes) {
+    for (const auto input : cases) { check_visa_short_count(input, mode); }
+  }
+}
+
 void visa_short_counted_loops() {
   // ADSP-214xx Programming Reference Tables 4-22 and 4-23. After the two full
   // body words, the published fetch sequence advances by 1/2/1/3 parcels.
@@ -1889,6 +1992,7 @@ void visa_short_counted_loops() {
       two[4]};
   visa_two_instruction_counted_loop(2, two);
   visa_two_instruction_counted_loop(3, three);
+  visa_short_count_inputs();
 }
 
 void visa_mixed_width_loop_fetch() {
