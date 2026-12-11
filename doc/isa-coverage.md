@@ -64,11 +64,13 @@ and register counts. The first issue includes the Decode stall from Tables
 after the last iteration. Fixtures cover the zero-count wrap prefix, the
 extra stalls at count one, the count register's upper 32 bits, Fetch1 and
 Decode addresses, counter expiry, arithmetic and grouped replay.
-A three-instruction VISA counted loop accepts an immediate count of at least
-two with three full-width body instructions. The two-iteration fixture uses
-the Fetch1 and Decode progression of Table 4-25 and continues into instructions
-with mixed parcel widths. It checks both arithmetic modes, stack expiry and
-stepwise and grouped grants.
+Three- and four-instruction VISA counted loops accept full-width bodies with
+immediate or register counts. The three-instruction fixtures check the zero
+count wrap prefix, the three Decode bubbles of a single iteration, and the
+two-turn Fetch1 and Decode progression from Tables 4-25 and 4-26. The
+four-instruction single-turn fixture checks the startup stall from Table 4-27.
+Both arithmetic modes check the mixed-width tail, stack expiry and stepwise
+and grouped grants.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
