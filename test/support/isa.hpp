@@ -40,7 +40,7 @@ return_shift(std::uint64_t compute, std::array<std::uint64_t, 3> input, std::uin
           .flag = 0x1000};
 }
 
-// The floating inputs are 1.5 and 2.25. The shifters use R1 and register count R2.
+// The floating inputs are 1.5 and 2.25. The shifters use R1 and R2 as operands.
 inline constexpr std::array return_computations{
     ReturnCompute{.compute = 0x1012, .input = {0x800, 0x300, 0x400}, .result = 0x700},
     ReturnCompute{.compute = 0x81012,
@@ -50,7 +50,12 @@ inline constexpr std::array return_computations{
     return_shift(0x204012, {0x800, 0x8000000000, 0xfffffffc00}, 0xf800000000),
     return_shift(0x208012, {0x800, 0x8000000100, 0x100}, 0x300),
     return_shift(0x220012, {0x100, 0x300, 0x200}, 0xd00),
-    return_shift(0x224012, {0x100, 0x8000000000, 0xfffffffc00}, 0xf800000100)};
+    return_shift(0x224012, {0x100, 0x8000000000, 0xfffffffc00}, 0xf800000100),
+    return_shift(0x2c0012, {0x1100, 0x200, 0x300}, 0xa00),
+    return_shift(0x2c4012, {0x1200, 0xa00, 0x300}, 0x200),
+    return_shift(0x2c8012, {0x1300, 0x300, 0x300}, 0xb00),
+    // BTST clears SZ when bit 3 is set and leaves R0 unchanged.
+    return_shift(0x2cc012, {0x1500, 0x800, 0x300}, 0x1500)};
 
 void control_flow();
 void computed_control_flow();

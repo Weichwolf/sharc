@@ -395,9 +395,10 @@ at the instruction boundary, retaining the preceding completed prefix. Admitted
 reentry uses RTS (LR), and admitted interrupt return uses RTI. Architectural
 stack exceptions remain open.
 
-Type 11a RTS accepts single-function fixed and floating-point ALU computation
-and register-count LSHIFT, ASHIFT, ROT, and the OR forms of LSHIFT and ASHIFT
-in Classic and full-width VISA, with immediate and delayed transfers. The return
+Type 11a RTS accepts single-function fixed and floating-point ALU computation,
+register-count LSHIFT, ASHIFT, ROT and the OR forms of LSHIFT and ASHIFT, and
+register-selected BSET, BCLR, BTGL and BTST in Classic and full-width VISA.
+Immediate and delayed transfers use the same compute subset. The return
 tests the old flags. Without ELSE, SISD computes unconditionally and SIMD
 computes in lanes that satisfy the condition. ELSE selects active lanes with
 the inverse condition. A refused stack pop publishes no compute effect.
