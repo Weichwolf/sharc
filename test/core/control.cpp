@@ -1699,6 +1699,129 @@ void visa_delayed_direct_call_and_return(VisaDelayedDirect transfer) {
   }
 }
 
+struct VisaDelayedBranch {
+  std::uint64_t word;
+  bool saves_address{};
+};
+
+constexpr std::uint32_t visa_branch_target = 0x120d20;
+constexpr std::uint32_t visa_branch_start = 0x120d40;
+constexpr std::uint32_t visa_branch_after = visa_branch_start + 6;
+
+fixture::Program visa_delayed_branch_program(std::uint64_t instruction) {
+  constexpr std::uint64_t wide_and = 0x018400120000;  // R0 = R1 AND R2.
+  constexpr std::uint64_t short_and = 0xcc1200000000; // R1 = R1 AND R2.
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint16_t compact_rts = 0x0abe;
+  sharc::CodeSpan caller;
+  fixture::append(caller, instruction);
+  fixture::append(caller, wide_and, fixture::Width::wide_word);
+  fixture::append(caller, short_and, fixture::Width::short_word);
+  fixture::append(caller, compact_nop, fixture::Width::short_word);
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.code.variants.front().entries = {visa_branch_start, visa_branch_target};
+  add_visa_code(program, visa_branch_start, caller.parcels);
+  add_visa_code(program, visa_branch_target, std::array{compact_rts});
+  return program;
+}
+
+struct VisaBranchConditions {
+  bool x_equal, y_equal;
+};
+
+constexpr std::uint32_t visa_branch_simd = 1U << 21;
+
+void check_visa_delayed_branch(fixture::Program &program,
+                               const sharc::NativeImage &image,
+                               sharc::ExecutionMode mode,
+                               std::uint32_t context,
+                               VisaBranchConditions condition,
+                               bool call) {
+  constexpr std::uint32_t equal = 1U;
+  constexpr std::uint64_t unit = 1U << 8;
+  constexpr std::uint32_t tag = 1U << 24;
+  constexpr unsigned index = 8;
+  constexpr std::uint32_t offset = 3;
+  sharc::Core core(program.memory(), mode);
+  core.reset(visa_branch_start, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.mode1 = context;
+  const auto x_result = condition.x_equal ? unit : 0;
+  const auto y_result = condition.y_equal ? unit : 0;
+  registers.pe[0].astat = condition.x_equal ? equal : 0;
+  registers.pe[1].astat = condition.y_equal ? equal : 0;
+  registers.pe[0].data[0][1] = 3 * unit;
+  registers.pe[1].data[0][1] = 3 * unit;
+  registers.dag[0][index].index = visa_branch_target + offset;
+  registers.dag[0][index].modifier = 0U - offset;
+  registers.pe[0].data[0][2] = x_result;
+  registers.pe[1].data[0][2] = y_result;
+  fixture::install(core, image, registers);
+  const auto taken = condition.x_equal && (context == 0 || condition.y_equal);
+  const auto saves_return = call && taken;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa_branch_start + 3 &&
+            core.registers().pc_stack_pointer == static_cast<unsigned>(saves_return) &&
+            (!saves_return || core.registers().pc_stack[0] == (tag | visa_branch_after)),
+        "Delayed VISA branch did not retain the issued predicate or continuation");
+  const auto issued = core.save();
+  const auto first = core.run(1);
+  const auto first_state = core.registers();
+  check(fixture::completed(first, 1, 1) && first_state.pc == visa_branch_start + 5 &&
+            first_state.pe[0].data[0][0] == x_result &&
+            (first_state.pe[0].astat & equal) == (condition.x_equal ? 0U : equal) &&
+            first_state.pe[1].data[0][0] == (context == visa_branch_simd ? y_result : 0),
+        "Two-parcel VISA delay slot did not update the selected lanes or flags");
+  const auto second = core.run(1);
+  const auto after = core.registers();
+  check(fixture::completed(second, 1, taken ? 2 : 1) &&
+            after.pc == (taken ? visa_branch_target : visa_branch_after) &&
+            after.dag[0][index] == registers.dag[0][index] && after.pe[0].data[0][1] == x_result &&
+            after.pe[1].data[0][1] == (context == visa_branch_simd ? y_result : 3 * unit),
+        "Delayed VISA branch changed its issued destination after both slots");
+  const auto continued = core.state();
+  core.restore(issued);
+  check(fixture::completed(core.run(2), 2, taken ? 3 : 2) && core.state() == continued,
+        "Delayed VISA branch changed its slot effects after snapshot restore");
+  if (saves_return) {
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == visa_branch_after &&
+              core.registers().pc_stack_pointer == 0,
+          "Compact RTS did not resume the full-width VISA call continuation");
+  }
+}
+
+void visa_delayed_branches() {
+  visa_delayed_direct_call_and_return(VisaDelayedDirect::equal_call);
+  visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_call);
+  visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_jump);
+  constexpr std::array cases{
+      VisaDelayedBranch{.word = 0x060004120d20}, // IF EQ JUMP 0x120d20 (DB).
+      VisaDelayedBranch{.word = 0x070004ffffe0}, // IF EQ JUMP (PC,-32) (DB), Type 8a.
+      VisaDelayedBranch{.word = 0x080004000000}, // IF EQ JUMP (M8,I8) (DB).
+      VisaDelayedBranch{.word = 0x090104000000}, // IF EQ JUMP (PC,-32) (DB), Type 9a.
+      VisaDelayedBranch{.word = 0x088004000000, .saves_address = true},
+      VisaDelayedBranch{.word = 0x098104000000, .saves_address = true},
+  };
+  constexpr std::array conditions{
+      VisaBranchConditions{.x_equal = false, .y_equal = false},
+      VisaBranchConditions{.x_equal = false, .y_equal = true},
+      VisaBranchConditions{.x_equal = true, .y_equal = false},
+      VisaBranchConditions{.x_equal = true, .y_equal = true},
+  };
+  for (const auto &test : cases) {
+    auto program = visa_delayed_branch_program(test.word);
+    for (const auto mode : fixture::numeric_modes) {
+      const auto image = sharc::Core::compile(
+          program.code,
+          {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, visa_branch_simd}});
+      for (const auto context : {0U, visa_branch_simd}) {
+        for (const auto condition : conditions) {
+          check_visa_delayed_branch(program, image, mode, context, condition, test.saves_address);
+        }
+      }
+    }
+  }
+}
+
 void visa_nested_counted_loops() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120600;
@@ -1955,6 +2078,117 @@ void visa_short_count_inputs() {
   }
 }
 
+constexpr std::uint32_t visa_three_start = 0x120b00;
+constexpr auto visa_three_body_1 = visa_three_start + 3;
+constexpr auto visa_three_body_2 = visa_three_start + 6;
+constexpr auto visa_three_body_3 = visa_three_start + 9;
+constexpr auto visa_three_after_1 = visa_three_start + 12;
+constexpr auto visa_three_after_2 = visa_three_after_1 + 1;
+constexpr auto visa_three_after_3 = visa_three_after_2 + 2;
+constexpr auto visa_three_after_4 = visa_three_after_3 + 1;
+constexpr auto visa_three_after_5 = visa_three_after_4 + 3;
+constexpr std::uint64_t visa_three_unit = 1U << 8;
+
+struct VisaThreeBoundary {
+  std::uint32_t pc, fetch, decode;
+  unsigned depth;
+};
+
+// Table 4-25. The post-loop instructions occupy 1, 2, 1, 3 and 1 parcels.
+constexpr std::array visa_three_steps{
+    VisaThreeBoundary{.pc = visa_three_body_1,
+                      .fetch = visa_three_body_2,
+                      .decode = visa_three_body_3,
+                      .depth = 1},
+    VisaThreeBoundary{.pc = visa_three_body_2,
+                      .fetch = visa_three_body_3,
+                      .decode = visa_three_body_1,
+                      .depth = 0},
+    VisaThreeBoundary{.pc = visa_three_body_3,
+                      .fetch = visa_three_after_1,
+                      .decode = visa_three_body_2,
+                      .depth = 0},
+    VisaThreeBoundary{.pc = visa_three_body_1,
+                      .fetch = visa_three_after_2,
+                      .decode = visa_three_body_3,
+                      .depth = 0},
+    VisaThreeBoundary{.pc = visa_three_body_2,
+                      .fetch = visa_three_after_3,
+                      .decode = visa_three_after_1,
+                      .depth = 0},
+    VisaThreeBoundary{.pc = visa_three_body_3,
+                      .fetch = visa_three_after_4,
+                      .decode = visa_three_after_2,
+                      .depth = 0},
+    VisaThreeBoundary{.pc = visa_three_after_1,
+                      .fetch = visa_three_after_5,
+                      .decode = visa_three_after_3,
+                      .depth = 0},
+};
+
+fixture::Program visa_three_program() {
+  constexpr std::uint64_t setup = 0x0c0002000009;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
+  sharc::CodeSpan code;
+  fixture::append(code, setup);
+  fixture::append(code, fixture::add(2, 2, 1));
+  fixture::append(code, fixture::add(3, 3, 2));
+  fixture::append(code, fixture::add(4, 4, 3));
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, compact_immediate, fixture::Width::wide_word);
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, fixture::add(5, 5, 4));
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.code.variants.front().entries = {visa_three_start};
+  fixture::add_visa_code(program, visa_three_start, code.parcels);
+  return program;
+}
+
+void check_visa_three_instruction_loop(fixture::Program &program,
+                                       const sharc::NativeImage &image,
+                                       sharc::ExecutionMode mode) {
+  sharc::Core core(program.memory(), mode);
+  core.reset(visa_three_start, sharc::InstructionSet::visa);
+  auto regs = core.registers();
+  regs.pe[0].data[0][1] = visa_three_unit;
+  fixture::install(core, image, regs);
+  const auto initial = core.save();
+  unsigned step = 0;
+  for (const auto &expected : visa_three_steps) {
+    ++step;
+    const auto progress = core.run(1);
+    const auto &actual = core.registers();
+    fixture::check(fixture::completed(progress, 1, 1) && actual.pc == expected.pc &&
+                       actual.faddr == expected.fetch && actual.daddr == expected.decode &&
+                       actual.loop_address_depth == expected.depth &&
+                       actual.loop_counter_depth == expected.depth &&
+                       actual.pc_stack_pointer == expected.depth,
+                   "Three-instruction VISA DO PC, Fetch1, Decode or stack depth differs at step " +
+                       std::to_string(step));
+  }
+  const auto final = core.state();
+  fixture::check(final.registers.pe[0].data[0][2] == 2 * visa_three_unit &&
+                     final.registers.pe[0].data[0][3] == 3 * visa_three_unit &&
+                     final.registers.pe[0].data[0][4] == 4 * visa_three_unit,
+                 "Three-instruction VISA DO arithmetic differs after both turns");
+  core.restore(initial);
+  fixture::check(fixture::completed(core.run(visa_three_steps.size()),
+                                    visa_three_steps.size(),
+                                    visa_three_steps.size()) &&
+                     core.state() == final,
+                 "Three-instruction VISA DO changed after a grouped grant");
+}
+
+void visa_three_instruction_loop() {
+  auto program = visa_three_program();
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    check_visa_three_instruction_loop(program, image, mode);
+  }
+}
+
 void visa_short_counted_loops() {
   // ADSP-214xx Programming Reference Tables 4-22 and 4-23. After the two full
   // body words, the published fetch sequence advances by 1/2/1/3 parcels.
@@ -1993,6 +2227,7 @@ void visa_short_counted_loops() {
   visa_two_instruction_counted_loop(2, two);
   visa_two_instruction_counted_loop(3, three);
   visa_short_count_inputs();
+  visa_three_instruction_loop();
 }
 
 void visa_mixed_width_loop_fetch() {
@@ -5698,9 +5933,7 @@ int main() {
     visa_delayed_indirect_call(false);
     visa_delayed_indirect_call(true);
     visa_relative_jump();
-    visa_delayed_direct_call_and_return(VisaDelayedDirect::equal_call);
-    visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_call);
-    visa_delayed_direct_call_and_return(VisaDelayedDirect::pin_jump);
+    visa_delayed_branches();
     visa_nested_counted_loops();
     visa_short_counted_loops();
     visa_mixed_width_loop_fetch();

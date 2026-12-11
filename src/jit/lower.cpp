@@ -1367,9 +1367,8 @@ bool visa_classic_lowering(const Instruction &op) {
   }
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type || op.type == counted_loop_type) { return true; }
-  return (op.type == direct_branch_type && !loop_abort(op) &&
-          (!delayed(op) || call_branch_instruction(op) || flag_condition(branch_condition(op)))) ||
-         (op.type == computed_branch_type && call_branch_instruction(op) && !delayed(op) &&
+  return (op.type == direct_branch_type && !loop_abort(op)) ||
+         (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op)) &&
           op.compute.kind == ComputeKind::none) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_move_type || op.type == register_modify_type ||
@@ -6767,7 +6766,7 @@ void Lowering::short_loop_counter(Values &values,
   const auto frame = active_loop(values, shape);
   auto *startup = short_flag(descriptor, short_startup);
   auto *compact = short_flag(descriptor, short_compact_count);
-  const auto second = (shape.start + 1) & maximum_pc;
+  const auto second = (shape.start + shape.address_units) & maximum_pc;
   if (shape.length == 3) { startup = builder_.CreateAnd(startup, builder_.CreateNot(compact)); }
   // Once started, Fetch1 encounters the end when E executes (lengths 1/2/4),
   // or when the second word executes (length 3). The startup can count a
@@ -8985,7 +8984,9 @@ void measure_visa_loop(const InstructionMap &code,
     }
   }
   if (shape.length >= tail.size()) { shape.fetch_sample = tail[shape.length % tail.size()]; }
-  if (shape.short_body() && shape.length > 2) {
+  const auto count = static_cast<std::uint16_t>(setup.word >> immediate_count_shift);
+  const bool unqualified_three = shape.length == 3 && (register_count(setup) || count < 2);
+  if (shape.short_body() && (shape.length > 3 || unqualified_three)) {
     reject(setup, identity, FaultReason::unsupported_instruction, "short VISA DO is unqualified");
   }
   if (shape.short_body()) {
