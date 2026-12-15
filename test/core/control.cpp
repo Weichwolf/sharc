@@ -6,6 +6,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
@@ -2364,16 +2366,16 @@ void visa_short_counted_loops() {
   visa_three_and_four_instruction_loops();
 }
 
-fixture::Program visa_short_arithmetic_program(sharc::InterruptRequest request) {
-  constexpr auto do_eq = 0x0e0000000000U | (visa_loop_body_3 - visa_pipeline_start);
+fixture::Program
+visa_short_arithmetic_program(std::span<const std::uint64_t> body,
+                              std::optional<sharc::InterruptRequest> request = std::nullopt) {
+  constexpr std::uint64_t do_eq = 0x0e0000000000;
   constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
   constexpr std::uint64_t rti = 0x0b3e00000000;
   sharc::CodeSpan code;
-  fixture::append(code, do_eq);
-  fixture::append(code, fixture::add(2, 2, 1));
-  fixture::append(code, fixture::add(3, 3, 1));
-  fixture::append(code, fixture::add(4, 0, 0));
+  fixture::append(code, do_eq | (body.size() * visa_full_parcels));
+  for (const auto word : body) { fixture::append(code, word); }
   fixture::append(code, compact_nop, fixture::Width::short_word);
   fixture::append(code, compact_immediate, fixture::Width::wide_word);
   fixture::append(code, compact_nop, fixture::Width::short_word);
@@ -2381,15 +2383,138 @@ fixture::Program visa_short_arithmetic_program(sharc::InterruptRequest request) 
   fixture::append(code, compact_nop, fixture::Width::short_word);
 
   fixture::Program program(std::array{std::uint64_t{0}});
-  program.add_span(request.vector, std::array{rti});
   auto &variant = program.code.variants.front();
   variant.entries = {visa_pipeline_start};
-  variant.interrupt_vectors = {request};
+  if (request) {
+    program.add_span(request->vector, std::array{rti});
+    variant.interrupt_vectors = {*request};
+  }
   fixture::add_visa_code(program, visa_pipeline_start, code.parcels);
   return program;
 }
 
-void visa_three_word_arithmetic_loop() {
+namespace visa_short_arithmetic {
+struct Boundary {
+  unsigned pc, fetch, decode, depth, cycles = 1;
+};
+
+struct Case {
+  std::span<const std::uint64_t> body;
+  std::span<const Boundary> expected;
+  std::uint32_t seed, modifier, final_r0, final_r2;
+};
+
+std::array<std::uint32_t, 9> addresses(std::size_t length) {
+  // Abstract instruction indices are converted to parcel addresses.
+  std::array<std::uint32_t, 9> result{};
+  for (std::size_t i = 0; i <= length; ++i) {
+    result[i] = visa_pipeline_start + visa_full_parcels * static_cast<std::uint32_t>(i);
+  }
+  constexpr std::array tail{3U, 4U, 6U, 7U, 10U};
+  for (std::size_t i = 0; i < tail.size(); ++i) {
+    result[length + 1 + i] = result[length] + tail[i];
+  }
+  return result;
+}
+
+void check_case(const Case &sample) {
+  auto program = visa_short_arithmetic_program(sample.body);
+  const auto addr = addresses(sample.body.size());
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    core.reset(visa_pipeline_start, sharc::InstructionSet::visa);
+    auto initial = core.registers();
+    initial.pe[0].data[0][0] = visa_pipeline_unit * sample.seed;
+    initial.pe[0].data[0][1] = visa_pipeline_unit * sample.modifier;
+    fixture::install(core, image, initial);
+    const auto checkpoint = core.save();
+    std::uint64_t gate{};
+    for (std::size_t i = 0; i < sample.expected.size(); ++i) {
+      const auto &expected = sample.expected[i];
+      const auto result = core.run(1);
+      const auto &registers = core.registers();
+      gate += expected.cycles;
+      fixture::check(
+          fixture::completed(result, 1, expected.cycles) && registers.pc == addr[expected.pc] &&
+              registers.faddr == addr[expected.fetch] && registers.daddr == addr[expected.decode] &&
+              registers.loop_address_depth == expected.depth,
+          "Arithmetic VISA loop boundary " + std::to_string(i) + " differs");
+    }
+    const auto final = core.state();
+    fixture::check(final.registers.pe[0].data[0][0] == visa_pipeline_unit * sample.final_r0 &&
+                       final.registers.pe[0].data[0][2] == visa_pipeline_unit * sample.final_r2,
+                   "Arithmetic VISA loop changed the committed buffered turns");
+    core.restore(checkpoint);
+    fixture::check(fixture::completed(core.run_until(gate), sample.expected.size(), gate) &&
+                       core.state() == final,
+                   "The grouped native grant changed arithmetic VISA loop retirement");
+  }
+}
+
+void cases() {
+  // Programming Reference 2.4 page 4-58 and Classic single/two-word
+  // independent expectations. Successor indices use actual VISA widths.
+  constexpr auto minus_one = std::numeric_limits<std::uint32_t>::max();
+  constexpr std::array one_body{fixture::add(0, 0, 1)};
+  constexpr std::array one_one{Boundary{.pc = 1, .fetch = 1, .decode = 1, .depth = 1},
+                               Boundary{.pc = 1, .fetch = 1, .decode = 1, .depth = 0, .cycles = 2},
+                               Boundary{.pc = 1, .fetch = 2, .decode = 1, .depth = 0},
+                               Boundary{.pc = 1, .fetch = 3, .decode = 1, .depth = 0},
+                               Boundary{.pc = 2, .fetch = 6, .decode = 4, .depth = 0, .cycles = 3}};
+  constexpr std::array one_two{Boundary{.pc = 1, .fetch = 1, .decode = 1, .depth = 1},
+                               Boundary{.pc = 1, .fetch = 1, .decode = 1, .depth = 1, .cycles = 2},
+                               Boundary{.pc = 1, .fetch = 1, .decode = 1, .depth = 1},
+                               Boundary{.pc = 1, .fetch = 1, .decode = 1, .depth = 0},
+                               Boundary{.pc = 1, .fetch = 2, .decode = 1, .depth = 0},
+                               Boundary{.pc = 1, .fetch = 3, .decode = 1, .depth = 0},
+                               Boundary{.pc = 2, .fetch = 6, .decode = 4, .depth = 0, .cycles = 3}};
+  check_case({.body = one_body,
+              .expected = one_one,
+              .seed = 1,
+              .modifier = minus_one,
+              .final_r0 = minus_one - 2,
+              .final_r2 = 0});
+  check_case({.body = one_body,
+              .expected = one_two,
+              .seed = 2,
+              .modifier = minus_one,
+              .final_r0 = minus_one - 3,
+              .final_r2 = 0});
+
+  constexpr auto set_zero = fixture::add(0, 3, 3);
+  constexpr auto set_nonzero = fixture::add(2, 1, 1);
+  constexpr std::array first_body{set_zero, set_nonzero};
+  constexpr std::array last_body{std::uint64_t{0}, set_zero};
+  constexpr std::array first{Boundary{.pc = 1, .fetch = 2, .decode = 2, .depth = 1},
+                             Boundary{.pc = 2, .fetch = 2, .decode = 2, .depth = 1, .cycles = 2},
+                             Boundary{.pc = 1, .fetch = 3, .decode = 1, .depth = 0},
+                             Boundary{.pc = 2, .fetch = 4, .decode = 2, .depth = 0},
+                             Boundary{.pc = 3, .fetch = 7, .decode = 5, .depth = 0, .cycles = 3}};
+  constexpr std::array last{Boundary{.pc = 1, .fetch = 2, .decode = 2, .depth = 1},
+                            Boundary{.pc = 2, .fetch = 2, .decode = 2, .depth = 1, .cycles = 2},
+                            Boundary{.pc = 1, .fetch = 1, .decode = 1, .depth = 1},
+                            Boundary{.pc = 2, .fetch = 2, .decode = 2, .depth = 1},
+                            Boundary{.pc = 1, .fetch = 3, .decode = 1, .depth = 0},
+                            Boundary{.pc = 2, .fetch = 4, .decode = 2, .depth = 0},
+                            Boundary{.pc = 3, .fetch = 7, .decode = 5, .depth = 0, .cycles = 3}};
+  check_case({.body = first_body,
+              .expected = first,
+              .seed = 1,
+              .modifier = 1,
+              .final_r0 = 0,
+              .final_r2 = 2});
+  check_case({.body = last_body,
+              .expected = last,
+              .seed = 1,
+              .modifier = 1,
+              .final_r0 = 0,
+              .final_r2 = 0});
+}
+}
+
+void visa_short_arithmetic_loops() {
+  visa_short_arithmetic::cases();
   // Programming Reference §4, Short Arithmetic Based Loops. The second turn
   // samples EQ at entry. The last turn redirects Fetch1 ahead of Decode,
   // then two flush clocks refill both stages with the actual parcel widths.
@@ -2420,7 +2545,8 @@ void visa_three_word_arithmetic_loop() {
   constexpr auto interrupt_enable = 1U << 12;
   constexpr unsigned passes = 3;
   constexpr unsigned clocks = 12;
-  auto program = visa_short_arithmetic_program(request);
+  constexpr std::array body{fixture::add(2, 2, 1), fixture::add(3, 3, 1), fixture::add(4, 0, 0)};
+  auto program = visa_short_arithmetic_program(body, request);
   for (const auto mode : fixture::numeric_modes) {
     const auto image = fixture::compile(program.code, mode);
     sharc::Core core(program.memory(), mode);
@@ -6253,7 +6379,7 @@ int main() {
     visa_delayed_branches();
     visa_nested_counted_loops();
     visa_short_counted_loops();
-    visa_three_word_arithmetic_loop();
+    visa_short_arithmetic_loops();
     visa_mixed_width_loop_fetch();
     visa_mixed_width_loop_calls(false);
     visa_mixed_width_loop_calls(true);
