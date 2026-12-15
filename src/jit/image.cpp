@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/StringRef.h>
@@ -544,6 +546,38 @@ CompiledSymbols compile_image(const PreparedImage &image) {
   return result;
 }
 
+namespace {
+bool matches_contiguous_visa(const CodeVariant &variant,
+                             const CodeSpan &span,
+                             const Memory &memory) {
+  if constexpr (std::endian::native != std::endian::little) { return false; }
+  if (span.instruction_set != InstructionSet::visa || span.parcels.empty()) { return false; }
+  const auto layout = std::ranges::find_if(variant.layout.regions, [&](const RegionLayout &region) {
+    return region.space == MemorySpace::program && region.view == MemoryView::short_instruction &&
+           span.address >= region.first &&
+           std::uint64_t{span.address} - region.first < region.count;
+  });
+  if (layout == variant.layout.regions.end() || !layout->readable || !layout->initialized ||
+      layout->byte_stride != sizeof(std::uint16_t)) {
+    return false;
+  }
+  const auto index = std::uint64_t{span.address} - layout->first;
+  if (span.parcels.size() > layout->count - index) { return false; }
+  const auto storage =
+      std::ranges::find(memory.regions, layout->storage_id, &MemoryRegion::storage_id);
+  if (storage == memory.regions.end() || layout->byte_offset > storage->bytes.size()) {
+    return false;
+  }
+  const auto accessible = storage->bytes.size() - layout->byte_offset;
+  if (index > accessible / sizeof(std::uint16_t)) { return false; }
+  const auto displaced = index * sizeof(std::uint16_t);
+  const auto expected = std::as_bytes(std::span(span.parcels));
+  if (expected.size() > accessible - displaced) { return false; }
+  const auto offset = static_cast<std::size_t>(layout->byte_offset + displaced);
+  return std::memcmp(storage->bytes.data() + offset, expected.data(), expected.size()) == 0;
+}
+}
+
 void validate_code_storage(const PreparedImage &image,
                            std::uint32_t variant_id,
                            const Memory &memory) {
@@ -554,6 +588,7 @@ void validate_code_storage(const PreparedImage &image,
   }
   constexpr unsigned parcel_bits = 16;
   for (const auto &span : variant->spans) {
+    if (matches_contiguous_visa(*variant, span, memory)) { continue; }
     const auto view = instruction_view(span.instruction_set);
     const auto parcels = memory_bytes(view) / sizeof(std::uint16_t);
     for (std::size_t slot = 0; slot < code_extent(span); ++slot) {
