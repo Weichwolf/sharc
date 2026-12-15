@@ -382,7 +382,9 @@ void lifecycle() {
 void contiguous_visa_storage() {
   constexpr auto entry = fixture::code_address + 0x40;
   constexpr std::size_t changed = 3;
-  constexpr std::array<std::uint16_t, 8> parcels{};
+  constexpr std::uint16_t short_nop = 0x0001;
+  std::array<std::uint16_t, 8> parcels{};
+  parcels.fill(short_nop);
   fixture::Program program(std::array{std::uint64_t{0}});
   const auto visa_offset = program.bytes.size();
   fixture::add_visa_code(program, entry, parcels);
