@@ -1167,7 +1167,9 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   const bool qualified_product = instruction.compute.kind == ComputeKind::multiplier &&
                                  (opcode == float_multiply_opcode || register_product);
   const bool qualified_compute = qualified_alu || qualified_shift || qualified_product ||
-                                 instruction.compute.kind == ComputeKind::dual_alu;
+                                 instruction.compute.kind == ComputeKind::dual_alu ||
+                                 fixed_multifunction(instruction.compute) ||
+                                 floating_multifunction(instruction.compute);
   const auto supported = delayed_branch | (interrupt_return(instruction) ? 0 : loop_reentry) |
                          (qualified_compute ? else_compute : 0);
   if ((instruction.word & (modifiers & ~supported)) != 0 || (parallel && !qualified_compute) ||
