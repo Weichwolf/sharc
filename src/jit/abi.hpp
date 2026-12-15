@@ -37,7 +37,8 @@ class NativeAbi {
 public:
   NativeAbi(llvm::Module &module,
             std::span<const NativeUnit> units,
-            std::span<const Continuation> continuations);
+            std::span<const Continuation> continuations,
+            const NativeUnit *partition = nullptr);
   [[nodiscard]] llvm::Function *body(const NativeUnit &unit) const;
   void leave(llvm::IRBuilder<> &builder,
              const NativeUnit &unit,

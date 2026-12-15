@@ -42,6 +42,12 @@ revokes the binding; execution continues only after a declared variant is
 installed. Record code identities and dependencies by explicit generation, never
 by hashing guest memory at run time.
 
+The optional `NativeBuilder` interface emits individual native units into
+independent LLVM modules. The final owner link resolves the unit bodies before
+installation. It preserves the same native continuation and code identity as
+whole-image preparation, while allowing each LLVM module to be released before
+lowering the next unit.
+
 ### Lowering rules, measured on cpu12 and dsp56300
 
 These rules come from whole-instrument measurements of the Blofeld emulator
