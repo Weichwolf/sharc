@@ -21,6 +21,7 @@
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/TargetSelect.h>
 #include <memory>
+#include <set>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
@@ -552,6 +553,12 @@ private:
     auto module = std::move(*parsed);
     const auto *entry = module->getFunction(name);
     check(entry != nullptr && !entry->isDeclaration(), "Missing streamed native export");
+    for (const auto &function : *module) {
+      if (!function.isDeclaration() && function.getName().starts_with("sharc.native.dispatch.")) {
+        check(self.dispatchers_.insert(function.getName().str()).second,
+              "A variant dispatcher was defined in more than one native unit");
+      }
+    }
     module->setDataLayout(self.engine_->getDataLayout());
     module->setTargetTriple(self.engine_->getTargetTriple().str());
     if (auto error = self.engine_->addIRModule(
@@ -577,6 +584,7 @@ private:
 
   std::shared_ptr<llvm::orc::LLJIT> engine_;
   std::vector<std::string> emitted_;
+  std::set<std::string> dispatchers_;
 };
 
 void streamed_units() {

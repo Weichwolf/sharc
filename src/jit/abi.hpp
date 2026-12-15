@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
+#include <optional>
 #include <span>
 
 namespace sharc::detail {
@@ -35,10 +36,15 @@ struct Continuation {
 
 class NativeAbi {
 public:
+  struct Partition {
+    const NativeUnit &unit;
+    bool defines_dispatch;
+  };
+
   NativeAbi(llvm::Module &module,
             std::span<const NativeUnit> units,
             std::span<const Continuation> continuations,
-            const NativeUnit *partition = nullptr);
+            std::optional<Partition> partition);
   [[nodiscard]] llvm::Function *body(const NativeUnit &unit) const;
   void leave(llvm::IRBuilder<> &builder,
              const NativeUnit &unit,

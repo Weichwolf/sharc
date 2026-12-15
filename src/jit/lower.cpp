@@ -9413,6 +9413,21 @@ void collect_continuations(std::vector<Continuation> &continuations,
     }
   }
 }
+
+llvm::SmallVector<char, 0>
+encode_module(llvm::Module &module, llvm::DIBuilder &debug, std::string_view identity) {
+  finalize_debug(module, debug);
+  std::string error;
+  llvm::raw_string_ostream diagnostic(error);
+  if (llvm::verifyModule(module, &diagnostic)) {
+    refuse(
+        FaultReason::invalid_image, identity, 0, 0, "generated LLVM module is invalid: " + error);
+  }
+  llvm::SmallVector<char, 0> bytes;
+  llvm::raw_svector_ostream output(bytes);
+  llvm::WriteBitcodeToFile(module, output);
+  return bytes;
+}
 } // namespace
 
 bool foreground_register_op(const Instruction &op) {
@@ -9477,7 +9492,8 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
           [](const Instruction &op) { return loaded_register(op) == curlcntr_register; }),
       .loop_address = std::ranges::any_of(instructions, edits_loop_address),
       .mode = std::ranges::any_of(instructions, writes_mode)};
-  const auto emit = [&](std::span<const NativeUnit> units, const NativeUnit *partition) {
+  const auto encode = [&](std::span<const NativeUnit> units,
+                          std::optional<NativeAbi::Partition> partition) {
     llvm::LLVMContext context;
     llvm::Module module(result->identity, context);
     module.addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
@@ -9516,30 +9532,21 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
           pipeline_writes)
           .emit();
     }
-    finalize_debug(module, debug);
-    std::string error;
-    llvm::raw_string_ostream diagnostic(error);
-    if (llvm::verifyModule(module, &diagnostic)) {
-      refuse(FaultReason::invalid_image,
-             result->identity,
-             0,
-             0,
-             "generated LLVM module is invalid: " + error);
-    }
-    llvm::SmallVector<char> bytes;
-    llvm::raw_svector_ostream output(bytes);
-    llvm::WriteBitcodeToFile(module, output);
-    const auto data = std::as_bytes(std::span(bytes.data(), bytes.size()));
-    if (partition != nullptr) {
-      builder->emit(builder->owner, partition->symbol, data);
-    } else {
-      result->bitcode.assign(data.begin(), data.end());
-    }
+    return encode_module(module, debug, result->identity);
   };
   if (builder == nullptr) {
-    emit(result->units, nullptr);
+    const auto bytes = encode(result->units, std::nullopt);
+    const auto data = std::as_bytes(std::span(bytes.data(), bytes.size()));
+    result->bitcode.assign(data.begin(), data.end());
   } else {
-    for (const auto &unit : result->units) { emit(std::span(&unit, 1), &unit); }
+    std::set<std::uint32_t> dispatchers;
+    for (const auto &unit : result->units) {
+      const NativeAbi::Partition partition{
+          .unit = unit, .defines_dispatch = dispatchers.insert(unit.variant).second};
+      const auto bytes = encode(std::span(&unit, 1), partition);
+      builder->emit(
+          builder->owner, unit.symbol, std::as_bytes(std::span(bytes.data(), bytes.size())));
+    }
   }
   return result;
 }

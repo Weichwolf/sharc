@@ -17,6 +17,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/Value.h>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -79,7 +80,7 @@ std::string dispatcher(std::uint32_t variant) {
 NativeAbi::NativeAbi(llvm::Module &module,
                      std::span<const NativeUnit> units,
                      std::span<const Continuation> continuations,
-                     const NativeUnit *partition)
+                     std::optional<Partition> partition)
     : module_(module), units_(units), continuations_(continuations) {
   llvm::IRBuilder<> builder(module.getContext());
   std::vector<llvm::Type *> types{builder.getPtrTy(),
@@ -96,25 +97,28 @@ NativeAbi::NativeAbi(llvm::Module &module,
       types.end(), pinned_registers, llvm::FixedVectorType::get(builder.getInt64Ty(), lanes));
   types.insert(types.end(), 2, llvm::FixedVectorType::get(builder.getInt32Ty(), lanes));
   type_ = llvm::FunctionType::get(builder.getVoidTy(), types, false);
-  spill_ = llvm::Function::Create(
-      type_, llvm::GlobalValue::InternalLinkage, "sharc.native.spill", module);
+  const auto linkage =
+      partition ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage;
+  const auto suffix = partition ? "." + std::to_string(partition->unit.variant) : std::string{};
+  spill_ = llvm::Function::Create(type_, linkage, "sharc.native.spill" + suffix, module);
   spill_->setCallingConv(llvm::CallingConv::PreserveNone);
   reload_ = llvm::Function::Create(
       llvm::FunctionType::get(
           builder.getVoidTy(),
           {builder.getPtrTy(), builder.getPtrTy(), builder.getPtrTy(), builder.getInt32Ty()},
           false),
-      llvm::GlobalValue::InternalLinkage,
-      "sharc.native.reload",
+      linkage,
+      "sharc.native.reload" + suffix,
       module);
   std::set<std::uint32_t> variants;
   for (const auto &unit : units_) {
-    if (partition != nullptr && unit.variant != partition->variant) { continue; }
-    const auto linkage = partition == nullptr ? llvm::GlobalValue::InternalLinkage
-                                              : llvm::GlobalValue::ExternalLinkage;
+    if (partition && (unit.variant != partition->unit.variant ||
+                      (!partition->defines_dispatch && &unit != &partition->unit))) {
+      continue;
+    }
     auto *function = llvm::Function::Create(type_, linkage, unit.symbol + ".unit", module);
     function->setCallingConv(llvm::CallingConv::PreserveNone);
-    if (partition != nullptr && &unit != partition) { continue; }
+    if (partition && &unit != &partition->unit) { continue; }
     variants.insert(unit.variant);
     auto *entry = llvm::Function::Create(
         llvm::FunctionType::get(
@@ -129,6 +133,11 @@ NativeAbi::NativeAbi(llvm::Module &module,
         reload_, {entry->getArg(0), entry->getArg(1), function, builder.getInt32(unit.entry)});
     builder.CreateRetVoid();
   }
+  for (const auto variant : variants) {
+    auto *dispatch = llvm::Function::Create(type_, linkage, dispatcher(variant), module_);
+    dispatch->setCallingConv(llvm::CallingConv::PreserveNone);
+  }
+  if (partition && !partition->defines_dispatch) { return; }
   emit_reload();
   emit_spill();
   for (const auto variant : variants) { emit_dispatch(variant); }
@@ -252,9 +261,7 @@ void NativeAbi::emit_spill() {
 }
 
 void NativeAbi::emit_dispatch(std::uint32_t variant) {
-  auto *function = llvm::Function::Create(
-      type_, llvm::GlobalValue::InternalLinkage, dispatcher(variant), module_);
-  function->setCallingConv(llvm::CallingConv::PreserveNone);
+  auto *function = module_.getFunction(dispatcher(variant));
   llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module_.getContext(), "dispatch", function));
   auto args = arguments(*function);
   auto *done = llvm::BasicBlock::Create(module_.getContext(), "cold.spill", function);
