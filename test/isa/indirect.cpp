@@ -4,7 +4,10 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <sharc/core.hpp>
+#include <span>
+#include <string>
 #include <vector>
 
 namespace {
@@ -276,6 +279,149 @@ void pin_parallel_branch() {
   }
 }
 
+constexpr std::uint32_t else_ram = 0x90000, else_ram_id = 11;
+constexpr unsigned else_reg = 9;
+using ElseRam = std::array<std::uint32_t, 4>;
+constexpr ElseRam else_data{0x12345678, 0x2468ace0, 0xaaaa5555, 0xffffffff};
+
+struct BranchMemory {
+  bool store, relative, compute;
+};
+
+std::uint64_t branch_memory_word(BranchMemory operation) {
+  // Type 10a, Programming Reference 2.4, 10-16. IF EQ jumps to PC-1 or
+  // I14+M13. ELSE accesses DM(I1,M0) with optional ADD and register R9.
+  constexpr std::uint64_t indirect_jump = 0xc00000000000;
+  constexpr std::uint64_t relative_jump = 0xe00000000000;
+  constexpr std::uint64_t store_bit = 1ULL << 44;
+  constexpr std::uint64_t dmi1 = 1ULL << 41;
+  constexpr std::uint64_t pmi14 = 6ULL << 30;
+  constexpr std::uint64_t pmm13 = 5ULL << 27;
+  constexpr std::uint64_t pc_minus_one = 63ULL << 27;
+  constexpr std::uint64_t dreg9 = 9ULL << 23;
+  constexpr std::uint64_t add_into_store = 0x1912;
+  constexpr std::uint64_t add_old_load = 0x1092;
+  const auto jump =
+      operation.relative ? relative_jump | pc_minus_one : indirect_jump | pmi14 | pmm13;
+  const auto add = operation.store ? add_into_store : add_old_load;
+  return jump | (operation.store ? store_bit : 0) | dmi1 | dreg9 | (operation.compute ? add : 0);
+}
+
+void check_branch_memory(sharc::Core &core, BranchMemory operation, ElseRam &ram, unsigned row) {
+  constexpr auto entry = base + 1;
+  constexpr auto indirect_target = base + 3;
+  constexpr unsigned byte_shift = 8;
+  constexpr std::array<std::uint32_t, 2> sources{11, 19};
+  constexpr std::array<std::uint32_t, 2> sums{7, 13};
+  constexpr std::array<std::uint32_t, 2> old_load_sums{15, 27};
+  const bool simd = (row & 4) != 0;
+  const bool branch = (row & 1) != 0 && (!simd || (row & 2) != 0);
+  core.reset(entry);
+  ram = else_data;
+  auto state = initial();
+  state.pc = entry;
+  state.mode1 = unsigned{simd} << simd_bit;
+  state.dag[0][1].index = else_ram;
+  state.dag[0][0].modifier = 2;
+  state.dag[0][14].index = indirect_target + 1;
+  state.dag[0][13].modifier = std::numeric_limits<std::uint32_t>::max();
+  state.pe[1].data[0][1] = 5U << byte_shift;
+  state.pe[1].data[0][2] = 8U << byte_shift;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    state.pe[lane].astat = (row >> lane) & 1;
+    state.pe[lane].data[0][else_reg] = std::uint64_t{sources[lane]} << byte_shift;
+  }
+  core.set_registers(state);
+  const auto saved = core.save();
+  const auto version = ram;
+  const auto cycles = branch ? 4U : 1U;
+  auto expected_ram = version;
+  auto expected = state;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    if ((lane == 1 && !simd) || ((row >> lane) & 1) != 0) { continue; }
+    if (operation.store) {
+      expected_ram[lane] = sources[lane];
+      if (operation.compute) {
+        expected.pe[lane].data[0][else_reg] = std::uint64_t{sums[lane]} << byte_shift;
+      }
+    } else {
+      expected.pe[lane].data[0][else_reg] = std::uint64_t{version[lane]} << byte_shift;
+      if (operation.compute) {
+        expected.pe[lane].data[0][0] = std::uint64_t{old_load_sums[lane]} << byte_shift;
+      }
+    }
+  }
+  if (!branch) { expected.dag[0][1].index += 2; }
+  const auto target = operation.relative ? base : indirect_target;
+  const auto pc = branch ? target : entry + 1;
+  check(fixture::completed(core.run(1), 1, cycles) && core.registers().pc == pc &&
+            core.registers().dag == expected.dag && core.registers().pc_stack_pointer == 0,
+        "Type 10a changed its target, cycle boundary, stack or DAG");
+  check(ram == expected_ram && core.registers().pe[0].data == expected.pe[0].data &&
+            core.registers().pe[1].data == expected.pe[1].data,
+        "Type 10a ELSE selected the wrong lane, DM address or old operand");
+  const auto retired = core.state();
+  core.restore(saved);
+  ram = version;
+  check(fixture::completed(core.run_until(core.state().progress.base_cycles + 1), 1, cycles) &&
+            core.state() == retired && ram == expected_ram,
+        "Type 10a snapshot replay changed the postmodify or optional arithmetic");
+}
+
+void branch_memory() {
+  for (const auto operation : {BranchMemory{.store = true, .relative = false, .compute = true},
+                               BranchMemory{.store = false, .relative = true, .compute = true},
+                               BranchMemory{.store = false, .relative = false, .compute = false}}) {
+    const std::array words{
+        std::uint64_t{0}, branch_memory_word(operation), std::uint64_t{0}, std::uint64_t{0}};
+    fixture::Program program(words);
+    auto &variant = program.code.variants.front();
+    variant.entries.insert(variant.entries.end(), {base + 1, base + 3});
+    ElseRam ram = else_data;
+    variant.layout.regions.push_back(fixture::normal_region(else_ram, ram.size(), else_ram_id));
+    for (const auto mode : fixture::numeric_modes) {
+      const auto native = fixture::compile(program.code, mode);
+      sharc::Core core(program.memory(else_ram_id, std::as_writable_bytes(std::span{ram})), mode);
+      (void)core.install(native, fixture::Program::variant_id);
+      for (unsigned row = 0; row < 8; ++row) { check_branch_memory(core, operation, ram, row); }
+    }
+  }
+}
+
+void refused_branch_memory() {
+  const auto operation = branch_memory_word({.store = false, .relative = false, .compute = true});
+  const std::array words{operation, std::uint64_t{0}, std::uint64_t{0}};
+  fixture::Program program(words);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(base + 2);
+  ElseRam ram = else_data;
+  auto layout = fixture::normal_region(else_ram, ram.size(), else_ram_id);
+  layout.readable = false;
+  variant.layout.regions.push_back(layout);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(else_ram_id, std::as_writable_bytes(std::span{ram})), mode);
+    auto before = initial();
+    before.dag[0][1].index = else_ram;
+    before.dag[0][0].modifier = 2;
+    before.dag[0][14].index = base + 2;
+    fixture::install(core, native, before);
+    const auto installed = core.registers();
+    const auto result = core.run(1);
+    check(result.has_fault && result.fault.reason == sharc::FaultReason::access_fault &&
+              result.fault.address == base && result.fault.instruction == operation &&
+              result.fault.detail.contains(std::to_string(else_ram)) &&
+              result.progress == sharc::Progress{} && core.registers() == installed,
+          "Denied Type 10a ELSE access changed arithmetic, DAG, or the fault boundary");
+    core.reset(base);
+    before.pe[0].astat = 1;
+    core.set_registers(before);
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == base + 2 &&
+              core.registers().dag == before.dag && ram == else_data,
+          "Taken Type 10a transfer accessed disabled DM instead of skipping ELSE");
+  }
+}
+
 std::vector<sharc::Registers> call_states() {
   constexpr std::array pcs{base + 4, base + 5, base + 1, base + 2, base + 6, base + 7};
   constexpr std::array cycles{4U, 5U, 9U, 10U, 14U, 15U};
@@ -464,6 +610,8 @@ void long_indirect_chain() {
 namespace fixture {
 void computed_control_flow() {
   pin_parallel_branch();
+  branch_memory();
+  refused_branch_memory();
   selectors();
   displacements();
   parallel_predicates();

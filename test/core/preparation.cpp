@@ -65,11 +65,11 @@ void verify_visa_format(const Format &item, const std::string &name) {
   const auto visa =
       fixture::image(InstructionSet::visa, item.word, static_cast<fixture::Width>(item.bits));
   const bool shared = item.type == parallel_memory_type || item.type == direct_type ||
-                      item.type == absolute_memory_type || item.type == register_offset_type ||
-                      item.type == immediate_offset_type || item.type == immediate_move_type ||
-                      item.type == register_move_type || item.type == register_modify_type ||
-                      item.type == index_modify_type || item.type == immediate_shift_type ||
-                      item.type == return_type;
+                      item.type == computed_branch_type || item.type == absolute_memory_type ||
+                      item.type == register_offset_type || item.type == immediate_offset_type ||
+                      item.type == immediate_move_type || item.type == register_move_type ||
+                      item.type == register_modify_type || item.type == index_modify_type ||
+                      item.type == immediate_shift_type || item.type == return_type;
   const bool compact = item.bits == wide_width &&
                        (item.type == immediate_move_type || item.type == register_move_type ||
                         item.type == register_modify_type || item.type == register_offset_type ||
@@ -177,11 +177,14 @@ void formats() {
             missing_slot.instruction_bits == full_width &&
             missing_slot.detail.contains("undeclared slot"),
         "full-width VISA delayed return did not require its delay slots");
-  auto fault = refusal(fixture::image(InstructionSet::isa, classic_branch));
-  check(fault.reason == FaultReason::unsupported_instruction &&
-            fault.detail.starts_with("type 10a"),
-        "classic 1100 prefix must not become VISA short compute");
-  fault = refusal(
+  const auto branch_with_dm = Core::lower(fixture::image(InstructionSet::isa, classic_branch));
+  check(!branch_with_dm.bitcode().empty() && !branch_with_dm.exports().empty(),
+        "classic 1100 prefix must prepare as a branch with a DM transfer");
+  constexpr auto classic_relative_branch = 0xe00000001123ULL;
+  const auto visa_branch = refusal(fixture::image(InstructionSet::visa, classic_relative_branch));
+  check(visa_branch.reason == FaultReason::invalid_encoding,
+        "ISA Type 10a PC-relative encoding was admitted to VISA");
+  const auto fault = refusal(
       fixture::image(InstructionSet::isa, {compact_immediate_head, immediate_high, immediate_low}));
   check(fault.instruction_bits == full_width, "VISA marker must not shorten ISA");
 }

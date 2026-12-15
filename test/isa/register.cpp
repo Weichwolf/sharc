@@ -1867,12 +1867,11 @@ void refused_register_fields() {
     check(fault.reason == sharc::FaultReason::invalid_encoding,
           "reserved raw40-swap field lost its encoding refusal");
   }
-  fixture::throws<sharc::PreparationError>(
-      [&] {
-        (void)sharc::Core::lower(fixture::image(
-            sharc::InstructionSet::isa, encoding({.source = 0, .destination = mode1_code})));
-      },
-      "unimplemented system-register write was accepted");
+  const auto write_pc = encoding({.source = 0, .destination = pc_code});
+  const auto fault = fixture::refusal(fixture::image(sharc::InstructionSet::isa, write_pc),
+                                      "write to the read-only PC was accepted");
+  check(fault.reason == sharc::FaultReason::unsupported_instruction,
+        "write to the read-only PC lost its register refusal");
 }
 
 void dependencies() {
