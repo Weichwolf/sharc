@@ -272,8 +272,8 @@ struct CompiledSymbols {
   std::vector<NativeSymbols::Site> sites;
 };
 
-[[nodiscard]] std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
-                                                               const CompileOptions &options);
+[[nodiscard]] std::shared_ptr<const PreparedImage> lower_image(
+    const CodeImage &image, const CompileOptions &options, const NativeBuilder *builder = nullptr);
 [[nodiscard]] std::vector<std::byte> serialize_image(const PreparedImage &image);
 [[nodiscard]] std::shared_ptr<const PreparedImage> load_image(const CodeImage &code,
                                                               const CompileOptions &options,

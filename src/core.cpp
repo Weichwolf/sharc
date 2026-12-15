@@ -1154,6 +1154,23 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
   return image.impl_->report;
 }
 
+NativeImage
+Core::compile(const CodeImage &image, const CompileOptions &options, const NativeBuilder &builder) {
+  if (builder.emit == nullptr || builder.finish == nullptr) {
+    unavailable("incomplete native builder");
+  }
+  const auto start = std::chrono::steady_clock::now();
+  const auto description = detail::lower_image(image, options, &builder);
+  SemanticImage semantic;
+  semantic.impl_ = std::make_shared<const SemanticImage::Impl>(SemanticImage::Impl{description});
+  auto result = bind(semantic, builder.finish(builder.owner, description->exports));
+  auto report = std::make_shared<NativeImage::Impl>(*result.impl_);
+  report->report.seconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  result.impl_ = std::move(report);
+  return result;
+}
+
 bool Core::host_fault(std::uintptr_t address, bool writing, std::uintptr_t native_pc) noexcept {
   return detail::NativeCall::claim(address, writing, native_pc);
 }

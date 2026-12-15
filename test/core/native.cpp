@@ -8,16 +8,26 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <llvm/ADT/StringRef.h>
+#include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Error.h>
+#include <llvm/Support/MemoryBufferRef.h>
+#include <llvm/Support/TargetSelect.h>
 #include <memory>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -519,6 +529,85 @@ void cached_dag() {
       "cached consumer-bound DAG load/update lost dependency cycles, mode, flags or bank metadata");
 }
 
+class StreamedUnits {
+public:
+  StreamedUnits() {
+    static const bool initialized =
+        !llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter();
+    check(initialized, "LLVM unavailable");
+    auto created = llvm::orc::LLJITBuilder().create();
+    if (!created) { throw std::runtime_error(llvm::toString(created.takeError())); }
+    engine_ = std::move(*created);
+  }
+
+  sharc::NativeBuilder builder() { return {.owner = this, .emit = emit, .finish = finish}; }
+
+private:
+  static void emit(void *owner, std::string_view name, std::span<const std::byte> bitcode) {
+    auto &self = *static_cast<StreamedUnits *>(owner);
+    auto context = std::make_unique<llvm::LLVMContext>();
+    const llvm::StringRef bytes(reinterpret_cast<const char *>(bitcode.data()), bitcode.size());
+    auto parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, name), *context);
+    if (!parsed) { throw std::runtime_error(llvm::toString(parsed.takeError())); }
+    auto module = std::move(*parsed);
+    const auto *entry = module->getFunction(name);
+    check(entry != nullptr && !entry->isDeclaration(), "Missing streamed native export");
+    module->setDataLayout(self.engine_->getDataLayout());
+    module->setTargetTriple(self.engine_->getTargetTriple().str());
+    if (auto error = self.engine_->addIRModule(
+            llvm::orc::ThreadSafeModule(std::move(module), std::move(context)))) {
+      throw std::runtime_error(llvm::toString(std::move(error)));
+    }
+    self.emitted_.emplace_back(name);
+  }
+
+  static sharc::NativeSymbols finish(void *owner, std::span<const std::string> exports) {
+    auto &self = *static_cast<StreamedUnits *>(owner);
+    check(std::ranges::equal(exports, self.emitted_), "Streamed units and exports differ");
+    sharc::NativeSymbols symbols;
+    symbols.lifetime = self.engine_;
+    for (const auto &name : exports) {
+      auto address = self.engine_->lookup(name);
+      if (!address) { throw std::runtime_error(llvm::toString(address.takeError())); }
+      symbols.entries.push_back(
+          {.name = name, .address = static_cast<std::uintptr_t>(address->getValue())});
+    }
+    return symbols;
+  }
+
+  std::shared_ptr<llvm::orc::LLJIT> engine_;
+  std::vector<std::string> emitted_;
+};
+
+void streamed_units() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto target = base + 3;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint32_t marker = 17;
+  const std::array<std::uint64_t, 5> words{jump | target, 0, 0, fixture::immediate(0, marker), 0};
+  fixture::Program program(words);
+  program.code.variants.front().entries.push_back(target);
+  fixture::throws<sharc::PreparationError>(
+      [&] { static_cast<void>(sharc::Core::compile(program.code, {}, {})); },
+      "Incomplete native builder was accepted");
+  const auto monolithic = sharc::Core::compile(program.code);
+  StreamedUnits provider;
+  const auto streamed = sharc::Core::compile(program.code, {}, provider.builder());
+  check(monolithic.report().identity == streamed.report().identity,
+        "Streaming changed input identity");
+  sharc::Core core(program.memory());
+  sharc::Core reference(program.memory());
+  fixture::install(core, streamed, initial_registers());
+  fixture::install(reference, monolithic, initial_registers());
+  const auto expected = reference.run(2);
+  const auto actual = core.run(2);
+  check(!actual.has_fault && actual.progress.instructions == 2 &&
+            actual.progress == expected.progress && core.state().registers.pc == target + 1 &&
+            core.state().registers.pe[0].data[0][0] == (std::uint64_t{marker} << byte_shift) &&
+            core.state() == reference.state(),
+        "The streamed preparation lost its cross-unit native continuation");
+}
+
 } // namespace
 
 int main() {
@@ -526,6 +615,7 @@ int main() {
     lifecycle();
     installation_callbacks();
     connected_entries();
+    streamed_units();
     cached_call(false, sharc::ExecutionMode::strict);
     cached_call(true, sharc::ExecutionMode::strict);
     cached_call(true, sharc::ExecutionMode::fast_fp32);

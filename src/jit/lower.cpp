@@ -9421,8 +9421,8 @@ bool foreground_register_op(const Instruction &op) {
   return nop || (op.type == conditional_compute_type && branch_condition(op) == true_condition);
 }
 
-std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
-                                                 const CompileOptions &options) {
+std::shared_ptr<const PreparedImage>
+lower_image(const CodeImage &image, const CompileOptions &options, const NativeBuilder *builder) {
   auto result = std::make_shared<PreparedImage>();
   result->identity = input_identity(image, options);
   validate_options(options, result->identity);
@@ -9434,18 +9434,6 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
   }
   result->code = image;
   result->options = options;
-  llvm::LLVMContext context;
-  llvm::Module module(result->identity, context);
-  module.addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
-  llvm::DIBuilder debug(module);
-  debug.createCompileUnit(llvm::dwarf::DW_LANG_C_plus_plus,
-                          debug.createFile("sharc", ""),
-                          "sharc",
-                          true,
-                          "",
-                          0,
-                          "",
-                          llvm::DICompileUnit::LineTablesOnly);
   std::vector<Continuation> continuations;
   std::map<std::uint32_t, LoopPlan> variant_loops;
   std::map<std::uint32_t, DelayPlan> variant_delays;
@@ -9482,8 +9470,6 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
       }
     }
   }
-  const NativeAbi abi(module, result->units, continuations);
-  const auto linked_io = declare_io_callbacks(module, *result);
   const PipelineWrites pipeline_writes{
       .pointer = std::ranges::any_of(instructions, writes_stack_pointer),
       .loop_counter = std::ranges::any_of(
@@ -9491,45 +9477,70 @@ std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
           [](const Instruction &op) { return loaded_register(op) == curlcntr_register; }),
       .loop_address = std::ranges::any_of(instructions, edits_loop_address),
       .mode = std::ranges::any_of(instructions, writes_mode)};
-  for (const auto &unit : result->units) {
-    const auto variant = std::ranges::find(image.variants, unit.variant, &CodeVariant::id);
-    const auto &plan = variant_loops.at(unit.variant);
-    const auto &delays = variant_delays.at(unit.variant);
-    Lowering(
-        module,
-        debug,
-        options,
-        abi,
-        linked_io,
-        *variant,
-        std::ranges::any_of(image.transitions,
-                            [&](const auto &edge) { return edge.from_variant == unit.variant; }),
-        connected_code(variant_code.at(unit.variant),
-                       plan.shapes,
-                       delays,
-                       unit.entry,
-                       entry_context(*result, *variant, unit.entry)),
-        unit,
-        plan,
-        delays,
-        pipeline_writes)
-        .emit();
+  const auto emit = [&](std::span<const NativeUnit> units, const NativeUnit *partition) {
+    llvm::LLVMContext context;
+    llvm::Module module(result->identity, context);
+    module.addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
+    llvm::DIBuilder debug(module);
+    debug.createCompileUnit(llvm::dwarf::DW_LANG_C_plus_plus,
+                            debug.createFile("sharc", ""),
+                            "sharc",
+                            true,
+                            "",
+                            0,
+                            "",
+                            llvm::DICompileUnit::LineTablesOnly);
+    const NativeAbi abi(module, result->units, continuations, partition);
+    const auto linked_io = declare_io_callbacks(module, *result);
+    for (const auto &unit : units) {
+      const auto variant = std::ranges::find(image.variants, unit.variant, &CodeVariant::id);
+      const auto &plan = variant_loops.at(unit.variant);
+      const auto &delays = variant_delays.at(unit.variant);
+      Lowering(
+          module,
+          debug,
+          options,
+          abi,
+          linked_io,
+          *variant,
+          std::ranges::any_of(image.transitions,
+                              [&](const auto &edge) { return edge.from_variant == unit.variant; }),
+          connected_code(variant_code.at(unit.variant),
+                         plan.shapes,
+                         delays,
+                         unit.entry,
+                         entry_context(*result, *variant, unit.entry)),
+          unit,
+          plan,
+          delays,
+          pipeline_writes)
+          .emit();
+    }
+    finalize_debug(module, debug);
+    std::string error;
+    llvm::raw_string_ostream diagnostic(error);
+    if (llvm::verifyModule(module, &diagnostic)) {
+      refuse(FaultReason::invalid_image,
+             result->identity,
+             0,
+             0,
+             "generated LLVM module is invalid: " + error);
+    }
+    llvm::SmallVector<char> bytes;
+    llvm::raw_svector_ostream output(bytes);
+    llvm::WriteBitcodeToFile(module, output);
+    const auto data = std::as_bytes(std::span(bytes.data(), bytes.size()));
+    if (partition != nullptr) {
+      builder->emit(builder->owner, partition->symbol, data);
+    } else {
+      result->bitcode.assign(data.begin(), data.end());
+    }
+  };
+  if (builder == nullptr) {
+    emit(result->units, nullptr);
+  } else {
+    for (const auto &unit : result->units) { emit(std::span(&unit, 1), &unit); }
   }
-  finalize_debug(module, debug);
-  std::string error;
-  llvm::raw_string_ostream diagnostic(error);
-  if (llvm::verifyModule(module, &diagnostic)) {
-    refuse(FaultReason::invalid_image,
-           result->identity,
-           0,
-           0,
-           "generated LLVM module is invalid: " + error);
-  }
-  llvm::SmallVector<char> bytes;
-  llvm::raw_svector_ostream output(bytes);
-  llvm::WriteBitcodeToFile(module, output);
-  const auto data = std::as_bytes(std::span(bytes.data(), bytes.size()));
-  result->bitcode.assign(data.begin(), data.end());
   return result;
 }
 } // namespace sharc::detail

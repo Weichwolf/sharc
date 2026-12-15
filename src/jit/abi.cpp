@@ -78,7 +78,8 @@ std::string dispatcher(std::uint32_t variant) {
 
 NativeAbi::NativeAbi(llvm::Module &module,
                      std::span<const NativeUnit> units,
-                     std::span<const Continuation> continuations)
+                     std::span<const Continuation> continuations,
+                     const NativeUnit *partition)
     : module_(module), units_(units), continuations_(continuations) {
   llvm::IRBuilder<> builder(module.getContext());
   std::vector<llvm::Type *> types{builder.getPtrTy(),
@@ -108,9 +109,12 @@ NativeAbi::NativeAbi(llvm::Module &module,
       module);
   std::set<std::uint32_t> variants;
   for (const auto &unit : units_) {
-    auto *function = llvm::Function::Create(
-        type_, llvm::GlobalValue::InternalLinkage, unit.symbol + ".unit", module);
+    if (partition != nullptr && unit.variant != partition->variant) { continue; }
+    const auto linkage = partition == nullptr ? llvm::GlobalValue::InternalLinkage
+                                              : llvm::GlobalValue::ExternalLinkage;
+    auto *function = llvm::Function::Create(type_, linkage, unit.symbol + ".unit", module);
     function->setCallingConv(llvm::CallingConv::PreserveNone);
+    if (partition != nullptr && &unit != partition) { continue; }
     variants.insert(unit.variant);
     auto *entry = llvm::Function::Create(
         llvm::FunctionType::get(

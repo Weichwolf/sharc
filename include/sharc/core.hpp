@@ -227,6 +227,14 @@ struct NativeSymbols {
   FaultMap fault_map{};
 };
 
+// The builder receives one native unit at a time. Each bitcode span is valid
+// through its emit call. The final binding resolves all units and their links.
+struct NativeBuilder {
+  void *owner{};
+  void (*emit)(void *owner, std::string_view name, std::span<const std::byte> bitcode){};
+  NativeSymbols (*finish)(void *owner, std::span<const std::string> exports){};
+};
+
 struct PreparationReport {
   std::string identity;
   double seconds{};
@@ -293,6 +301,8 @@ public:
   [[nodiscard]] static NativeImage bind(const SemanticImage &image, const NativeSymbols &symbols);
   [[nodiscard]] static NativeImage compile(const CodeImage &image,
                                            const CompileOptions &options = {});
+  [[nodiscard]] static NativeImage
+  compile(const CodeImage &image, const CompileOptions &options, const NativeBuilder &builder);
   // Called with the interrupted signal mask in effect. A claimed host fault is terminal;
   // Only fault diagnostics and progress at the last completed owner return are defined.
   // Register backing may be partially materialized; it is not an architectural snapshot.
