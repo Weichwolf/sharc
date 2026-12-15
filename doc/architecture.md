@@ -43,10 +43,12 @@ installed. Record code identities and dependencies by explicit generation, never
 by hashing guest memory at run time.
 
 The optional `NativeBuilder` interface emits individual native units into
-independent LLVM modules. The final owner link resolves the unit bodies before
-installation. It preserves the same native continuation and code identity as
-whole-image preparation, while allowing each LLVM module to be released before
-lowering the next unit.
+independent LLVM modules. Each variant defines its dispatch, register reload
+and spill functions once. The names include the image identity so multiple
+images can share a linker. The other units reference those definitions. The
+lowerer releases its LLVM module before calling the consumer for native code
+generation. The final owner link resolves the native continuations before
+installation and preserves code identity with whole-image preparation.
 
 ### Lowering rules, measured on cpu12 and dsp56300
 

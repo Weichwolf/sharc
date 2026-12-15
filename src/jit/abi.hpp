@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
+#include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 
 namespace sharc::detail {
 // Six paired raw registers plus paired status fit the eight vector argument
@@ -35,22 +38,30 @@ struct Continuation {
 
 class NativeAbi {
 public:
+  struct Partition {
+    const NativeUnit &unit;
+    std::string_view identity;
+    bool defines_dispatch;
+  };
+
   NativeAbi(llvm::Module &module,
             std::span<const NativeUnit> units,
             std::span<const Continuation> continuations,
-            const NativeUnit *partition = nullptr);
+            std::optional<Partition> partition);
   [[nodiscard]] llvm::Function *body(const NativeUnit &unit) const;
   void leave(llvm::IRBuilder<> &builder,
              const NativeUnit &unit,
              std::span<llvm::Value *const> args) const;
 
 private:
+  [[nodiscard]] std::string dispatcher(std::uint32_t variant) const;
   void emit_reload();
   void emit_spill();
   void emit_dispatch(std::uint32_t variant);
   llvm::Module &module_;
   std::span<const NativeUnit> units_;
   std::span<const Continuation> continuations_;
+  std::string linked_suffix_;
   llvm::FunctionType *type_{};
   llvm::Function *reload_{}, *spill_{};
 };

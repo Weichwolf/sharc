@@ -21,6 +21,7 @@
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/TargetSelect.h>
 #include <memory>
+#include <set>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
@@ -531,14 +532,16 @@ void cached_dag() {
 
 class StreamedUnits {
 public:
-  StreamedUnits() {
+  static std::shared_ptr<llvm::orc::LLJIT> engine() {
     static const bool initialized =
         !llvm::InitializeNativeTarget() && !llvm::InitializeNativeTargetAsmPrinter();
     check(initialized, "LLVM unavailable");
     auto created = llvm::orc::LLJITBuilder().create();
     if (!created) { throw std::runtime_error(llvm::toString(created.takeError())); }
-    engine_ = std::move(*created);
+    return std::move(*created);
   }
+
+  explicit StreamedUnits(std::shared_ptr<llvm::orc::LLJIT> engine) : engine_(std::move(engine)) {}
 
   sharc::NativeBuilder builder() { return {.owner = this, .emit = emit, .finish = finish}; }
 
@@ -552,6 +555,12 @@ private:
     auto module = std::move(*parsed);
     const auto *entry = module->getFunction(name);
     check(entry != nullptr && !entry->isDeclaration(), "Missing streamed native export");
+    for (const auto &function : *module) {
+      if (!function.isDeclaration() && function.getName().starts_with("sharc.native.dispatch.")) {
+        check(self.dispatchers_.insert(function.getName().str()).second,
+              "A variant dispatcher was defined in more than one native unit");
+      }
+    }
     module->setDataLayout(self.engine_->getDataLayout());
     module->setTargetTriple(self.engine_->getTargetTriple().str());
     if (auto error = self.engine_->addIRModule(
@@ -577,6 +586,7 @@ private:
 
   std::shared_ptr<llvm::orc::LLJIT> engine_;
   std::vector<std::string> emitted_;
+  std::set<std::string> dispatchers_;
 };
 
 void streamed_units() {
@@ -591,7 +601,8 @@ void streamed_units() {
       [&] { static_cast<void>(sharc::Core::compile(program.code, {}, {})); },
       "Incomplete native builder was accepted");
   const auto monolithic = sharc::Core::compile(program.code);
-  StreamedUnits provider;
+  auto jit = StreamedUnits::engine();
+  StreamedUnits provider(jit);
   const auto streamed = sharc::Core::compile(program.code, {}, provider.builder());
   check(monolithic.report().identity == streamed.report().identity,
         "Streaming changed input identity");
@@ -606,6 +617,20 @@ void streamed_units() {
             core.state().registers.pe[0].data[0][0] == (std::uint64_t{marker} << byte_shift) &&
             core.state() == reference.state(),
         "The streamed preparation lost its cross-unit native continuation");
+
+  auto second_words = words;
+  second_words[3] = fixture::immediate(0, marker + 1);
+  fixture::Program second_program(second_words);
+  second_program.code.variants.front().entries.push_back(target);
+  StreamedUnits second_provider(std::move(jit));
+  const auto second = sharc::Core::compile(second_program.code, {}, second_provider.builder());
+  sharc::Core second_core(second_program.memory());
+  fixture::install(second_core, second, initial_registers());
+  const auto second_result = second_core.run(2);
+  check(!second_result.has_fault && second_result.progress == expected.progress &&
+            second_core.state().registers.pe[0].data[0][0] ==
+                (std::uint64_t{marker + 1} << byte_shift),
+        "Independent images sharing a linker must retain their own native dispatcher");
 }
 
 } // namespace
