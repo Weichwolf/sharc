@@ -379,6 +379,35 @@ void lifecycle() {
         "failed code validation retained a stale native binding");
 }
 
+void contiguous_visa_storage() {
+  constexpr auto entry = fixture::code_address + 0x40;
+  constexpr std::size_t changed = 3;
+  constexpr std::array<std::uint16_t, 8> parcels{};
+  fixture::Program program(std::array{std::uint64_t{0}});
+  const auto visa_offset = program.bytes.size();
+  fixture::add_visa_code(program, entry, parcels);
+  program.code.variants.front().entries.push_back(entry);
+  const auto native = sharc::Core::compile(program.code);
+  sharc::Core core(program.memory());
+  core.reset(entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(native, variant_id));
+  const auto result = core.run(1);
+  check(!result.has_fault && result.progress.instructions == 1 && core.registers().pc == entry + 1,
+        "Contiguous VISA storage did not execute its first parcel");
+  const auto before = core.state();
+  program.bytes[visa_offset + (changed * sizeof(std::uint16_t))] ^= std::byte{1};
+  try {
+    static_cast<void>(core.install(native, variant_id));
+  } catch (const sharc::PreparationError &error) {
+    check(error.fault().reason == sharc::FaultReason::invalid_image &&
+              error.fault().address == entry + changed && core.state() == before &&
+              core.run(1).fault.reason == sharc::FaultReason::unprepared,
+          "A changed VISA parcel lost its exact address or binding refusal");
+    return;
+  }
+  throw std::runtime_error("Contiguous VISA storage accepted a changed parcel");
+}
+
 void connected_entries() {
   constexpr std::uint64_t absolute_jump = 0x063e00000000;
   constexpr std::uint32_t alternate_marker = 99;
@@ -639,6 +668,7 @@ int main() {
   return fixture::run_test([] {
     lifecycle();
     installation_callbacks();
+    contiguous_visa_storage();
     connected_entries();
     streamed_units();
     cached_call(false, sharc::ExecutionMode::strict);
