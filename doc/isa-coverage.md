@@ -90,6 +90,13 @@ on the source, including its old store operand and a false predicate. Type 1a
 dual-bus moves and Type 4a immediate-offset packets also reuse the classic
 lowering. An installed fixture checks three-parcel advances, both buses, load
 priority over compute, the old store operand and negative postmodification.
+
+Classic Type 10a combines a conditional PC-relative or DAG2-indexed JUMP
+with an ELSE computation and a DAG1 postmodified DM transfer. The installed
+fixtures check condition results in SISD and SIMD, the old operands across
+parallel compute and memory, branch cycle counts, suppressed accesses, and
+precise refusal and snapshot replay. The fixed ADD fixtures also check the
+optional no-compute form and both load and store directions.
 The two-parcel Type 1b and Type 3b forms use the same transfer fields with the
 no-compute marker. Installed fixtures check both buses, predicated indexed
 access and preservation of ASTAT across a parallel transfer without compute.

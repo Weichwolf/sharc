@@ -199,6 +199,15 @@ MemoryMove conditional_memory_move(const Instruction &instruction) {
   const auto field = [&](unsigned shift, unsigned mask) {
     return static_cast<unsigned>((instruction.word >> shift) & mask);
   };
+  if (instruction.type == branch_memory_type) {
+    constexpr unsigned dm_direction_shift = 44;
+    return {.index = field(index_shift, 7),
+            .reg = field(register_shift, 15),
+            .modifier = field(modifier_shift, 7),
+            .space = MemorySpace::data,
+            .write = field(dm_direction_shift, 1) != 0,
+            .addressing = MemoryAddressing::postmodified};
+  }
   if (compact_dm_transfer(instruction)) {
     constexpr unsigned data_register_shift = 32;
     constexpr unsigned data_write_shift = 37;

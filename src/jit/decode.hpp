@@ -26,6 +26,7 @@ inline constexpr unsigned parallel_memory_type = 1;
 inline constexpr unsigned register_offset_memory_type = 3;
 inline constexpr unsigned immediate_offset_memory_type = 4;
 inline constexpr unsigned immediate_shift_type = 6;
+inline constexpr unsigned branch_memory_type = 10;
 inline constexpr unsigned absolute_memory_type = 14;
 inline constexpr unsigned memory_move_type = 15;
 inline constexpr unsigned immediate_memory_store_type = 16;
@@ -104,6 +105,7 @@ constexpr bool conditional_memory(const Instruction &instruction) {
   constexpr unsigned prefix_shift = 44;
   return instruction.type == register_offset_memory_type ||
          instruction.type == immediate_offset_memory_type ||
+         instruction.type == branch_memory_type ||
          (instruction.type == immediate_shift_type && (instruction.word >> prefix_shift) == 8);
 }
 

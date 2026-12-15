@@ -684,7 +684,8 @@ bool edits_loop_address(const Instruction &op) {
 }
 
 bool transfer_branch(const Instruction &op) {
-  return op.type == direct_branch_type || op.type == computed_branch_type || frame_jump(op);
+  return op.type == direct_branch_type || op.type == computed_branch_type ||
+         op.type == branch_memory_type || frame_jump(op);
 }
 
 bool branch(const Instruction &op) {
@@ -731,7 +732,9 @@ bool loop_abort(const Instruction &op) {
 }
 
 bool indirect_branch(const Instruction &op) {
-  return op.type == computed_branch_type && (op.word & relative_branch) == 0;
+  constexpr auto pc_relative_branch_memory = std::uint64_t{1} << 45;
+  return (op.type == computed_branch_type && (op.word & relative_branch) == 0) ||
+         (op.type == branch_memory_type && (op.word & pc_relative_branch_memory) == 0);
 }
 
 unsigned branch_condition(const Instruction &op) {
@@ -774,7 +777,7 @@ bool delayed(const Instruction &op) {
   if (op.type == return_branch_type && op.bits == short_instruction_bits) {
     return (op.word & compact_delayed_return) != 0;
   }
-  return branch(op) && (op.word & delayed_branch) != 0;
+  return branch(op) && op.type != branch_memory_type && (op.word & delayed_branch) != 0;
 }
 
 std::uint32_t mode_write_successor_mask(const Instruction &op) {
@@ -1101,7 +1104,7 @@ void validate_branch(const Instruction &instruction, std::string_view identity) 
 }
 
 std::uint32_t branch_target(const Instruction &instruction) {
-  if (instruction.type == computed_branch_type) {
+  if (instruction.type == computed_branch_type || instruction.type == branch_memory_type) {
     constexpr unsigned displacement_shift = 27;
     constexpr unsigned displacement_mask = 63;
     constexpr unsigned sign_bit = 32;
@@ -4072,6 +4075,9 @@ void Lowering::compute_instruction(Values &values,
 llvm::Value *Lowering::compute_condition(const Values &values, const Instruction &op) {
   if (op.type == parallel_memory_type) { return condition(values, true_condition); }
   auto *selected = condition(values, op);
+  if (op.type == branch_memory_type) {
+    return builder_.CreateAnd(builder_.CreateNot(selected), condition(values, true_condition));
+  }
   if (op.type != computed_branch_type && op.type != return_branch_type) { return selected; }
   if ((op.word & else_compute) != 0) {
     return builder_.CreateAnd(builder_.CreateNot(selected), condition(values, true_condition));
