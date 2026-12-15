@@ -9415,6 +9415,12 @@ void collect_continuations(std::vector<Continuation> &continuations,
 }
 } // namespace
 
+bool foreground_register_op(const Instruction &op) {
+  constexpr auto compact_nop = std::uint64_t{1} << 32;
+  const bool nop = op.type == nop_type && (op.word == 0 || op.word == compact_nop);
+  return nop || (op.type == conditional_compute_type && branch_condition(op) == true_condition);
+}
+
 std::shared_ptr<const PreparedImage> lower_image(const CodeImage &image,
                                                  const CompileOptions &options) {
   auto result = std::make_shared<PreparedImage>();

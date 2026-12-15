@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../support/check.hpp"
+#include "../support/isa.hpp"
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <sharc/core.hpp>
@@ -68,6 +70,80 @@ void reset_registers_and_fault(sharc::Core &core) {
   fixture::check(core.state() == expected,
                  "default ISA reset lost the selected entry or raw state");
 }
+
+using fixture::check;
+constexpr unsigned left = 1, right = 2;
+constexpr auto full_add = fixture::add(0, left, right);
+constexpr std::uint64_t expected = 7U << 8;
+
+struct GrantRange {
+  std::uint32_t start, stop;
+  sharc::InstructionSet set;
+};
+
+void compare_foreground_with_steps(fixture::Program &program, GrantRange range) {
+  const auto native = sharc::Core::compile(program.code);
+  sharc::Core batched(program.memory());
+  sharc::Core reference(program.memory());
+  check(batched.foreground_prefix() == 0, "Unbound core admitted a register prefix");
+  for (auto *core : {&batched, &reference}) {
+    core->reset(range.start, range.set);
+    auto registers = core->registers();
+    registers.pe[0].data[0][left] = 3U << 8;
+    registers.pe[0].data[0][right] = 4U << 8;
+    fixture::install(*core, native, registers);
+  }
+  check(batched.foreground_prefix() == 2, "Prefix did not admit both arithmetic instructions");
+  check(fixture::completed(batched.run_until(2), 2, 2), "Register grant did not retire two clocks");
+  for (unsigned boundary = 0; boundary < 2; ++boundary) {
+    check(reference.foreground_prefix() == 2 - boundary, "Incorrect remainder of register prefix");
+    check(fixture::completed(reference.run(1), 1, 1), "Single instruction reference failed");
+  }
+  check(batched.registers().pc == range.stop && batched.foreground_prefix() == 0,
+        "Register prefix crossed its authorized instruction range");
+  check(batched.registers().pe[0].data[0][0] == expected &&
+            batched.registers() == reference.registers(),
+        "Register grant changed the arithmetic or pipeline state");
+}
+
+void pending_flag_stops_grant() {
+  constexpr std::uint64_t flag_write = 0x707f3a800000;
+  constexpr std::uint32_t direction = 2;
+  constexpr std::uint32_t high = 1;
+  const std::array words{flag_write, full_add, full_add, full_add};
+  fixture::Program program(words);
+  sharc::Core core(program.memory());
+  core.reset(fixture::code_address);
+  auto registers = core.registers();
+  registers.flags = direction;
+  registers.pe[0].data[0][6] = (direction | high) << 8;
+  fixture::install(core, sharc::Core::compile(program.code), registers);
+  check(core.foreground_prefix() == 0, "A FLAGS write was admitted to the prefix");
+  check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == direction &&
+            core.foreground_prefix() == 0,
+        "Prefix ignored an output transition in the pipeline");
+  check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == (direction | high) &&
+            core.foreground_prefix() == 2,
+        "Settled FLAGS output did not allow the following register prefix");
+}
+
+void foreground_grants() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto next_write = fixture::immediate(0, 1);
+  const std::array classic{full_add, full_add, next_write};
+  fixture::Program program(classic);
+  compare_foreground_with_steps(
+      program, {.start = base, .stop = base + 2, .set = sharc::InstructionSet::isa});
+  constexpr std::uint32_t short_base = 0x200;
+  constexpr std::array<std::uint16_t, 8> parcels{0x013e, 0, 0x1012, 0x0180, 0x1012, 0x0080, 0, 0};
+  fixture::Program visa(std::array<std::uint64_t, 1>{0});
+  visa.code.variants.front().entries.push_back(short_base);
+  fixture::add_visa_code(visa, short_base, parcels);
+  compare_foreground_with_steps(
+      visa, {.start = short_base, .stop = short_base + 5, .set = sharc::InstructionSet::visa});
+  pending_flag_stops_grant();
+}
+
 }
 
 int main() {
@@ -178,5 +254,6 @@ int main() {
                                              "empty native image reports success");
     check(core.state() == faulted, "failed installation changed guest state");
     reset_registers_and_fault(core);
+    foreground_grants();
   });
 }
