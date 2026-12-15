@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <ios>
 #include <sharc/core.hpp>
+#include <sstream>
 #include <string_view>
 
 namespace {
@@ -205,6 +207,86 @@ void fixed_multifunction() {
   }
 }
 
+void multifunction_returns() {
+  struct Packet {
+    std::uint32_t compute;
+    std::array<std::uint64_t, 4> inputs;
+    std::array<std::uint64_t, 3> outputs;
+    sharc::Accumulator accumulator{};
+  };
+
+  constexpr std::array<std::uint64_t, 4> fixed{0x4000000000, 0x2000000000, 0x700, 0x300};
+  constexpr std::array<std::uint64_t, 4> floating{
+      0x3fc0000000, 0x4000000000, 0x4010000000, 0x3fc0000000};
+  constexpr std::uint64_t initial_r1 = 0x8100;
+  constexpr std::uint64_t initial_r2 = 0x8200;
+  constexpr std::uint64_t initial_r3 = 0x8300;
+  constexpr std::array packets{
+      Packet{.compute = 0x441200, .inputs = fixed, .outputs = {0x1000000000, 0xa00, initial_r3}},
+      Packet{.compute = 0x480200,
+             .inputs = fixed,
+             .outputs = {initial_r1, 0xa00, initial_r3},
+             .accumulator = {.middle = 0x10000000}},
+      Packet{.compute = 0x631200, .inputs = fixed, .outputs = {0x1000000000, 0xa00, 0x400}},
+      Packet{.compute = 0x591200,
+             .inputs = floating,
+             .outputs = {0x4040000000, 0x3f40000000, initial_r3}},
+      Packet{.compute = 0x731200,
+             .inputs = floating,
+             .outputs = {0x4040000000, 0x4070000000, 0x3f40000000}}};
+  constexpr auto target = fixture::code_address;
+  constexpr auto isa = target + 4;
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint64_t return_true = 0x0a3e00000000;
+  constexpr std::array input_registers{0U, 4U, 8U, 12U};
+  for (const auto &packet : packets) {
+    const auto word = return_true | packet.compute;
+    const std::array parcels{static_cast<std::uint16_t>(word >> 32),
+                             static_cast<std::uint16_t>(word >> 16),
+                             static_cast<std::uint16_t>(word)};
+    fixture::Program program(std::array{std::uint64_t{0}});
+    program.add_span(isa, std::array{word});
+    fixture::add_visa_code(program, visa, parcels);
+    auto &entries = program.code.variants.front().entries;
+    entries.push_back(isa);
+    entries.push_back(visa);
+    for (const auto mode : fixture::numeric_modes) {
+      const auto image = fixture::compile(program.code, mode);
+      sharc::Core core(program.memory(), mode);
+      (void)core.install(image, fixture::Program::variant_id);
+      for (const auto entry : {isa, visa}) {
+        core.reset(entry, entry == isa ? sharc::InstructionSet::isa : sharc::InstructionSet::visa);
+        auto initial = core.registers();
+        initial.pc_stack[0] = target;
+        initial.pc_stack_pointer = 1;
+        initial.pe[0].multiplier[0] = {};
+        auto &data = initial.pe[0].data[0];
+        data[1] = initial_r1;
+        data[2] = initial_r2;
+        data[3] = initial_r3;
+        for (std::size_t index = 0; index < input_registers.size(); ++index) {
+          data[input_registers[index]] = packet.inputs[index];
+        }
+        core.set_registers(initial);
+        fixture::check(fixture::completed(core.run(1), 1, 4), "multifunction RTS did not retire");
+        const auto &result = core.registers();
+        const auto &outputs = result.pe[0].data[0];
+        const auto &mr = result.pe[0].multiplier[0];
+        std::ostringstream details;
+        details << "multifunction RTS 0x" << std::hex << packet.compute << " at 0x" << entry
+                << " wrote R1/R2/R3 " << outputs[1] << '/' << outputs[2] << '/' << outputs[3]
+                << " and MRF high/middle/low " << mr.high << '/' << mr.middle << '/' << mr.low;
+        fixture::check(std::array{outputs[1], outputs[2], outputs[3]} == packet.outputs &&
+                           mr == packet.accumulator,
+                       details.str());
+        fixture::check(result.pc == target && result.pc_stack_pointer == 0 &&
+                           core.state().instruction_set == sharc::InstructionSet::isa,
+                       "multifunction RTS lost its Classic continuation");
+      }
+    }
+  }
+}
+
 void accumulator_continuation() {
   constexpr std::uint64_t clear = 0x013e00114000;
   constexpr std::uint64_t mac = 0x013e001bc012;
@@ -251,6 +333,7 @@ int main() {
     shifts();
     fixed_multiplier();
     fixed_multifunction();
+    multifunction_returns();
     accumulator_continuation();
   });
 }
