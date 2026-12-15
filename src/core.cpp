@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <sharc/core.hpp>
 #include <span>
@@ -104,6 +105,37 @@ std::vector<AbsoluteDataAccess> absolute_dm_operands(std::span<const detail::Ins
 std::uint64_t instruction_key(std::uint32_t variant, std::uint32_t address) {
   return (std::uint64_t{variant} << std::numeric_limits<std::uint32_t>::digits) | address;
 }
+
+struct RegisterStep {
+  std::uint64_t address;
+  std::uint32_t prefix{1};
+  InstructionSet set;
+  std::uint8_t width;
+};
+
+std::vector<RegisterStep> register_steps(std::span<const detail::Instruction> decoded) {
+  std::vector<RegisterStep> steps;
+  for (const auto &op : decoded) {
+    if (!detail::foreground_register_op(op)) { continue; }
+    const auto width =
+        op.instruction_set == InstructionSet::isa ? 1U : op.bits / detail::short_instruction_bits;
+    const auto next = op.address + width;
+    if (next > detail::maximum_pc) { continue; }
+    steps.push_back({.address = instruction_key(op.variant, op.address),
+                     .set = op.instruction_set,
+                     .width = static_cast<std::uint8_t>(width)});
+  }
+  std::ranges::sort(steps, {}, &RegisterStep::address);
+  std::optional<RegisterStep> following;
+  for (auto &step : steps | std::views::reverse) {
+    if (following && step.address + step.width == following->address &&
+        step.set == following->set) {
+      step.prefix += following->prefix;
+    }
+    following = step;
+  }
+  return steps;
+}
 } // namespace
 
 struct NativeImage::Impl {
@@ -115,6 +147,7 @@ struct NativeImage::Impl {
   std::vector<NativeSymbols::Site> sites;
   std::vector<FaultAccess> accesses;
   std::vector<AbsoluteDataAccess> absolute_data;
+  std::vector<RegisterStep> register_steps;
   std::map<std::uint64_t, unsigned> compressed_widths;
 };
 
@@ -985,6 +1018,7 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   const auto decoded = detail::decode(bound->image->code, image.identity());
   validate_fault_map(*bound->image, bound->text_ranges, bound->sites, decoded);
   bound->absolute_data = absolute_dm_operands(decoded);
+  bound->register_steps = register_steps(decoded);
   for (const auto &op : decoded) {
     if (op.instruction_set == InstructionSet::visa && op.bits < detail::full_instruction_bits) {
       bound->compressed_widths.emplace(instruction_key(op.variant, op.address),
@@ -1132,6 +1166,29 @@ RunResult Core::run_until(std::uint64_t base_cycle_deadline) {
   const auto now = impl_->state.progress.base_cycles;
   return impl_->execute(std::numeric_limits<std::uint64_t>::max(),
                         base_cycle_deadline > now ? base_cycle_deadline - now : 0);
+}
+
+std::uint64_t Core::foreground_prefix() const {
+  const auto &self = *impl_;
+  if (!self.installed || self.state.has_fault || self.state.execution != ExecutionState::stopped ||
+      self.owner_events != 0 || self.transfer || self.delayed_target != 0 || self.loops.active() ||
+      self.state.registers.loop_address_depth != 0 || self.has_stack_pointer_history() ||
+      self.needs_instruction_boundary() || !self.entry_allowed() || !self.prepared_unit()) {
+    return 0;
+  }
+  const auto cycle = self.state.progress.base_cycles;
+  if (cycle < self.flag_effect.deadline || cycle < self.interrupt_latch_effect.deadline ||
+      cycle < self.interrupt_mask_effect.deadline || cycle < self.interrupt_mode_effect.deadline ||
+      cycle < self.lirptl_mask_effect || cycle < self.mode_mask_effect.latest.deadline) {
+    return 0;
+  }
+  const auto &steps = self.installed->register_steps;
+  const auto key = instruction_key(self.variant, self.state.registers.pc);
+  const auto found = std::ranges::partition_point(
+      steps, [key](const RegisterStep &step) { return step.address < key; });
+  return found != steps.end() && found->address == key && found->set == self.state.instruction_set
+             ? found->prefix
+             : 0;
 }
 
 void Core::request_yield() noexcept {

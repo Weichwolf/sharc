@@ -301,6 +301,10 @@ public:
   [[nodiscard]] PreparationReport install(const NativeImage &image, std::uint32_t variant);
   [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
   [[nodiscard]] RunResult run_until(std::uint64_t base_cycle_deadline);
+  // Stopped-owner foreground guarantee in nominal cycles, excluding asynchronous IRQs.
+  // Only straight-line register work is certified. The owner maintains the code and
+  // input bindings. State or binding changes require a new query. Zero is uncertified.
+  [[nodiscard]] std::uint64_t foreground_prefix() const;
   void request_yield() noexcept;
   // Effective FLAGS outputs. Odd bits enable the drivers, even bits are driven high.
   [[nodiscard]] std::uint32_t flag_outputs() const noexcept;

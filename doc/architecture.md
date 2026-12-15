@@ -120,6 +120,11 @@ Within an admitted block, an unconditional ALU overwrite can make earlier
 ordinary ALU flags dead. Carry consumers, comparison history, sticky bits and
 exact prefixes retain their architectural effects. Register-bank contexts
 include the high bank when a decoded operand can access it.
+The stopped-owner `foreground_prefix()` query covers prepared NOP and
+unconditional register computation at one nominal cycle per instruction. It
+stops at memory, control flow, pending owner-visible pipeline effects and
+tracked loop, interrupt, cache and timer boundaries. Consumers use their own
+clock and peer deadlines to decide how much of this prefix to execute.
 Complete normal-word PM/DM views support separate lent read/write reservations,
 optional mirrored tails, explicit Direct preparation and a
 terminal host-fault adapter; see [memory.md](memory.md). Cross-unit flag recipes,

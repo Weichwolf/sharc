@@ -143,6 +143,7 @@ inline constexpr std::string_view io_write_role = "write";
 
 void validate_options(const CompileOptions &options, std::string_view identity);
 
+[[nodiscard]] bool foreground_register_op(const Instruction &op);
 [[nodiscard]] Compute decode_compute(const Instruction &instruction, std::string_view identity);
 [[nodiscard]] std::vector<Instruction> decode(const CodeImage &image, std::string_view identity);
 [[nodiscard]] std::string input_identity(const CodeImage &image, const CompileOptions &options);
