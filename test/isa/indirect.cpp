@@ -192,6 +192,90 @@ void parallel_predicates() {
   }
 }
 
+constexpr auto visa_flag_caller = 0x120700U;
+
+struct FlagBranch {
+  sharc::InstructionSet set;
+  bool otherwise, call, pin_high, simd;
+};
+
+void check_pin_condition(sharc::Core &core, FlagBranch branch) {
+  constexpr auto flag2_sample = 1U << 4;
+  constexpr auto register_shift = 8;
+  const bool visa = branch.set == sharc::InstructionSet::visa;
+  const auto entry = visa ? visa_flag_caller : base;
+  const auto width = visa ? 3U : 1U;
+  const auto target = entry + (2U * width);
+  core.reset(entry, branch.set);
+  auto start = initial();
+  start.pc = entry;
+  start.mode1 = unsigned{branch.simd} << simd_bit;
+  start.flags = branch.pin_high ? flag2_sample : 0U;
+  start.pe[0].astat = unsigned{!branch.pin_high};
+  start.pe[1].astat = 1;
+  start.pe[1].data[0][1] = 5U << register_shift;
+  start.pe[1].data[0][2] = 6U << register_shift;
+  start.dag[0][8].index = target - 1;
+  start.dag[0][12].modifier = 1;
+  core.set_registers(start);
+  const auto saved = core.save();
+  const auto cycles = branch.pin_high ? 4U : 1U;
+  const auto pc = branch.pin_high ? target : entry + width;
+  const auto pushed = branch.pin_high && branch.call;
+  const auto compute = branch.otherwise ? !branch.pin_high : !branch.simd || branch.pin_high;
+  check(fixture::completed(core.run(1), 1, cycles) && core.registers().pc == pc &&
+            core.registers().pc_stack_pointer == unsigned{pushed} &&
+            (!pushed || core.registers().pc_stack[0] == (call_tag | (entry + width))) &&
+            core.registers().dag[0] == start.dag[0],
+        "Computed FLAG JUMP/CALL changed its target, cycle boundary, stack or DAG");
+  check(core.registers().pe[0].data[0][0] == (compute ? 7U << register_shift : raw_seed) &&
+            core.registers().pe[1].data[0][0] ==
+                (compute && branch.simd ? 11U << register_shift : raw_seed),
+        "Computed FLAG JUMP/CALL selected the wrong arithmetic lanes");
+  const auto retired = core.state();
+  core.restore(saved);
+  check(fixture::completed(core.run_until(core.state().progress.base_cycles + 1), 1, cycles) &&
+            core.state() == retired,
+        "Computed FLAG JUMP/CALL replay lost the pin sample or arithmetic result");
+}
+
+void pin_branch_case(bool otherwise, bool call) {
+  constexpr unsigned flag2_condition = 11;
+  constexpr std::uint64_t call_bit = 1ULL << 39;
+  constexpr std::uint64_t else_bit = 1ULL << 25;
+  constexpr std::uint64_t add_r0_r1_r2 = 0x1012;
+  const auto operation = indirect(8, 12, flag2_condition) | add_r0_r1_r2 |
+                         (otherwise ? else_bit : 0) | (call ? call_bit : 0);
+  const std::array words{operation, std::uint64_t{0}, std::uint64_t{0}};
+  fixture::Program program(words);
+  sharc::CodeSpan parcels;
+  for (const auto word : words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa_flag_caller, parcels.parcels);
+  auto &entries = program.code.variants.front().entries;
+  entries.insert(entries.end(), {base + 2U, visa_flag_caller, visa_flag_caller + 6U});
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    (void)core.install(native, fixture::Program::variant_id);
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      for (unsigned row = 0; row < 4; ++row) {
+        check_pin_condition(core,
+                            {.set = set,
+                             .otherwise = otherwise,
+                             .call = call,
+                             .pin_high = (row & 1U) != 0,
+                             .simd = (row & 2U) != 0});
+      }
+    }
+  }
+}
+
+void pin_parallel_branch() {
+  for (const bool otherwise : {false, true}) {
+    for (const bool call : {false, true}) { pin_branch_case(otherwise, call); }
+  }
+}
+
 std::vector<sharc::Registers> call_states() {
   constexpr std::array pcs{base + 4, base + 5, base + 1, base + 2, base + 6, base + 7};
   constexpr std::array cycles{4U, 5U, 9U, 10U, 14U, 15U};
@@ -379,6 +463,7 @@ void long_indirect_chain() {
 
 namespace fixture {
 void computed_control_flow() {
+  pin_parallel_branch();
   selectors();
   displacements();
   parallel_predicates();

@@ -130,11 +130,12 @@ return packet's delay bit and executes both
 slots before resuming the caller. The installed tests check ordinary return,
 RTS (DB, LR) within a counted loop, and the saved state after return issue.
 
-Full-width Type 9a and compact Type 9b execute PC-relative and indirect branches
-without parallel compute. Full-width VISA fixtures exercise delayed JUMP and
-CALL with a negative parcel displacement or a signed DAG modifier. They check
-the issued predicate, unchanged DAG registers, mixed-width slots, a tagged
-continuation and compact RTS in both arithmetic modes.
+Full-width Type 9a and compact Type 9b execute PC-relative and indirect branches.
+Full-width VISA fixtures exercise delayed JUMP and CALL with a negative parcel
+displacement or a signed DAG modifier. They check the issued predicate,
+unchanged DAG registers, mixed-width slots, a tagged continuation and compact
+RTS in both arithmetic modes. Separate full-width fixtures cover non-delayed
+DAG-indirect JUMP and CALL with a pin-predicated fixed ADD and optional ELSE.
 A delayed Type 9b follows the two decoded successor instructions and saves the
 address after both slots for CALL. The installed fixtures check a backward
 relative jump and a predicated indirect call with mixed-width slots, snapshot
@@ -466,9 +467,10 @@ all I8–I15/M8–M15 selector fields, independent DAG quarters, displacement ex
 and wrap, EQ lane combinations with/without ELSE, complete call/return prefixes,
 cycle bounds, cross-Core snapshots, interlocks and refusal before parallel effects.
 `test/core/native.cpp` also exercises a cached, consumer-linked indirect call.
-System-register transfers, other parallel compute classes and
-architectural stack exceptions remain open. This is
-ISA evidence; the K4 benchmark below exercises nested direct/indirect calls.
+The pin-predicated fixed ADD in this fixture also runs as full-width VISA.
+Other parallel compute classes and architectural stack exceptions still need
+independent coverage. The K4 benchmark below exercises nested direct/indirect
+calls.
 
 Classic delayed jumps, calls and plain RTS latch the destination and commit
 the stack effect at the transfer. A taken CALL records PC+3. Both declared
@@ -752,11 +754,14 @@ operations and FLAGS writes, distinct pin and latch values, the tagged
 return address and snapshot replay. The Classic and mixed-width VISA delayed
 fixtures change the pin after issue and verify both slot boundaries and the
 saved continuation. VISA also checks compact RTS with a restored snapshot.
-Classic Type 9a and two-parcel VISA Type 9b also sample FLAG predicates when
-the branch has no parallel compute. The fixtures check the signed index
-modifier, unchanged DAG state, both branch decisions, two VISA caller slots
-and the tagged continuation. Plain Classic Type 11a and compact Type 11c RTS
-sample the same pin. Their installed fixtures check the saved call frame,
+Classic and full-width VISA Type 9a share the pin sample with parallel compute.
+Installed fixtures vary FLAG2 independently of ASTAT and check non-delayed
+DAG-indirect JUMP and CALL, fixed ADD with and without ELSE, SISD and SIMD lane
+selection, tagged continuations and snapshot replay in both numeric modes.
+Separate Classic Type 9a and two-parcel VISA Type 9b fixtures without parallel
+compute check the signed index modifier, unchanged DAG state, both branch
+decisions, two VISA caller slots and the tagged continuation. Plain Classic
+Type 11a and compact Type 11c RTS sample the same pin. Their installed fixtures check the saved call frame,
 untaken fallthrough and snapshot replay in SISD and SIMD. RTI also accepts
 pin predicates in Classic, full-width VISA and compact VISA
 (Programming Reference 2.4, pages 9-44 through 9-47).
@@ -765,8 +770,8 @@ versus the output latch, status frame ownership, the original continuation,
 and snapshot replay in both numeric modes. Delayed P6 fixtures restore the
 interrupted instruction set after both slots and verify mixed VISA slot
 widths, the refill clock and replay from the second slot. Pin-predicated RTS
-with loop reentry, parallel compute with a pin-predicated branch, loop-abort
-jumps and hardware DO/UNTIL remain open.
+with loop reentry or parallel compute, loop-abort jumps and hardware DO/UNTIL
+remain open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.

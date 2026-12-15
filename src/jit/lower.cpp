@@ -1015,11 +1015,11 @@ unsigned branch_modifier(const Instruction &op) {
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
   const auto type = instruction.type;
-  const bool plain_return = type == return_branch_type && !return_reenters_loop(instruction);
-  const bool sequencer_only =
-      type == direct_branch_type || ((type == computed_branch_type || plain_return) &&
-                                     instruction.compute.kind == ComputeKind::none);
-  const bool flag_transfer = sequencer_only && !loop_abort(instruction);
+  const bool plain_return = type == return_branch_type && !return_reenters_loop(instruction) &&
+                            instruction.compute.kind == ComputeKind::none;
+  const bool flag_transfer =
+      (type == direct_branch_type || type == computed_branch_type || plain_return) &&
+      !loop_abort(instruction);
   if (flag_condition(branch_condition(instruction)) && type != conditional_compute_type &&
       type != register_move_type && type != register_modify_type && type != immediate_shift_type &&
       !conditional_memory(instruction) && !flag_transfer) {
@@ -1391,8 +1391,7 @@ bool visa_classic_lowering(const Instruction &op) {
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type || op.type == counted_loop_type) { return true; }
   return (op.type == direct_branch_type && !loop_abort(op)) ||
-         (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op)) &&
-          op.compute.kind == ComputeKind::none) ||
+         (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op))) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_move_type || op.type == register_modify_type ||
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
