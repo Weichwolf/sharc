@@ -105,6 +105,7 @@ inline constexpr std::uint32_t lirptl_enable_mask = lirptl_latch_mask << lirptl_
 inline constexpr std::uint32_t lirptl_pointer_mask = lirptl_latch_mask << lirptl_pointer_shift;
 inline constexpr std::uint8_t owner_yield_event = 1;
 inline constexpr std::uint8_t code_write_event = 2;
+inline constexpr std::uint8_t timer_mode_event = 4;
 
 [[nodiscard]] constexpr std::size_t mr_slot(unsigned lane, unsigned bank, unsigned limb) {
   return accumulator_slot + (((std::size_t{lane} * accumulator_banks) + bank) * accumulator_limbs) +
@@ -204,6 +205,7 @@ enum ControlSlot : std::uint8_t {
   cache_flush_latency,
   cache_possible_fill,
   fault_memory_write,
+  timer_count_written,
   control_count
 };
 enum class NativeExit : std::uint8_t {

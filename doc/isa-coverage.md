@@ -16,7 +16,7 @@ is claimed.
 | Parallel operations | Old operands, memory aliases, register exchanges and ordered partial effects | Partial: raw register moves/swaps, type 1a PM/DM, and predicated single-bus transfers with data or DAG register operands |
 | Address generation and memory | Both DAGs, modulo/reverse addressing, PM/DM and physical view aliases | Partial: absolute and indexed transfers, physical DAG banks and long-word pairs, circular and bit-reverse addressing, and DAG load dependencies |
 | Sequencer and control | Delayed flow, DO/loop endpoints, LR, stacks, reset and interrupts | Partial: classic direct/indirect transfers, hardware DO and admitted reentry, reset, declared maskable vectors, admitted RTI and IDLE, full and compact RFRAME |
-| Chip-profile boundaries | ADSP-21489 memory/vector parameters and explicit I/O ownership | Partial: declared layouts, vectors, I/O and disabled timer register transfers. Timer evolution and unresolved exceptions remain open |
+| Chip-profile boundaries | ADSP-21489 memory/vector parameters and explicit I/O ownership | Partial: declared layouts, vectors, I/O and Core Timer register effects. Timer-expired pin routing and unresolved exceptions remain open |
 | JIT coherence and hosts | Self-modifying aliases, natural loops, precise exits, x86-64 and ARM64 | Partial: cached IR, native loops, precise exits and declared code-write handoffs on Linux x86-64. macOS ARM64 remains untested |
 
 ## S1 preparation evidence (complete milestone)
@@ -381,6 +381,24 @@ vector entry, masks, nesting, RTI and RTI (DB), absolute deadlines, a suspended
 long DO fetch, short counted and arithmetic termination shadows, nested refills,
 and replay into another Core. See [state.md](state.md) for the
 admitted event model and open cases.
+
+Classic and full-width VISA `BIT SET`, `BIT CLR` and `BIT TGL` on `MODE2.TIMEN`
+select a two-CCLK enable delay and a one-CCLK disable delay. The clock that
+settles the enable state uses its new value. A retiring write to `TCOUNT`
+takes priority over a timer update on that edge. At expiry, the core latches
+both `TMZHI` and `TMZLI`, and the next active edge reloads `TPERIOD`. The
+model treats a zero-period reload as a one-clock interval. The documentation
+specifies `TPERIOD + 1` but the zero-period case has no separate silicon trace.
+Reset disables the timer while preserving the count and period registers.
+[Programming Reference 2.4, chapter 5](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-2136x_2137x_214xx_pgr_rev2.4.pdf#page=243)
+
+Nominal execution and vector-refill cycles advance the timer internally.
+The owner uses `timer_expiry_in` and `clock_core_timer` for CCLK edges during
+IDLE or an external stall, without charging those edges to instruction
+progress. A timer latch becoming eligible after a delayed branch returns to
+the owner before the first target instruction. The snapshot retains the
+pending enable effect as well as the count and latches. Timer-expired pin
+timing and board routing remain open.
 
 Non-delayed direct CALL and plain conditional RTS keep static call targets and
 known return addresses inside the same LLVM function. CALL and RTS access one

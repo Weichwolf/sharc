@@ -305,6 +305,10 @@ public:
   // Effective FLAGS outputs. Odd bits enable the drivers, even bits are driven high.
   [[nodiscard]] std::uint32_t flag_outputs() const noexcept;
   [[nodiscard]] InstructionCacheState instruction_cache() const noexcept;
+  // CCLK edges until the next timer expiry, including a pending enable effect.
+  [[nodiscard]] std::optional<std::uint64_t> timer_expiry_in() const noexcept;
+  // Clock the timer during an owner-supplied idle or stall with no retirement.
+  void clock_core_timer(std::uint64_t edges);
   [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
   // Sample a maskable interrupt event at an owner boundary.
   void latch_interrupt(std::uint8_t source);
