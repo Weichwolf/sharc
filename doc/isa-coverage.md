@@ -516,6 +516,12 @@ tests cover old ASTAT sampling, a flag changing on either word of a two-word
 loop, SIMD lane agreement, FOREVER, exact bounds and cross-Core replay.
 Short arithmetic fetch and decode observations derive from the documented
 sample points and five-stage pipeline. They have no hardware trace comparison.
+Type 13a also accepts external FLAG termination in Classic and full-width VISA.
+The shared pin sample qualifies both SIMD lanes at the loop condition boundary.
+An installed six-instruction body checks both FLAG1 polarities, a level change
+after the sample, an opposite output latch, buffered tail retirement, and
+snapshot replay in both numerical modes. This follows the non-counter loop
+timing and FLAG condition documented in PRM 2.4, pages 4-53 through 4-55 and 9-50.
 An immediate CALL on any of the last three words of an admitted counted
 four-word DO suspends the remaining buffered words. The callee can run its
 own DO. On a repeating endpoint CALL, the saved PC is the loop header and
