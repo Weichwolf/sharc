@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "compiler_identity.hpp"
+#include "core_timer.hpp"
 #include "escape.hpp"
 #include "jit/decode.hpp"
 #include "jit/native.hpp"
@@ -343,7 +344,6 @@ constexpr std::uint32_t stack_overflow_interrupt = 1U << 3;
 constexpr std::uint32_t pc_stack_full = 1U << 21;
 constexpr std::uint32_t pc_stack_empty = 1U << 22;
 constexpr std::uint32_t status_stack_empty = 1U << 24;
-constexpr std::uint32_t timer_enable = 1U << 5;
 constexpr unsigned vector_refill_cycles = 4;
 
 std::uint8_t pc_depth_after_pending_write(const Registers &registers,
@@ -385,7 +385,7 @@ struct InterruptLine {
 };
 
 // Table B-2 gives vector priorities; Tables A-12 and A-13 map them to registers.
-InterruptLine interrupt_line(unsigned source) noexcept {
+constexpr InterruptLine interrupt_line(unsigned source) noexcept {
   constexpr unsigned p6 = 17;
   constexpr unsigned p14 = 25;
   constexpr unsigned p17 = 28;
@@ -410,11 +410,10 @@ void clear_in_service_latches(Registers &registers) noexcept {
 }
 
 bool saves_interrupt_status(unsigned source) noexcept {
-  constexpr unsigned timer_high = 4;
-  constexpr unsigned timer_low = 32;
   constexpr unsigned irq2 = 8;
   constexpr unsigned irq0 = 10;
-  return (source >= irq2 && source <= irq0) || source == timer_high || source == timer_low;
+  return (source >= irq2 && source <= irq0) || source == detail::timer_high ||
+         source == detail::timer_low;
 }
 
 struct InterruptFrame {
@@ -596,6 +595,9 @@ struct Core::Impl {
     mode_mask_effect.clear_if(new_entry || registers.mmask != old.mmask);
     if (new_entry || ((registers.lirptl ^ old.lirptl) & detail::lirptl_enable_mask) != 0) {
       lirptl_mask_effect = 0;
+    }
+    if (((registers.mode2 ^ old.mode2) & detail::timer_enable) != 0) {
+      timer.replace_enable((registers.mode2 & detail::timer_enable) != 0);
     }
     state.registers = registers;
   }
@@ -882,6 +884,18 @@ struct Core::Impl {
   void return_from_interrupt();
   void observe_pipeline(Progress retired);
   void observe_cache(const detail::ControlWords &control, Progress retired);
+  [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
+  [[nodiscard]] bool interrupt_ready(const InterruptRequest &request) const noexcept;
+  void latch_interrupt(std::uint8_t source) noexcept;
+  [[nodiscard]] bool timer_interrupt_latched() const noexcept;
+  [[nodiscard]] bool timer_interrupt_on_return(bool expired) const noexcept;
+  [[nodiscard]] bool needs_instruction_boundary() const noexcept;
+  [[nodiscard]] bool latch_timer_expiry() noexcept;
+  [[nodiscard]] bool clock_timer(std::uint64_t edges) noexcept;
+  [[nodiscard]] bool observe_timer(const detail::ControlWords &control,
+                                   Progress retired,
+                                   std::uint32_t previous_count,
+                                   std::uint32_t previous_period) noexcept;
   RunResult host_failure(Progress progress);
   bool enter(std::size_t index, detail::ControlWords &control);
 
@@ -901,6 +915,7 @@ struct Core::Impl {
   ModeMaskEffect mode_mask_effect;
   std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
+  detail::CoreTimer timer;
   std::shared_ptr<const NativeImage::Impl> installed;
   bool has_visa{};
   std::uint32_t variant{};
@@ -925,6 +940,7 @@ struct Snapshot::Impl {
   ModeMaskEffect mode_mask_effect;
   std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
+  detail::CoreTimer timer;
   std::vector<InterruptFrame> interrupt_frames;
 };
 
@@ -1122,6 +1138,16 @@ void Core::request_yield() noexcept {
   impl_->owner_events |= detail::owner_yield_event;
 }
 
+std::optional<std::uint64_t> Core::timer_expiry_in() const noexcept {
+  const auto &registers = impl_->state.registers;
+  return impl_->timer.expiry_in(registers.tcount, registers.tperiod);
+}
+
+void Core::clock_core_timer(std::uint64_t edges) {
+  impl_->stopped_owner();
+  static_cast<void>(impl_->clock_timer(edges));
+}
+
 std::uint32_t Core::flag_outputs() const noexcept {
   const auto &state = impl_->state;
   const auto value =
@@ -1130,14 +1156,16 @@ std::uint32_t Core::flag_outputs() const noexcept {
 }
 
 bool Core::interrupt_latched(std::uint8_t source) const noexcept {
+  return impl_->interrupt_latched(source);
+}
+
+bool Core::Impl::interrupt_latched(std::uint8_t source) const noexcept {
   if (source == reserved_interrupt_source || source >= detail::interrupt_source_count) {
     return false;
   }
-  const auto &state = impl_->state;
   const auto &registers = state.registers;
   const auto line = interrupt_line(source);
-  const auto irptl =
-      impl_->interrupt_latch_effect.value(state.progress.base_cycles, registers.irptl);
+  const auto irptl = interrupt_latch_effect.value(state.progress.base_cycles, registers.irptl);
   return !line.in_service(registers) && line.latched(registers, irptl);
 }
 
@@ -1148,7 +1176,11 @@ void Core::latch_interrupt(std::uint8_t source) {
       source >= detail::interrupt_source_count) {
     throw std::invalid_argument("SHARC interrupt is not a maskable source");
   }
-  auto &registers = impl_->state.registers;
+  impl_->latch_interrupt(source);
+}
+
+void Core::Impl::latch_interrupt(std::uint8_t source) noexcept {
+  auto &registers = state.registers;
   const auto line = interrupt_line(source);
   if (line.in_service(registers)) { return; }
   if (line.extended) {
@@ -1156,7 +1188,7 @@ void Core::latch_interrupt(std::uint8_t source) {
   } else {
     registers.irptl |= line.latch;
     // The owner event follows the retiring software write in both views.
-    impl_->interrupt_latch_effect.previous |= line.latch;
+    interrupt_latch_effect.previous |= line.latch;
   }
 }
 
@@ -1192,38 +1224,37 @@ bool Core::wake_delayed_idle(std::uint8_t source) {
 }
 
 bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
+  return impl_->interrupt_ready(request);
+}
+
+bool Core::Impl::interrupt_ready(const InterruptRequest &request) const noexcept {
   constexpr unsigned first_maskable = 2;
-  const auto &state = impl_->state;
   const auto &registers = state.registers;
-  const bool p1i_at_deferred_start =
-      request.source == p1i_source && impl_->interrupt_frames.empty() &&
-      impl_->loops.at_deferred_arithmetic_start(registers) && interrupt_latched(p1i_source);
+  const bool p1i_at_deferred_start = request.source == p1i_source && interrupt_frames.empty() &&
+                                     loops.at_deferred_arithmetic_start(registers) &&
+                                     interrupt_latched(p1i_source);
   // The deferred branch reaches its start after a refill clock. Sample P1I
   // at the end of the retained slot, before that clock settles its IMASK write.
   const auto now = state.progress.base_cycles;
   const auto sample = p1i_at_deferred_start && now != 0 ? now - 1 : now;
-  const auto imask = impl_->interrupt_mask_effect.value(sample, registers.imask);
-  const auto mode1 = impl_->interrupt_mode_effect.value(sample, registers.mode1);
+  const auto imask = interrupt_mask_effect.value(sample, registers.imask);
+  const auto mode1 = interrupt_mode_effect.value(sample, registers.mode1);
   const bool live_visa_loop = state.instruction_set == InstructionSet::visa &&
-                              (registers.loop_address_depth != 0 || impl_->loops.active());
-  if (impl_->executing || !impl_->installed || state.has_fault || live_visa_loop ||
-      sample < impl_->lirptl_mask_effect || (registers.mode2 & timer_enable) != 0 ||
-      impl_->delayed_target != 0 ||
-      impl_->loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
-      state.progress.base_cycles < impl_->loops.interrupt_deadline || impl_->transfer ||
+                              (registers.loop_address_depth != 0 || loops.active());
+  if (executing || !installed || state.has_fault || live_visa_loop || sample < lirptl_mask_effect ||
+      delayed_target != 0 || loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
+      state.progress.base_cycles < loops.interrupt_deadline || transfer ||
       request.source < first_maskable || request.source == reserved_interrupt_source ||
       request.source >= detail::interrupt_source_count || (mode1 & interrupt_enable) == 0 ||
-      pc_depth_after_pending_write(registers, impl_->pipeline_history) >=
-          Registers::pc_stack_capacity ||
+      pc_depth_after_pending_write(registers, pipeline_history) >= Registers::pc_stack_capacity ||
       (saves_interrupt_status(request.source) &&
        registers.status_depth >= registers.status_stack.size()) ||
-      !interrupt_line(request.source).enabled(registers, imask) ||
-      !impl_->declared_interrupt(request) ||
-      impl_->instruction_set_at(request.vector) != InstructionSet::isa || !impl_->entry_allowed()) {
+      !interrupt_line(request.source).enabled(registers, imask) || !declared_interrupt(request) ||
+      instruction_set_at(request.vector) != InstructionSet::isa || !entry_allowed()) {
     return false;
   }
-  if (!impl_->interrupt_frames.empty() &&
-      impl_->interrupt_frames.back().entry_instruction == state.progress.instructions) {
+  if (!interrupt_frames.empty() &&
+      interrupt_frames.back().entry_instruction == state.progress.instructions) {
     return false; // The first instruction of the current vector must retire.
   }
   const auto limit = (mode1 & nesting_enable) != 0 ? static_cast<unsigned>(request.source) + 1
@@ -1287,6 +1318,7 @@ void Core::interrupt(const InterruptRequest &request) {
   registers.faddr = (request.vector + detail::loop_fetch_distance) & detail::maximum_pc;
   registers.emuclk += vector_refill_cycles;
   state.progress.base_cycles += vector_refill_cycles;
+  static_cast<void>(impl_->clock_timer(vector_refill_cycles));
   state.execution = ExecutionState::stopped;
 }
 
@@ -1328,6 +1360,7 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   impl_->mode_mask_effect = {};
   impl_->lirptl_mask_effect = 0;
   impl_->cache = {};
+  impl_->timer = {};
 
   state.instruction_set = instruction_set;
   state.execution = ExecutionState::stopped;
@@ -1424,6 +1457,7 @@ Snapshot Core::save() const {
                      .mode_mask_effect = impl_->mode_mask_effect,
                      .lirptl_mask_effect = impl_->lirptl_mask_effect,
                      .cache = impl_->cache,
+                     .timer = impl_->timer,
                      .interrupt_frames = impl_->interrupt_frames});
   return snapshot;
 }
@@ -1449,6 +1483,7 @@ void Core::restore(const Snapshot &snapshot) {
   impl_->mode_mask_effect = restored.mode_mask_effect;
   impl_->lirptl_mask_effect = restored.lirptl_mask_effect;
   impl_->cache = restored.cache;
+  impl_->timer = restored.timer;
   impl_->interrupt_frames = std::move(restored.interrupt_frames);
   impl_->refresh_interrupt_frame();
 }
@@ -1692,6 +1727,64 @@ void Core::Impl::observe_cache(const detail::ControlWords &control, Progress ret
   }
 }
 
+bool Core::Impl::latch_timer_expiry() noexcept {
+  auto &registers = state.registers;
+  const auto previous = registers.irptl;
+  latch_interrupt(detail::timer_high);
+  latch_interrupt(detail::timer_low);
+  return previous != registers.irptl;
+}
+
+bool Core::Impl::timer_interrupt_latched() const noexcept {
+  constexpr auto timer_latches =
+      interrupt_line(detail::timer_high).latch | interrupt_line(detail::timer_low).latch;
+  const auto &registers = state.registers;
+  const auto sampled = interrupt_latch_effect.value(state.progress.base_cycles, registers.irptl);
+  return (sampled & timer_latches & ~registers.imaskp) != 0;
+}
+
+bool Core::Impl::timer_interrupt_on_return(bool expired) const noexcept {
+  if (state.execution == ExecutionState::sleeping) { return false; }
+  if (expired) { return true; }
+  if (!timer_interrupt_latched()) { return false; }
+  return std::ranges::any_of(installed_variant()->interrupt_vectors, [&](const auto &request) {
+    return (request.source == detail::timer_high || request.source == detail::timer_low) &&
+           interrupt_latched(request.source) && interrupt_ready(request);
+  });
+}
+
+bool Core::Impl::needs_instruction_boundary() const noexcept {
+  return cache.needs_step(state.progress.base_cycles) || timer.clocking() ||
+         timer_interrupt_latched();
+}
+
+bool Core::Impl::clock_timer(std::uint64_t edges) noexcept {
+  auto &registers = state.registers;
+  return timer.clock(edges, registers.tcount, registers.tperiod) && latch_timer_expiry();
+}
+
+bool Core::Impl::observe_timer(const detail::ControlWords &control,
+                               Progress retired,
+                               std::uint32_t previous_count,
+                               std::uint32_t previous_period) noexcept {
+  auto &registers = state.registers;
+  bool expired = false;
+  if (timer.clocking() && retired.base_cycles != 0) {
+    if (control[detail::timer_count_written] != 0) {
+      // The retiring TCOUNT write takes priority at the last edge.
+      expired = timer.clock(retired.base_cycles - 1, previous_count, previous_period);
+      static_cast<void>(timer.clock(1, previous_count, previous_period));
+    } else {
+      expired = timer.clock(retired.base_cycles, registers.tcount, previous_period);
+    }
+  }
+  if ((owner_events & detail::timer_mode_event) != 0) {
+    timer.program_enable((registers.mode2 & detail::timer_enable) != 0);
+    owner_events &= static_cast<std::uint8_t>(~detail::timer_mode_event);
+  }
+  return expired && latch_timer_expiry();
+}
+
 RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) {
   idle_owner();
   if (const auto blocked = open_run(instructions != 0 && cycles != 0)) { return *blocked; }
@@ -1708,19 +1801,18 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
       return failure(FaultReason::undeclared_entry,
                      "execution PC is not a declared entry or saved continuation");
     }
-    if ((registers.mode2 & timer_enable) != 0) {
-      return failure(FaultReason::unsupported_feature, "enabled core timer is not implemented");
-    }
     if (owner_events != 0) { return yield(progress); }
     const auto cycle_budget = cycles - std::min(cycles, progress.base_cycles);
     if (instructions == progress.instructions || cycle_budget == 0) { break; }
     const auto index = prepared_unit();
     if (!index) { return failure(FaultReason::unsupported_feature, "no prepared MODE1 context"); }
     detail::ControlWords control{};
-    const bool cache_step = cache.needs_step(state.progress.base_cycles);
-    control[detail::instruction_budget] = cache_step ? 1 : instructions - progress.instructions;
+    const bool single_step = needs_instruction_boundary();
+    control[detail::instruction_budget] = single_step ? 1 : instructions - progress.instructions;
     control[detail::cycle_budget] = cycle_budget;
     state.execution = ExecutionState::running;
+    const auto previous_count = registers.tcount;
+    const auto previous_period = registers.tperiod;
     if (!enter(*index, control)) { return host_failure(progress); }
     const Progress retired{.instructions = control[detail::retired_instructions],
                            .base_cycles = control[detail::retired_cycles]};
@@ -1730,14 +1822,18 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
     state.progress.instructions += retired.instructions;
     state.progress.base_cycles += retired.base_cycles;
     observe_cache(control, retired);
+    const bool timer_transition = (owner_events & detail::timer_mode_event) != 0;
+    const bool timer_expired = observe_timer(control, retired, previous_count, previous_period);
     resume = Resume{.identity = image.identity,
                     .variant = variant,
                     .address = state.registers.pc,
                     .entry = static_cast<std::uint32_t>(control[detail::resume_entry])};
     if (const auto result = native_stop(control, progress)) { return *result; }
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
-    if (!continue_after(reason, cache_step, retired) || owner_events != 0 ||
-        progress.instructions == instructions || progress.base_cycles >= cycles) {
+    const bool can_continue = continue_after(reason, single_step || timer_transition, retired);
+    if (timer_interrupt_on_return(timer_expired)) { return yield(progress); }
+    if (!can_continue || owner_events != 0 || progress.instructions == instructions ||
+        progress.base_cycles >= cycles) {
       break;
     }
   }

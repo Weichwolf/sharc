@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+#include "../core_timer.hpp"
 #include "abi.hpp"
 #include "decode.hpp"
 #include "floating.hpp"
@@ -516,6 +517,13 @@ unsigned system_bit_register(const Instruction &op) {
 bool writes_flag_bits(const Instruction &op) {
   return op.type == system_bit_type && system_bit_register(op) == flags_ureg &&
          !tests_system_bits(system_bit_operation(op));
+}
+
+bool writes_timer_enable(const Instruction &op) {
+  return op.type == system_bit_type &&
+         system_bit_register(op) == std::to_underlying(ControlRegister::mode2) &&
+         !tests_system_bits(system_bit_operation(op)) &&
+         static_cast<std::uint32_t>(op.word) == timer_enable;
 }
 
 // Programming Reference rev. 2.4, A-5. Preserve the other bits on full writes.
@@ -1273,7 +1281,10 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
     reject(op, identity, FaultReason::invalid_encoding, "reserved system bit operation or SREG");
   }
   const auto reg = system_bit_register(op);
-  if (writes_mode_bits(op) || writes_interrupt_bits(op) || writes_lirptl_mask(op)) { return; }
+  if (writes_mode_bits(op) || writes_interrupt_bits(op) || writes_lirptl_mask(op) ||
+      writes_timer_enable(op)) {
+    return;
+  }
   if (writes_flag_bits(op)) {
     const auto mask = static_cast<std::uint32_t>(op.word);
     const auto levels = mask & flag_level_mask;
@@ -1780,6 +1791,7 @@ public:
                                                  })),
         deferred_loops_(loops.deferred),
         tracks_mode_writes_(writes.mode),
+        tracks_timer_enable_(std::ranges::any_of(instructions, writes_timer_enable)),
         abi_(abi),
         linked_io_(linked_io),
         unit_(unit),
@@ -1819,7 +1831,8 @@ private:
   }
 
   bool owner_events_possible() const {
-    return runtime_io_ || (code_transitions_ && (code_alias_buses_[0] || code_alias_buses_[1]));
+    return runtime_io_ || tracks_timer_enable_ ||
+           (code_transitions_ && (code_alias_buses_[0] || code_alias_buses_[1]));
   }
 
   llvm::Value *owner_stop_pending() {
@@ -2431,6 +2444,7 @@ private:
   bool loop_address_writes_{};
   bool deferred_loops_{};
   bool tracks_mode_writes_{};
+  bool tracks_timer_enable_{};
   std::array<bool, 2> code_alias_buses_{};
   const NativeAbi &abi_;
   LinkedIoCallbacks linked_io_;
@@ -2753,6 +2767,12 @@ void Lowering::write_system_register(unsigned reg, llvm::Value *raw, llvm::Value
     auto *word = builder_.CreateExtractElement(fixed_word(raw), first);
     auto *enabled = builder_.CreateExtractElement(selected, first);
     store(builder_.CreateSelect(enabled, word, load(32, *slot)), *slot);
+    if (*slot == timer_count_slot) {
+      auto *record = builder_.CreateGEP(builder_.getInt64Ty(),
+                                        function_->getArg(unit_controls),
+                                        builder_.getInt64(timer_count_written));
+      builder_.CreateStore(builder_.CreateZExt(enabled, builder_.getInt64Ty()), record);
+    }
     return;
   }
   if (reg == px_register) {
@@ -4086,7 +4106,16 @@ void Lowering::system_instruction(Values &values,
                                   const Instruction &op,
                                   llvm::Value *stall,
                                   bool partial) {
-  if (writes_flag_bits(op)) {
+  if (writes_timer_enable(op)) {
+    auto *prior = load(32, mode2_slot);
+    auto *updated =
+        change_system_bits(prior, builder_.getInt32(timer_enable), system_bit_operation(op));
+    store(updated, mode2_slot);
+    auto *event = builder_.CreateSelect(builder_.CreateICmpNE(prior, updated),
+                                        builder_.getInt8(timer_mode_event),
+                                        builder_.getInt8(0));
+    store(builder_.CreateOr(load(8, owner_events_slot), event), owner_events_slot);
+  } else if (writes_flag_bits(op)) {
     write_flag_bits(values, op, partial, stall);
   } else if (writes_interrupt_bits(op) || writes_interrupt_move(op)) {
     const auto before = values;
@@ -8543,7 +8572,7 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
-        writes_mode(op) || writes_lirptl_mask(op)) {
+        writes_mode(op) || writes_lirptl_mask(op) || writes_timer_enable(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op)) { timed_control_writes_.insert(op.address); }
