@@ -871,6 +871,10 @@ struct LoopShape {
     return before_end(loop_decode_distance);
   }
 
+  [[nodiscard]] unsigned short_condition_suffix() const {
+    return ((end - condition_pc()) & maximum_pc) / address_units;
+  }
+
   [[nodiscard]] unsigned short_condition_tail() const { return length == 1 ? 3U : length; }
 
   [[nodiscard]] bool contains(std::uint32_t pc) const {
@@ -1393,7 +1397,13 @@ bool visa_classic_lowering(const Instruction &op) {
   }
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type || op.type == counted_loop_type) { return true; }
-  return (op.type == conditional_loop_type && flag_condition(branch_condition(op))) ||
+  const auto term = branch_condition(op);
+  constexpr unsigned int equal_condition = 0;
+  constexpr std::uint64_t short_body_words = 3;
+  const bool short_equal =
+      term == equal_condition &&
+      (op.word & maximum_pc) == short_body_words * (full_instruction_bits / short_instruction_bits);
+  return (op.type == conditional_loop_type && (flag_condition(term) || short_equal)) ||
          (op.type == direct_branch_type && !loop_abort(op)) ||
          (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op))) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
@@ -6918,7 +6928,7 @@ llvm::Value *Lowering::short_loop_test(Values &values,
   builder_.SetInsertPoint(next.block);
   values = next.values();
   // The sample commits the rest of this pass and the documented extra passes.
-  const auto current_suffix = (shape.end - shape.condition_pc()) & maximum_pc;
+  const auto current_suffix = shape.short_condition_suffix();
   return builder_.CreateSelect(
       done, builder_.getInt64(current_suffix + shape.short_condition_tail()), left);
 }
@@ -6955,6 +6965,14 @@ Lowering::ShortLookahead Lowering::short_lookahead(std::uint32_t pc,
     auto *redirect = builder_.CreateICmpULE(left, builder_.getInt64(loop_decode_distance));
     fetch =
         builder_.CreateSelect(redirect, short_stage(shape, pc, left, loop_decode_distance), fetch);
+    if (shape.short_visa_tail) {
+      // Once the two bubbles drain, both stages name complete successor
+      // instructions. Their parcel addresses need not have the loop's stride.
+      auto *done = builder_.CreateICmpEQ(left, builder_.getInt64(0));
+      const auto &tail = *shape.short_visa_tail;
+      fetch = builder_.CreateSelect(done, builder_.getInt64(tail[loop_fetch_distance]), fetch);
+      decode = builder_.CreateSelect(done, builder_.getInt64(tail[loop_decode_distance]), decode);
+    }
     return {.fetch = fetch, .decode = decode};
   }
   auto *descriptor = short_word(saved_parent ? short_parent_descriptor : short_descriptor);
@@ -7978,7 +7996,7 @@ void Lowering::emit_hardware_turns(const Node &body,
     auto *buffered = builder_.getInt64(shape.short_condition_tail());
     write_short(short_remaining, buffered);
     if (!variant_.interrupt_vectors.empty()) {
-      const auto age = shape.end - shape.condition_pc() + 1;
+      const auto age = shape.short_condition_suffix() + 1;
       block_interrupt_after_loop_sample(
           values,
           builder_.CreateAdd(retired, builder_.getInt64(loop_interrupt_shadow_clocks - age)));
@@ -9035,10 +9053,6 @@ void measure_visa_loop(const InstructionMap &code,
     }
   }
   if (shape.length >= tail.size()) { shape.fetch_sample = tail[shape.length % tail.size()]; }
-  const bool unqualified_eq = shape.length == 3 && shape.term == 0;
-  if (unqualified_eq) {
-    reject(setup, identity, FaultReason::unsupported_instruction, "short VISA DO is unqualified");
-  }
   if (shape.short_body()) {
     // The short body uses full-width instructions. The instructions after the
     // endpoint can have any VISA width when the buffered final turn drains.

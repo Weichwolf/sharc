@@ -2364,6 +2364,104 @@ void visa_short_counted_loops() {
   visa_three_and_four_instruction_loops();
 }
 
+fixture::Program visa_short_arithmetic_program(sharc::InterruptRequest request) {
+  constexpr auto do_eq = 0x0e0000000000U | (visa_loop_body_3 - visa_pipeline_start);
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  sharc::CodeSpan code;
+  fixture::append(code, do_eq);
+  fixture::append(code, fixture::add(2, 2, 1));
+  fixture::append(code, fixture::add(3, 3, 1));
+  fixture::append(code, fixture::add(4, 0, 0));
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, compact_immediate, fixture::Width::wide_word);
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+  fixture::append(code, fixture::add(6, 6, 4));
+  fixture::append(code, compact_nop, fixture::Width::short_word);
+
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.add_span(request.vector, std::array{rti});
+  auto &variant = program.code.variants.front();
+  variant.entries = {visa_pipeline_start};
+  variant.interrupt_vectors = {request};
+  fixture::add_visa_code(program, visa_pipeline_start, code.parcels);
+  return program;
+}
+
+void visa_three_word_arithmetic_loop() {
+  // Programming Reference §4, Short Arithmetic Based Loops. The second turn
+  // samples EQ at entry. The last turn redirects Fetch1 ahead of Decode,
+  // then two flush clocks refill both stages with the actual parcel widths.
+  constexpr VisaLoopBoundary entry{
+      .pc = visa_loop_body_1, .fetch = visa_loop_body_2, .decode = visa_loop_body_3, .depth = 1};
+  constexpr VisaLoopBoundary first{
+      .pc = visa_loop_body_2, .fetch = visa_loop_body_3, .decode = visa_loop_body_1, .depth = 1};
+  constexpr VisaLoopBoundary second{
+      .pc = visa_loop_body_3, .fetch = visa_loop_body_1, .decode = visa_loop_body_2, .depth = 1};
+  constexpr std::array steps{
+      entry,
+      first,
+      second,
+      entry,
+      VisaLoopBoundary{.pc = first.pc, .fetch = first.fetch, .decode = first.decode, .depth = 0},
+      VisaLoopBoundary{.pc = second.pc, .fetch = second.fetch, .decode = second.decode, .depth = 0},
+      VisaLoopBoundary{.pc = entry.pc, .fetch = entry.fetch, .decode = entry.decode, .depth = 0},
+      VisaLoopBoundary{
+          .pc = first.pc, .fetch = visa_three_after_1, .decode = first.decode, .depth = 0},
+      VisaLoopBoundary{
+          .pc = second.pc, .fetch = visa_three_after_2, .decode = second.decode, .depth = 0},
+      VisaLoopBoundary{.pc = visa_three_after_1,
+                       .fetch = visa_three_after_5,
+                       .decode = visa_three_after_3,
+                       .depth = 0,
+                       .cycles = 3}};
+  constexpr sharc::InterruptRequest request{.source = 8, .vector = fixture::code_address + 0x10};
+  constexpr auto interrupt_enable = 1U << 12;
+  constexpr unsigned passes = 3;
+  constexpr unsigned clocks = 12;
+  auto program = visa_short_arithmetic_program(request);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    core.reset(visa_pipeline_start, sharc::InstructionSet::visa);
+    auto registers = core.registers();
+    registers.mode1 = interrupt_enable;
+    registers.imask |= 1U << request.source;
+    registers.pe[0].data[0][1] = visa_pipeline_unit;
+    fixture::install(core, image, registers);
+    const auto start = core.save();
+    for (std::size_t step = 0; step < steps.size(); ++step) {
+      const auto &expected = steps[step];
+      const auto progress = core.run(1);
+      const auto &actual = core.registers();
+      check(fixture::completed(progress, 1, expected.cycles) && actual.pc == expected.pc &&
+                actual.faddr == expected.fetch && actual.daddr == expected.decode &&
+                actual.loop_address_depth == expected.depth &&
+                core.interrupt_ready(request) == (step + 1 == steps.size()),
+            "Three-word arithmetic VISA DO boundary differs at step " + std::to_string(step));
+    }
+    const auto final = core.state();
+    const auto &result = final.registers.pe[0].data[0];
+    check(result[2] == passes * visa_pipeline_unit && result[3] == passes * visa_pipeline_unit,
+          "The arithmetic VISA loop did not finish the sampled turn and one additional turn");
+    core.restore(start);
+    check(fixture::completed(core.run_until(clocks), steps.size(), clocks) &&
+              core.state() == final && core.interrupt_ready(request),
+          "Grouped native retirement changed the arithmetic VISA loop or IRQ eligibility");
+
+    constexpr auto flush = steps.back().cycles;
+    constexpr auto before_flush = clocks - flush;
+    core.restore(start);
+    check(fixture::completed(core.run_until(before_flush), steps.size() - 1, before_flush) &&
+              core.registers().pc == visa_loop_body_3 && !core.interrupt_ready(request),
+          "The deadline before the two flush bubbles skipped the last loop word");
+    check(fixture::completed(core.run_until(before_flush + 1), 1, flush) && core.state() == final &&
+              core.interrupt_ready(request),
+          "A deadline within the exit bubbles changed the next complete instruction boundary");
+  }
+}
+
 void visa_mixed_width_loop_fetch() {
   constexpr std::uint32_t visa = 0x120940;
   constexpr std::uint64_t setup = 0x0c000200000f;
@@ -6155,6 +6253,7 @@ int main() {
     visa_delayed_branches();
     visa_nested_counted_loops();
     visa_short_counted_loops();
+    visa_three_word_arithmetic_loop();
     visa_mixed_width_loop_fetch();
     visa_mixed_width_loop_calls(false);
     visa_mixed_width_loop_calls(true);
