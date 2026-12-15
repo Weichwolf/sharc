@@ -3685,6 +3685,90 @@ void check_flag_return(sharc::Core &core,
         "FLAG RTS changed its decision after snapshot restore");
 }
 
+void set_loop_pin(sharc::Core &core, std::uint32_t pin, bool high) {
+  auto registers = core.registers();
+  registers.flags = (registers.flags & ~pin) | (high ? pin : 0U);
+  core.set_registers(registers);
+}
+
+void check_flag_loop(sharc::Core &core, std::uint32_t entry, unsigned width, bool inverted) {
+  constexpr std::uint32_t pin = 1U << 2;
+  constexpr unsigned raw_shift = 8;
+  auto registers = core.registers();
+  registers.mode1 = flag_compute_simd;
+  registers.flags = inverted ? pin : 0U;
+  registers.flag_latches = inverted ? 0U : pin;
+  registers.pe[0].data[0][0] = 0;
+  registers.pe[1].data[0][0] = 0;
+  registers.pe[0].data[0][1] = 1U << raw_shift;
+  registers.pe[1].data[0][1] = 2U << raw_shift;
+  core.set_registers(registers);
+  const auto head = entry + width;
+  const auto sample = entry + (4 * width);
+  const auto after = entry + (7 * width);
+  check(fixture::completed(core.run(4), 4, 4) && core.registers().pc == sample &&
+            core.registers().loop_address_depth == 1,
+        "DO UNTIL FLAG set up its saved loop and reached the E-2 sample");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().loop_address_depth == 1,
+        "DO UNTIL FLAG sampled the opposite latch instead of the pin");
+  set_loop_pin(core, pin, !inverted);
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == head,
+        "pin change after E-2 changed the selected loop backedge");
+  check(fixture::completed(core.run(3), 3, 3) && core.registers().pc == sample,
+        "repeated DO body did not reach the next pin sample");
+  const auto before_sample = core.save();
+  const auto complete = [&] {
+    check(fixture::completed(core.run(1), 1, 1) && core.registers().loop_address_depth == 0 &&
+              core.registers().pc_stack_pointer == 0,
+          "DO UNTIL FLAG did not pop the frame at the qualifying E-2 sample");
+    set_loop_pin(core, pin, inverted);
+    check(fixture::completed(core.run(2), 2, 4) && core.registers().pc == after &&
+              core.registers().pe[0].data[0][0] == (4U << raw_shift) &&
+              core.registers().pe[1].data[0][0] == (8U << raw_shift),
+          "DO UNTIL FLAG misrouted its buffered tail or skipped either SIMD lane");
+  };
+  complete();
+  const auto final = core.state();
+  core.restore(before_sample);
+  complete();
+  check(core.state() == final, "DO UNTIL FLAG changed its sequencer state on replay");
+}
+
+void flag_terminated_loop() {
+  constexpr std::uint64_t setup = 0x0e1400000000; // DO UNTIL FLAG1_IN.
+  constexpr std::uint64_t negate = 1ULL << 37;
+  constexpr std::uint32_t visa_entry = 0x130800;
+  constexpr unsigned classic_width = 1;
+  constexpr unsigned visa_width = 3;
+  constexpr unsigned body_words = 6;
+  constexpr auto nop = std::uint64_t{0};
+  const auto add = fixture::add(0, 0, 1);
+  for (const bool inverted : {false, true}) {
+    const auto opcode = setup | (inverted ? negate : 0);
+    const std::array words{opcode | body_words, add, nop, nop, nop, nop, add, nop};
+    fixture::Program program(words);
+    sharc::CodeSpan visa;
+    const auto endpoint = static_cast<std::uint64_t>(body_words) * visa_width;
+    fixture::append(visa, opcode | endpoint, fixture::Width::full_word);
+    for (const auto word : std::span(words).subspan(1)) {
+      fixture::append(visa, word, fixture::Width::full_word);
+    }
+    add_visa_code(program, visa_entry, visa.parcels);
+    program.code.variants.front().entries.push_back(visa_entry);
+    for (const auto mode : fixture::numeric_modes) {
+      const auto native = sharc::Core::compile(
+          program.code,
+          {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, flag_compute_simd}});
+      sharc::Core core(program.memory(), mode);
+      (void)core.install(native, fixture::Program::variant_id);
+      core.reset(fixture::code_address);
+      check_flag_loop(core, fixture::code_address, classic_width, inverted);
+      core.reset(visa_entry, sharc::InstructionSet::visa);
+      check_flag_loop(core, visa_entry, visa_width, inverted);
+    }
+  }
+}
+
 void flag_return() {
   constexpr auto classic_entry = fixture::code_address;
   constexpr auto classic_target = classic_entry + 2;
@@ -6089,6 +6173,7 @@ int main() {
     classic_delayed_flag_transfer(true);
     classic_indirect_flag_jump();
     flag_return();
+    flag_terminated_loop();
     parallel_flags::transfer_with_compute(parallel_flags::Source::indexed);
     parallel_flags::transfer_with_compute(parallel_flags::Source::forced_long);
     parallel_flags::transfer_with_compute(parallel_flags::Source::reg);

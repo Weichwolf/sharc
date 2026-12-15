@@ -1020,9 +1020,9 @@ void validate_condition(const Instruction &instruction, std::string_view identit
   const auto type = instruction.type;
   const bool plain_return = type == return_branch_type && !return_reenters_loop(instruction) &&
                             instruction.compute.kind == ComputeKind::none;
-  const bool flag_transfer =
-      (type == direct_branch_type || type == computed_branch_type || plain_return) &&
-      !loop_abort(instruction);
+  const bool flag_transfer = (type == direct_branch_type || type == computed_branch_type ||
+                              type == conditional_loop_type || plain_return) &&
+                             !loop_abort(instruction);
   if (flag_condition(branch_condition(instruction)) && type != conditional_compute_type &&
       type != register_move_type && type != register_modify_type && type != immediate_shift_type &&
       !conditional_memory(instruction) && !flag_transfer) {
@@ -1393,7 +1393,8 @@ bool visa_classic_lowering(const Instruction &op) {
   }
   if (op.bits != full_instruction_bits) { return false; }
   if (op.type == return_branch_type || op.type == counted_loop_type) { return true; }
-  return (op.type == direct_branch_type && !loop_abort(op)) ||
+  return (op.type == conditional_loop_type && flag_condition(branch_condition(op))) ||
+         (op.type == direct_branch_type && !loop_abort(op)) ||
          (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op))) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_move_type || op.type == register_modify_type ||
@@ -2513,6 +2514,13 @@ private:
 };
 
 llvm::Value *Lowering::condition(const Values &values, unsigned code) {
+  if (flag_condition(code)) {
+    const auto pin = (code & 15U) - first_flag_condition;
+    auto *sample = builder_.CreateIsNotNull(
+        builder_.CreateAnd(load(32, flags_slot), builder_.getInt32(1U << (2 * pin))));
+    if ((code & 16U) != 0) { sample = builder_.CreateNot(sample); }
+    return pair(sample, (context_ & simd_mode) != 0 ? sample : builder_.getFalse(), 1);
+  }
   llvm::Value *result = vector(1, 1);
   auto *status = values[status_value];
   if (code != true_condition) {
@@ -2546,13 +2554,6 @@ llvm::Value *Lowering::condition(const Values &values, unsigned code) {
 
 llvm::Value *Lowering::condition(const Values &values, const Instruction &op) {
   const auto code = branch_condition(op);
-  if (flag_condition(code)) {
-    const auto pin = (code & 15U) - first_flag_condition;
-    auto *sample = builder_.CreateIsNotNull(
-        builder_.CreateAnd(load(32, flags_slot), builder_.getInt32(1U << (2 * pin))));
-    if ((code & 16U) != 0) { sample = builder_.CreateNot(sample); }
-    return pair(sample, (context_ & simd_mode) != 0 ? sample : builder_.getFalse(), 1);
-  }
   const auto site = not_lce_.find(op.address);
   if (site == not_lce_.end()) {
     if (!observes_astat_condition(op)) { return condition(values, code); }
