@@ -72,16 +72,20 @@ void tail(llvm::IRBuilder<> &builder,
   builder.CreateRetVoid();
 }
 
-std::string dispatcher(std::uint32_t variant) {
-  return "sharc.native.dispatch." + std::to_string(variant);
-}
 } // namespace
+
+std::string NativeAbi::dispatcher(std::uint32_t variant) const {
+  return "sharc.native.dispatch." + std::to_string(variant) + linked_suffix_;
+}
 
 NativeAbi::NativeAbi(llvm::Module &module,
                      std::span<const NativeUnit> units,
                      std::span<const Continuation> continuations,
                      std::optional<Partition> partition)
-    : module_(module), units_(units), continuations_(continuations) {
+    : module_(module),
+      units_(units),
+      continuations_(continuations),
+      linked_suffix_(partition ? "." + std::string(partition->identity) : std::string{}) {
   llvm::IRBuilder<> builder(module.getContext());
   std::vector<llvm::Type *> types{builder.getPtrTy(),
                                   builder.getPtrTy(),
@@ -99,7 +103,8 @@ NativeAbi::NativeAbi(llvm::Module &module,
   type_ = llvm::FunctionType::get(builder.getVoidTy(), types, false);
   const auto linkage =
       partition ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage;
-  const auto suffix = partition ? "." + std::to_string(partition->unit.variant) : std::string{};
+  const auto suffix =
+      partition ? "." + std::to_string(partition->unit.variant) + linked_suffix_ : std::string{};
   spill_ = llvm::Function::Create(type_, linkage, "sharc.native.spill" + suffix, module);
   spill_->setCallingConv(llvm::CallingConv::PreserveNone);
   reload_ = llvm::Function::Create(

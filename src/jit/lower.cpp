@@ -9541,8 +9541,10 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
   } else {
     std::set<std::uint32_t> dispatchers;
     for (const auto &unit : result->units) {
-      const NativeAbi::Partition partition{
-          .unit = unit, .defines_dispatch = dispatchers.insert(unit.variant).second};
+      const NativeAbi::Partition partition{.unit = unit,
+                                           .identity = result->identity,
+                                           .defines_dispatch =
+                                               dispatchers.insert(unit.variant).second};
       const auto bytes = encode(std::span(&unit, 1), partition);
       builder->emit(
           builder->owner, unit.symbol, std::as_bytes(std::span(bytes.data(), bytes.size())));
