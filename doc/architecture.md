@@ -50,6 +50,11 @@ lowerer releases its LLVM module before calling the consumer for native code
 generation. The final owner link resolves the native continuations before
 installation and preserves code identity with whole-image preparation.
 
+The optional reuse callback lets the consumer supply a matching object before
+IR emission. Use the requested export name with the native target and code
+generation pipeline to identify cache entries. The consumer verifies the
+object and resolves it in the final link. A miss emits the ordinary unit.
+
 ### Lowering rules, measured on cpu12 and dsp56300
 
 These rules come from whole-instrument measurements of the Blofeld emulator

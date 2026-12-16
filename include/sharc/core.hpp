@@ -233,6 +233,8 @@ struct NativeBuilder {
   void *owner{};
   void (*emit)(void *owner, std::string_view name, std::span<const std::byte> bitcode){};
   NativeSymbols (*finish)(void *owner, std::span<const std::string> exports){};
+  // True means the consumer supplied this unit and emit will be skipped.
+  bool (*reuse)(void *owner, std::string_view name){};
 };
 
 struct PreparationReport {

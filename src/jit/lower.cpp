@@ -9577,6 +9577,7 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
                                            .identity = result->identity,
                                            .defines_dispatch =
                                                dispatchers.insert(unit.variant).second};
+      if (builder->reuse != nullptr && builder->reuse(builder->owner, unit.symbol)) { continue; }
       const auto bytes = encode(std::span(&unit, 1), partition);
       builder->emit(
           builder->owner, unit.symbol, std::as_bytes(std::span(bytes.data(), bytes.size())));
