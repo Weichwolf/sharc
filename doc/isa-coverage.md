@@ -71,14 +71,14 @@ two-turn Fetch1 and Decode progression from Tables 4-25 and 4-26. The
 four-instruction single-turn fixture checks the startup stall from Table 4-27.
 Both arithmetic modes check the mixed-width tail, stack expiry and stepwise
 and grouped grants.
-Full-width one-, two- and three-instruction VISA arithmetic DO with EQ
-use the short-loop pipeline. The one-instruction fixture checks one and
-two turns before the sampled EQ. The two-instruction fixtures distinguish
-the preceding turn's tail from the current turn's first instruction when
-sampling status. Exact and grouped execution check final arithmetic and
-Fetch1 and Decode through mixed-width continuations in both arithmetic
-modes. The three-instruction fixture also checks the IRQ shadow while the
-two exit bubbles drain.
+Full-width one-, two- and three-instruction forward VISA arithmetic DO with
+EQ, LT, LE, NE, GE or GT use the short-loop pipeline. The one-instruction
+fixtures check all six predicates. The two-instruction EQ, LT and GE fixtures
+distinguish the preceding tail from the current first instruction when sampling
+status. Exact and grouped execution check final arithmetic and Fetch1 and
+Decode through mixed-width continuations in both arithmetic modes. The
+three-instruction EQ and LT fixtures check the IRQ shadow through both exit
+bubbles.
 Forward VISA DO with EQ, LT, LE, NE, GE or GT accepts four full-width instructions and longer
 bodies whose last four instructions are full-width. The installed six-packet
 fixtures cover two compact prefixes with distinct parcel widths, including an
