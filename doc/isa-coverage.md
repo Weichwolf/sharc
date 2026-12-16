@@ -79,6 +79,12 @@ sampling status. Exact and grouped execution check final arithmetic and
 Fetch1 and Decode through mixed-width continuations in both arithmetic
 modes. The three-instruction fixture also checks the IRQ shadow while the
 two exit bubbles drain.
+Forward VISA DO with EQ also accepts four full-width instructions and longer
+bodies whose last four instructions are full-width. The installed six-packet
+fixtures cover two compact prefixes with distinct parcel widths, including an
+endpoint at a 14-parcel displacement. Strict and FastFP32 both check
+the old AZ sample, the mixed-width fetch redirection, two exit clocks and
+exact state after a 15-clock grant and snapshot replay.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
