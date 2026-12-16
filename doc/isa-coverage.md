@@ -71,11 +71,14 @@ two-turn Fetch1 and Decode progression from Tables 4-25 and 4-26. The
 four-instruction single-turn fixture checks the startup stall from Table 4-27.
 Both arithmetic modes check the mixed-width tail, stack expiry and stepwise
 and grouped grants.
-The full-width three-instruction VISA arithmetic DO with EQ samples at
-the loop head. The current turn and one further turn retire before the
-two exit bubbles drain. An installed fixture checks Fetch1 and Decode
-through a mixed-width continuation, the IRQ shadow, arithmetic results
-and grouped replay in both arithmetic modes.
+Full-width one-, two- and three-instruction VISA arithmetic DO with EQ
+use the short-loop pipeline. The one-instruction fixture checks one and
+two turns before the sampled EQ. The two-instruction fixtures distinguish
+the preceding turn's tail from the current turn's first instruction when
+sampling status. Exact and grouped execution check final arithmetic and
+Fetch1 and Decode through mixed-width continuations in both arithmetic
+modes. The three-instruction fixture also checks the IRQ shadow while the
+two exit bubbles drain.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
