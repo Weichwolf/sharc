@@ -343,16 +343,25 @@ void immediate_store_encoding() {
   verify(InstructionSet::visa, compact, fixture::Width::wide_word, visa_reserved);
 }
 
-void visa_emulator_idle_encoding() {
-  constexpr std::array forms{Format{.word = 0x004000000000, .type = idle_type, .bits = full_width},
-                             Format{.word = 0x004100000000, .type = idle_type, .bits = 16}};
-  for (const auto &form : forms) {
-    const auto fault = refusal(
-        fixture::image(InstructionSet::visa, form.word, static_cast<fixture::Width>(form.bits)));
-    check(fault.reason == FaultReason::unsupported_instruction && fault.instruction == form.word &&
-              fault.instruction_bits == form.bits,
-          "VISA EMUIDLE was confused with ordinary IDLE");
-  }
+void emulator_idle_encoding() {
+  constexpr auto full_word = fixture::Width::full_word;
+  constexpr auto short_word = fixture::Width::short_word;
+  constexpr std::uint64_t full = 0x004000000000;
+  constexpr std::uint64_t compact = 0x004100000000;
+  constexpr std::uint64_t reserved = std::uint64_t{1} << 33;
+  const auto verify = [](InstructionSet set, std::uint64_t word, fixture::Width width) {
+    const auto prepared = Core::lower(fixture::image(set, word, width));
+    check(!prepared.exports().empty(), "Debug-disabled EMUIDLE was refused");
+    const auto malformed = word | reserved;
+    const auto fault = refusal(fixture::image(set, malformed, width));
+    check(fault.instruction == malformed &&
+              fault.instruction_bits == static_cast<unsigned>(width) &&
+              fault.address == fixture::code_address,
+          "Reserved EMUIDLE bits lost their precise preparation fault");
+  };
+  verify(InstructionSet::isa, full, full_word);
+  verify(InstructionSet::visa, full, full_word);
+  verify(InstructionSet::visa, compact, short_word);
 }
 
 void boundaries() {
@@ -628,7 +637,7 @@ int main() {
     visa_register_compute_encoding();
     dag_transfer_encoding();
     immediate_store_encoding();
-    visa_emulator_idle_encoding();
+    emulator_idle_encoding();
     boundaries();
     declarations();
     transitions();

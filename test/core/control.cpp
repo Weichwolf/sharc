@@ -4528,6 +4528,82 @@ void rframe_boundaries(FrameEncoding form) {
   }
 }
 
+struct EmulatorIdleForm {
+  sharc::InstructionSet set;
+  fixture::Width width;
+  std::uint32_t next_offset;
+};
+
+fixture::Program emulator_idle_program(EmulatorIdleForm form, bool breakpoint) {
+  constexpr std::uint64_t full = 0x004000000000;
+  constexpr auto short_marker = std::uint64_t{1} << 32;
+  auto word = breakpoint ? full : std::uint64_t{};
+  if (form.width == fixture::Width::short_word) { word |= short_marker; }
+  const std::array words{fixture::immediate(0, 41U), word, fixture::add(0, 0, 1), std::uint64_t{}};
+  if (form.set == sharc::InstructionSet::isa) { return fixture::Program(words); }
+
+  constexpr std::uint32_t visa = 0x120400;
+  fixture::Program result(std::array{std::uint64_t{0}});
+  result.code.variants.front().entries = {visa};
+  sharc::CodeSpan instructions;
+  fixture::append(instructions, words[0]);
+  fixture::append(instructions, words[1], form.width);
+  fixture::append(instructions, words[2]);
+  fixture::append(instructions, words[3]);
+  fixture::add_visa_code(result, visa, instructions.parcels);
+  return result;
+}
+
+sharc::State
+observe_emulator_idle(EmulatorIdleForm form, bool breakpoint, sharc::ExecutionMode mode) {
+  const auto start = form.set == sharc::InstructionSet::isa ? fixture::code_address : 0x120400;
+  auto code = emulator_idle_program(form, breakpoint);
+  const auto image = fixture::compile(code.code, mode);
+
+  sharc::Core core(code.memory(), mode);
+  core.reset(start, form.set);
+  auto initial_registers = core.registers();
+  initial_registers.pe[0].data[0][1] = std::uint64_t{1} << 8;
+  fixture::install(core, image, initial_registers);
+  const auto initial = core.save();
+  const auto first = core.run(1);
+  fixture::check(fixture::completed(first, 1, 1), "The literal predecessor did not retire");
+
+  const auto ready = core.run(1);
+  const auto next = start + form.next_offset;
+  fixture::check(fixture::completed(ready, 1, 1) && core.registers().pc == next &&
+                     core.state().execution != sharc::ExecutionState::sleeping,
+                 "EMUIDLE did not retire as an ordinary live instruction");
+  const auto tail = core.run(1);
+  constexpr std::uint64_t result_after_emulator_idle = 42;
+  fixture::check(fixture::completed(tail, 1, 1) &&
+                     core.registers().pe[0].data[0][0] == (result_after_emulator_idle << 8),
+                 "The post-breakpoint instruction did not execute");
+  const auto final = core.state();
+  core.restore(initial);
+  fixture::check(fixture::completed(core.run_until(3), 3, 3) && core.state() == final,
+                 "Grouped EMUIDLE changed the user-space state");
+  return final;
+}
+
+void emulator_idle_boundaries() {
+  constexpr std::array forms{
+      EmulatorIdleForm{
+          .set = sharc::InstructionSet::isa, .width = fixture::Width::full_word, .next_offset = 2},
+      EmulatorIdleForm{
+          .set = sharc::InstructionSet::visa, .width = fixture::Width::full_word, .next_offset = 6},
+      EmulatorIdleForm{.set = sharc::InstructionSet::visa,
+                       .width = fixture::Width::short_word,
+                       .next_offset = 4}};
+  for (const auto form : forms) {
+    for (const auto mode : fixture::numeric_modes) {
+      const auto expected = observe_emulator_idle(form, false, mode);
+      const auto actual = observe_emulator_idle(form, true, mode);
+      fixture::check(expected == actual, "Debug-disabled EMUIDLE diverged from NOP");
+    }
+  }
+}
+
 void visa_idle_boundaries() {
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::uint32_t return_from_irq = fixture::code_address + 0x10;
@@ -6510,8 +6586,7 @@ int main() {
     visa_short_counted_loops();
     visa_arithmetic_loops();
     visa_mixed_width_loop_fetch();
-    visa_mixed_width_loop_calls(false);
-    visa_mixed_width_loop_calls(true);
+    for (const bool delayed : {false, true}) { visa_mixed_width_loop_calls(delayed); }
     visa_compact_register_moves();
     visa_register_compute();
     visa_register_modify();
@@ -6538,6 +6613,7 @@ int main() {
     flag_shift_and_modify(sharc::InstructionSet::visa);
     visa_immediate_offset_memory();
     visa_immediate_offset_memory(RegisterMemoryPredicate::flag_clear);
+    emulator_idle_boundaries();
     visa_idle_boundaries();
     cjump_boundaries(false);
     cjump_boundaries(true);
