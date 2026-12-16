@@ -2588,6 +2588,135 @@ void visa_short_arithmetic_loops() {
   }
 }
 
+namespace visa_forward_arithmetic {
+constexpr std::uint32_t entry = 0x120940;
+constexpr std::uint64_t unit = 1U << 8;
+constexpr std::uint64_t decrement = 0xffffffff00;
+constexpr std::uint32_t zero = 1;
+
+fixture::Program make_program(bool short_second) {
+  constexpr std::uint64_t do_eq = 0x0e000000000f;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
+  sharc::CodeSpan span;
+  fixture::append(span, do_eq - static_cast<unsigned int>(short_second));
+  fixture::append(span, compact_nop, fixture::Width::short_word);
+  if (short_second) {
+    fixture::append(span, compact_nop, fixture::Width::short_word);
+  } else {
+    fixture::append(span, compact_immediate, fixture::Width::wide_word);
+  }
+  fixture::append(span, fixture::add(5, 5, 3));
+  fixture::append(span, fixture::add(2, 2, 1));
+  fixture::append(span, 0);
+  fixture::append(span, 0);
+  fixture::append(span, compact_nop, fixture::Width::short_word);
+  fixture::append(span, compact_immediate, fixture::Width::wide_word);
+  fixture::append(span, 0);
+  fixture::append(span, 0);
+  fixture::Program program(std::array{std::uint64_t{0}});
+  fixture::add_visa_code(program, entry, span.parcels);
+  program.code.variants.front().entries.push_back(entry);
+  return program;
+}
+
+void verify(sharc::ExecutionMode mode, bool short_second) {
+  constexpr std::uint32_t continuation_offset = 18;
+  const auto shift = static_cast<std::uint32_t>(short_second);
+  const auto continuation = entry + continuation_offset - shift;
+  auto program = make_program(short_second);
+  const auto image =
+      sharc::Core::compile(program.code, {.mode = mode, .callbacks = {}, .mode1_context = 0});
+  sharc::Core core(program.memory(), mode);
+  core.reset(entry, sharc::InstructionSet::visa);
+  auto initial = core.registers();
+  initial.pe[0].data[0][1] = unit;
+  initial.pe[0].data[0][3] = decrement;
+  initial.pe[0].data[0][5] = 2U * unit;
+  fixture::install(core, image, initial);
+  const auto start = core.save();
+  // Table 4-15: Fetch1 redirects at the fifth-to-last packet and samples
+  // the old condition at the third-to-last packet. The last four use ISA width.
+  check(fixture::completed(core.run(3), 3, 3) && core.registers().pc == entry + 6 - shift &&
+            core.registers().faddr == entry + 3 && core.registers().loop_address_depth == 1,
+        "VISA EQ loop did not fetch the mixed-width backedge at the second instruction");
+  check(fixture::completed(core.run(5), 5, 5) && core.registers().pc == entry + 4 &&
+            core.registers().pe[0].data[0][5] == unit &&
+            core.registers().pe[0].data[0][2] == unit && core.registers().loop_address_depth == 1,
+        "VISA EQ loop did not execute one full turn and the short word on the second turn");
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == entry + 9 - shift &&
+            (core.registers().pe[0].astat & zero) != 0 && core.registers().loop_address_depth == 1,
+        "VISA EQ loop did not preserve AZ until the terminating sample");
+  const auto sampled = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == entry + 12 - shift &&
+            core.registers().faddr == continuation && (core.registers().pe[0].astat & zero) == 0 &&
+            core.registers().loop_address_depth == 0,
+        "VISA EQ loop ignored the preceding AZ or did not redirect to the short continuation");
+  check(fixture::completed(core.run(2), 2, 4) && core.registers().pc == continuation &&
+            core.registers().pc_stack_pointer == 0 &&
+            core.registers().pe[0].data[0][2] == 2U * unit &&
+            core.registers().pe[0].data[0][5] == 0,
+        "VISA EQ loop did not complete exactly two turns and retire the refill");
+  const auto finished = core.state();
+  core.restore(sampled);
+  check(fixture::completed(core.run_until(15), 3, 5) && core.state() == finished,
+        "VISA EQ loop snapshot changed the final mixed-width pipeline state");
+  core.restore(start);
+  check(fixture::completed(core.run_until(15), 13, 15) && core.state() == finished,
+        "Grouped retirement changed the mixed-width VISA EQ loop");
+}
+
+void four_instruction_body(sharc::ExecutionMode mode) {
+  constexpr std::uint32_t start = entry + 0x30;
+  constexpr std::uint64_t do_eq = 0x0e000000000c;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  sharc::CodeSpan span;
+  fixture::append(span, do_eq);
+  fixture::append(span, fixture::add(5, 5, 3));
+  fixture::append(span, fixture::add(2, 2, 1));
+  fixture::append(span, 0);
+  fixture::append(span, 0);
+  fixture::append(span, compact_nop, fixture::Width::short_word);
+  fixture::append(span, 0);
+  fixture::append(span, 0);
+  fixture::append(span, 0);
+  fixture::Program program(std::array{std::uint64_t{0}});
+  fixture::add_visa_code(program, start, span.parcels);
+  program.code.variants.front().entries.push_back(start);
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  core.reset(start, sharc::InstructionSet::visa);
+  auto initial = core.registers();
+  initial.pe[0].data[0][1] = unit;
+  initial.pe[0].data[0][3] = decrement;
+  initial.pe[0].data[0][5] = 2U * unit;
+  fixture::install(core, image, initial);
+  check(fixture::completed(core.run(5), 5, 5) && core.registers().pc == start + 3 &&
+            core.registers().loop_address_depth == 1 && core.registers().pe[0].data[0][2] == unit,
+        "Four-word VISA EQ did not retain its loop after the first turn");
+  const auto repeated = core.save();
+  check(fixture::completed(core.run(4), 4, 6) && core.registers().pc == start + 15 &&
+            core.registers().loop_address_depth == 0 && core.registers().pc_stack_pointer == 0 &&
+            core.registers().pe[0].data[0][5] == 0 &&
+            core.registers().pe[0].data[0][2] == 2U * unit,
+        "Four-word VISA EQ did not retire its second turn and refill");
+  const auto finished = core.state();
+  core.restore(repeated);
+  check(fixture::completed(core.run_until(11), 4, 6) && core.state() == finished,
+        "Four-word VISA EQ changed on snapshot replay");
+}
+
+} // namespace visa_forward_arithmetic
+
+void visa_arithmetic_loops() {
+  visa_short_arithmetic_loops();
+  for (const auto mode : fixture::numeric_modes) {
+    visa_forward_arithmetic::verify(mode, false);
+    visa_forward_arithmetic::verify(mode, true);
+    visa_forward_arithmetic::four_instruction_body(mode);
+  }
+}
+
 void visa_mixed_width_loop_fetch() {
   constexpr std::uint32_t visa = 0x120940;
   constexpr std::uint64_t setup = 0x0c000200000f;
@@ -6379,7 +6508,7 @@ int main() {
     visa_delayed_branches();
     visa_nested_counted_loops();
     visa_short_counted_loops();
-    visa_short_arithmetic_loops();
+    visa_arithmetic_loops();
     visa_mixed_width_loop_fetch();
     visa_mixed_width_loop_calls(false);
     visa_mixed_width_loop_calls(true);

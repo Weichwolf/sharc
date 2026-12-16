@@ -1400,12 +1400,10 @@ bool visa_classic_lowering(const Instruction &op) {
   const auto term = branch_condition(op);
   constexpr unsigned int equal_condition = 0;
   constexpr std::uint64_t word_parcels = full_instruction_bits / short_instruction_bits;
-  constexpr unsigned int maximum_short_words = 3;
   const auto displacement = op.word & maximum_pc;
-  const bool short_equal = term == equal_condition && displacement >= word_parcels &&
-                           displacement <= maximum_short_words * word_parcels &&
-                           displacement % word_parcels == 0;
-  return (op.type == conditional_loop_type && (flag_condition(term) || short_equal)) ||
+  const bool forward_equal =
+      term == equal_condition && displacement >= word_parcels && displacement <= maximum_pc / 2;
+  return (op.type == conditional_loop_type && (flag_condition(term) || forward_equal)) ||
          (op.type == direct_branch_type && !loop_abort(op)) ||
          (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op))) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
