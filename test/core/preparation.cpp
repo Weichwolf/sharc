@@ -49,6 +49,8 @@ sharc::Fault refusal(const sharc::CodeImage &image, const sharc::CompileOptions 
   return {};
 }
 
+constexpr std::uint64_t visa_one_instruction_do_eq = 0x0e0000000003;
+
 struct Format {
   std::uint64_t word;
   unsigned type, bits;
@@ -86,9 +88,11 @@ void verify_visa_format(const Format &item, const std::string &name) {
     return;
   }
   const auto fault = refusal(visa);
-  const auto expected = item.type == counted_type ? FaultReason::undeclared_entry
-                                                  : FaultReason::unsupported_instruction;
-  check(fault.reason == expected, "format misclassified");
+  const bool missing_loop_body =
+      item.type == counted_type || item.word == visa_one_instruction_do_eq;
+  const auto expected =
+      missing_loop_body ? FaultReason::undeclared_entry : FaultReason::unsupported_instruction;
+  check(fault.reason == expected, "VISA " + name + " has the wrong preparation fault");
   check(fault.instruction_bits == item.bits && fault.instruction == item.word,
         "wrong width or MSB alignment");
   check(fault.detail.starts_with(name), "wrong instruction class");
@@ -120,7 +124,7 @@ void formats() {
                              Format{.word = 0x0abe00000000, .type = 11, .bits = 16},
                              Format{.word = 0x0abf00000000, .type = 11, .bits = 16},
                              Format{.word = 0x0c0004000003, .type = 12, .bits = 48},
-                             Format{.word = 0x0e0000000003, .type = 13, .bits = 48},
+                             Format{.word = visa_one_instruction_do_eq, .type = 13, .bits = 48},
                              Format{.word = 0x100000004321, .type = 14, .bits = 48},
                              Format{.word = 0xa00000004321, .type = 15, .bits = 48},
                              Format{.word = 0x900801230000, .type = 15, .bits = 32},
