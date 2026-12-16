@@ -697,6 +697,16 @@ bool idle(const Instruction &op) {
          op.word == (op.bits == short_instruction_bits ? compact_idle_word : idle_word);
 }
 
+// Programming Reference 8-6. Without external emulation control settings,
+// the software-breakpoint encoding retires with NOP effects.
+bool inactive_emulator_idle(const Instruction &op) {
+  constexpr auto emulator_bit = std::uint64_t{1} << 38;
+  constexpr auto short_marker = std::uint64_t{1} << 32;
+  return op.type == idle_type &&
+         op.word ==
+             (op.bits == short_instruction_bits ? emulator_bit | short_marker : emulator_bit);
+}
+
 bool flush_cache(const Instruction &op) {
   return op.type == stack_cache_type &&
          (op.word == flush_cache_word ||
@@ -781,7 +791,8 @@ bool delayed(const Instruction &op) {
 }
 
 std::uint32_t mode_write_successor_mask(const Instruction &op) {
-  if (op.type == nop_type || writes_mode_bits(op) || status_stack_operation(op) ||
+  if (op.type == nop_type || inactive_emulator_idle(op) || writes_mode_bits(op) ||
+      status_stack_operation(op) ||
       (writes_mode_value(op) && op.compute.kind == ComputeKind::none)) {
     return supported_mode_data_bits;
   }
@@ -1387,7 +1398,10 @@ bool visa_compact_flow(const Instruction &op) {
 }
 
 bool visa_classic_lowering(const Instruction &op) {
-  if (op.type == conditional_compute_type || compact_dm_transfer(op) || idle(op)) { return true; }
+  if (op.type == conditional_compute_type || compact_dm_transfer(op) || idle(op) ||
+      inactive_emulator_idle(op)) {
+    return true;
+  }
   if (op.type == memory_move_type || op.type == immediate_memory_store_type) { return true; }
   if (op.bits == wide_instruction_bits) {
     return op.type == immediate_move_type || op.type == register_move_type ||
@@ -1416,7 +1430,8 @@ bool visa_classic_lowering(const Instruction &op) {
 
 void validate_classic_fields(const Instruction &instruction, std::string_view identity) {
   if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction) ||
-      flush_cache(instruction) || status_stack_operation(instruction)) {
+      inactive_emulator_idle(instruction) || flush_cache(instruction) ||
+      status_stack_operation(instruction)) {
     return;
   }
   if (instruction.type == index_modify_type) { return; }
@@ -8446,8 +8461,9 @@ std::vector<bool> Lowering::dead_alu_status() const {
                 opcode != static_cast<unsigned>(FloatingOp::compare);
       overwritten = opcode != alu::add_carry && opcode != alu::subtract_carry &&
                     opcode != alu::add_carry_only && opcode != alu::subtract_borrow;
-    } else if (op.type != nop_type && op.type != immediate_move_type &&
-               op.type != index_modify_type && !single_memory_transfer(op)) {
+    } else if (op.type != nop_type && !inactive_emulator_idle(op) &&
+               op.type != immediate_move_type && op.type != index_modify_type &&
+               !single_memory_transfer(op)) {
       overwritten = false;
     }
   }
@@ -9447,7 +9463,8 @@ encode_module(llvm::Module &module, llvm::DIBuilder &debug, std::string_view ide
 bool foreground_register_op(const Instruction &op) {
   constexpr auto compact_nop = std::uint64_t{1} << 32;
   const bool nop = op.type == nop_type && (op.word == 0 || op.word == compact_nop);
-  return nop || (op.type == conditional_compute_type && branch_condition(op) == true_condition);
+  return nop || inactive_emulator_idle(op) ||
+         (op.type == conditional_compute_type && branch_condition(op) == true_condition);
 }
 
 std::shared_ptr<const PreparedImage>

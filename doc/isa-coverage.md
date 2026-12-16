@@ -396,8 +396,12 @@ Classic `IDLE` stops at retirement under either run bound. Tests cover both
 numerical modes, frozen progression, reset and snapshot replay. VISA Type 22a
 and Type 22c retire their full packet before entering the same sleep state.
 The installed mixed-width fixture checks both IRQ return PCs and snapshot
-replay. VISA EMUIDLE retains its separate preparation refusal. IDLE in either
-slot of a taken delayed branch keeps the delayed transfer pending. An eligible
+replay. Classic, full-width VISA and compact VISA EMUIDLE execute the
+no-effect instruction defined for disabled emulation control (Programming
+Reference, 8-6). Installed images check exact retirement, subsequent compute
+and grouped snapshot replay in both numerical modes. Debugger-enabled
+emulation control remains open. IDLE in either slot of a taken delayed
+branch keeps the delayed transfer pending. An eligible
 declared interrupt wakes ordinary IDLE. Public installed-image tests cover
 vector entry, masks, nesting, RTI and RTI (DB), absolute deadlines, a suspended
 long DO fetch, short counted and arithmetic termination shadows, nested refills,
