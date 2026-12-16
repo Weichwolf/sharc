@@ -289,6 +289,11 @@ store/load visibility, paired wrapping, rebinding and snapshot replay, Exact
 checked denials and actual Direct write-view faults in both numerical modes.
 Both memory modes use volatile word operations to preserve physical aliases.
 Other formats and macOS ARM64 remain unqualified.
+Streamed native preparation accepts consumer-provided objects at the export
+boundary before emitting their IR. The installed split-image fixture checks
+cold preparation, each possible single hit, a fully reused image and an input
+change that invalidates both units. It compares execution across the native
+continuation with the independently prepared whole image.
 Preparation partitioned for concurrent consumer compilation remains open. Public
 `lower`, `load` and `bind` pass a cold-start concurrent preparation test: four
 workers prepare eight independent images with distinct code variants, both

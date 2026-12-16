@@ -8,18 +8,21 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/ExecutionEngine/Orc/IRCompileLayer.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
-#include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/Error.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/MemoryBufferRef.h>
 #include <llvm/Support/TargetSelect.h>
+#include <map>
 #include <memory>
 #include <set>
 #include <sharc/core.hpp>
@@ -572,16 +575,25 @@ public:
     return std::move(*created);
   }
 
-  explicit StreamedUnits(std::shared_ptr<llvm::orc::LLJIT> engine) : engine_(std::move(engine)) {}
+  using Objects = std::map<std::string, std::string, std::less<>>;
 
-  sharc::NativeBuilder builder() { return {.owner = this, .emit = emit, .finish = finish}; }
+  explicit StreamedUnits(std::shared_ptr<llvm::orc::LLJIT> engine, Objects cached = {})
+      : engine_(std::move(engine)), objects_(std::move(cached)) {}
+
+  sharc::NativeBuilder builder() {
+    return {.owner = this, .emit = emit, .finish = finish, .reuse = reuse};
+  }
+
+  [[nodiscard]] const Objects &objects() const { return objects_; }
+
+  [[nodiscard]] std::size_t emitted() const { return emitted_; }
 
 private:
   static void emit(void *owner, std::string_view name, std::span<const std::byte> bitcode) {
     auto &self = *static_cast<StreamedUnits *>(owner);
-    auto context = std::make_unique<llvm::LLVMContext>();
+    llvm::LLVMContext context;
     const llvm::StringRef bytes(reinterpret_cast<const char *>(bitcode.data()), bitcode.size());
-    auto parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, name), *context);
+    auto parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, name), context);
     if (!parsed) { throw std::runtime_error(llvm::toString(parsed.takeError())); }
     auto module = std::move(*parsed);
     const auto *entry = module->getFunction(name);
@@ -594,16 +606,31 @@ private:
     }
     module->setDataLayout(self.engine_->getDataLayout());
     module->setTargetTriple(self.engine_->getTargetTriple().str());
-    if (auto error = self.engine_->addIRModule(
-            llvm::orc::ThreadSafeModule(std::move(module), std::move(context)))) {
+    auto object = self.engine_->getIRCompileLayer().getCompiler()(*module);
+    if (!object) { throw std::runtime_error(llvm::toString(object.takeError())); }
+    self.objects_.emplace(name, (*object)->getBuffer().str());
+    self.link(name, std::move(*object));
+    ++self.emitted_;
+  }
+
+  static bool reuse(void *owner, std::string_view name) {
+    auto &self = *static_cast<StreamedUnits *>(owner);
+    const auto object = self.objects_.find(name);
+    if (object == self.objects_.end()) { return false; }
+    self.link(name, llvm::MemoryBuffer::getMemBufferCopy(object->second));
+    return true;
+  }
+
+  void link(std::string_view name, std::unique_ptr<llvm::MemoryBuffer> object) {
+    if (auto error = engine_->addObjectFile(std::move(object))) {
       throw std::runtime_error(llvm::toString(std::move(error)));
     }
-    self.emitted_.emplace_back(name);
+    linked_.emplace_back(name);
   }
 
   static sharc::NativeSymbols finish(void *owner, std::span<const std::string> exports) {
     auto &self = *static_cast<StreamedUnits *>(owner);
-    check(std::ranges::equal(exports, self.emitted_), "Streamed units and exports differ");
+    check(std::ranges::equal(exports, self.linked_), "Streamed units and exports differ");
     sharc::NativeSymbols symbols;
     symbols.lifetime = self.engine_;
     for (const auto &name : exports) {
@@ -616,9 +643,26 @@ private:
   }
 
   std::shared_ptr<llvm::orc::LLJIT> engine_;
-  std::vector<std::string> emitted_;
+  Objects objects_;
+  std::vector<std::string> linked_;
   std::set<std::string> dispatchers_;
+  std::size_t emitted_{};
 };
+
+const sharc::CompileOptions streamed_options{.callbacks = {}, .mode1_context = 0};
+
+void check_reused_units(fixture::Program &program,
+                        StreamedUnits::Objects objects,
+                        std::size_t emissions,
+                        const sharc::State &expected) {
+  StreamedUnits provider(StreamedUnits::engine(), std::move(objects));
+  const auto native = sharc::Core::compile(program.code, streamed_options, provider.builder());
+  sharc::Core core(program.memory());
+  fixture::install(core, native, initial_registers());
+  const auto result = core.run(2);
+  check(provider.emitted() == emissions && !result.has_fault && core.state() == expected,
+        "A cache hit changed the streamed unit's execution or still emitted IR");
+}
 
 void streamed_units() {
   constexpr auto base = fixture::code_address;
@@ -631,10 +675,10 @@ void streamed_units() {
   fixture::throws<sharc::PreparationError>(
       [&] { static_cast<void>(sharc::Core::compile(program.code, {}, {})); },
       "Incomplete native builder was accepted");
-  const auto monolithic = sharc::Core::compile(program.code);
+  const auto monolithic = sharc::Core::compile(program.code, streamed_options);
   auto jit = StreamedUnits::engine();
   StreamedUnits provider(jit);
-  const auto streamed = sharc::Core::compile(program.code, {}, provider.builder());
+  const auto streamed = sharc::Core::compile(program.code, streamed_options, provider.builder());
   check(monolithic.report().identity == streamed.report().identity,
         "Streaming changed input identity");
   sharc::Core core(program.memory());
@@ -649,16 +693,25 @@ void streamed_units() {
             core.state() == reference.state(),
         "The streamed preparation lost its cross-unit native continuation");
 
+  check(provider.emitted() == 2 && provider.objects().size() == 2,
+        "The cold split image must emit both units");
+  for (const auto &entry : provider.objects()) {
+    check_reused_units(program, {entry}, 1, reference.state());
+  }
+  check_reused_units(program, provider.objects(), 0, reference.state());
+
   auto second_words = words;
   second_words[3] = fixture::immediate(0, marker + 1);
   fixture::Program second_program(second_words);
   second_program.code.variants.front().entries.push_back(target);
-  StreamedUnits second_provider(std::move(jit));
-  const auto second = sharc::Core::compile(second_program.code, {}, second_provider.builder());
+  StreamedUnits second_provider(std::move(jit), provider.objects());
+  const auto second =
+      sharc::Core::compile(second_program.code, streamed_options, second_provider.builder());
   sharc::Core second_core(second_program.memory());
   fixture::install(second_core, second, initial_registers());
   const auto second_result = second_core.run(2);
-  check(!second_result.has_fault && second_result.progress == expected.progress &&
+  check(second_provider.emitted() == 2 && !second_result.has_fault &&
+            second_result.progress == expected.progress &&
             second_core.state().registers.pe[0].data[0][0] ==
                 (std::uint64_t{marker + 1} << byte_shift),
         "Independent images sharing a linker must retain their own native dispatcher");
