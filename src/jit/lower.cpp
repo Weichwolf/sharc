@@ -1413,14 +1413,11 @@ bool visa_classic_lowering(const Instruction &op) {
   if (op.type == return_branch_type || op.type == counted_loop_type) { return true; }
   const auto term = branch_condition(op);
   constexpr unsigned int condition_without_complement = 15;
-  constexpr unsigned int equal_condition = 0;
   constexpr unsigned int last_comparison = 2;
   constexpr std::uint64_t word_parcels = full_instruction_bits / short_instruction_bits;
-  constexpr unsigned int full_width_tail = 4;
-  const auto minimum = term == equal_condition ? word_parcels : full_width_tail * word_parcels;
   const auto displacement = op.word & maximum_pc;
   const bool forward_comparison = (term & condition_without_complement) <= last_comparison &&
-                                  displacement >= minimum && displacement <= maximum_pc / 2;
+                                  displacement >= word_parcels && displacement <= maximum_pc / 2;
   return (op.type == conditional_loop_type && (flag_condition(term) || forward_comparison)) ||
          (op.type == direct_branch_type && !loop_abort(op)) ||
          (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op))) ||
