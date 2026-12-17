@@ -360,6 +360,7 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
   digest.text(Core::compiler_identity());
   digest.number(static_cast<std::uint8_t>(options.mode));
   digest.number(static_cast<std::uint8_t>(options.memory_mode));
+  digest.number(static_cast<std::uint64_t>(options.owner_io_boundaries));
   digest.number(static_cast<std::uint64_t>(options.mode1_context.has_value()));
   digest.number(options.mode1_context.value_or(0));
   const auto contexts = mode1_contexts(options);

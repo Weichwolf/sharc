@@ -208,6 +208,7 @@ enum ControlSlot : std::uint8_t {
   timer_count_written,
   io_instruction_pc,
   io_instruction_clock,
+  stop_before_owner_io,
   control_count
 };
 enum class NativeExit : std::uint8_t {
@@ -242,7 +243,8 @@ enum class NativeExit : std::uint8_t {
   mode_transition,
   unsupported_mode_write,
   unsupported_lirptl_write,
-  unsupported_status_stack
+  unsupported_status_stack,
+  owner_io
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

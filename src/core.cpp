@@ -900,7 +900,7 @@ struct Core::Impl {
     return static_cast<std::size_t>(unit - units.begin());
   }
 
-  RunResult execute(std::uint64_t instructions, std::uint64_t cycles);
+  RunResult execute(std::uint64_t instructions, std::uint64_t cycles, bool stop_before_io = false);
   std::optional<RunResult> open_run(bool has_budget);
   std::optional<RunResult> native_stop(const detail::ControlWords &control, Progress progress);
   [[nodiscard]] const CodeTransition *transfer_target(bool code_changed) const;
@@ -1207,6 +1207,16 @@ RunResult Core::run_until(std::uint64_t base_cycle_deadline) {
   const auto now = impl_->state.progress.base_cycles;
   return impl_->execute(std::numeric_limits<std::uint64_t>::max(),
                         base_cycle_deadline > now ? base_cycle_deadline - now : 0);
+}
+
+RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline) {
+  if (impl_->installed && !impl_->installed->image->options.owner_io_boundaries) {
+    throw std::logic_error("SHARC native image lacks owner I/O boundaries");
+  }
+  const auto now = impl_->state.progress.base_cycles;
+  return impl_->execute(std::numeric_limits<std::uint64_t>::max(),
+                        base_cycle_deadline > now ? base_cycle_deadline - now : 0,
+                        true);
 }
 
 bool Core::Impl::quiet_execution() const {
@@ -1825,6 +1835,11 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
   }
   const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
   switch (reason) {
+    case detail::NativeExit::owner_io: {
+      auto result = yield(progress);
+      result.before_owner_io = true;
+      return result;
+    }
     case detail::NativeExit::bound:
     case detail::NativeExit::cache_flush:
     case detail::NativeExit::mode_transition:
@@ -1913,7 +1928,8 @@ bool Core::Impl::observe_timer(const detail::ControlWords &control,
   return expired && latch_timer_expiry();
 }
 
-RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) {
+RunResult
+Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles, bool stop_before_io) {
   idle_owner();
   if (const auto blocked = open_run(instructions != 0 && cycles != 0)) { return *blocked; }
   const auto &image = *installed->image;
@@ -1938,6 +1954,7 @@ RunResult Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles) 
     const bool single_step = needs_instruction_boundary();
     control[detail::instruction_budget] = single_step ? 1 : instructions - progress.instructions;
     control[detail::cycle_budget] = cycle_budget;
+    control[detail::stop_before_owner_io] = static_cast<std::uint64_t>(stop_before_io);
     state.execution = ExecutionState::running;
     const auto previous_count = registers.tcount;
     const auto previous_period = registers.tperiod;

@@ -145,6 +145,16 @@ unconditional register computation at one nominal cycle per instruction. It
 stops at memory, control flow, pending owner-visible pipeline effects and
 tracked loop, interrupt, cache and timer boundaries. Consumers use their own
 clock and peer deadlines to decide how much of this prefix to execute.
+
+Images prepared with `owner_io_boundaries` support `run_until_before_io`.
+The grant stops before a packet that would invoke a synchronous data
+callback. The native code checks all selected lanes of that packet before
+any of its memory actions. The owner can then publish preceding events
+and resume the same packet with a regular grant. Direct accesses within
+earlier packets retain the permissions and ordering of the installed
+image. A consumer that speculates across writable direct views still
+owns their recovery.
+
 Complete normal-word PM/DM views support separate lent read/write reservations,
 optional mirrored tails, explicit Direct preparation and a
 terminal host-fault adapter; see [memory.md](memory.md). Cross-unit flag recipes,

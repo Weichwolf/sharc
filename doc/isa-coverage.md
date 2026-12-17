@@ -1310,6 +1310,12 @@ events and pending architectural changes constrain the grant. Installed
 fixtures compare exact retirement, registers and resumption after split
 bounds in Strict and FastFP32 and exercise timer expiry inside a grant.
 
+An image can also opt into a native stop before synchronous owner I/O.
+Installed fixtures verify a direct native load followed by a timed write,
+repeated refusal to advance the untouched packet, selected SIMD lanes and
+parallel PM I/O with a native DM store. A regular grant then observes the
+same issue clock and ordered effects in Strict and FastFP32.
+
 ## S2 independent expectations (complete milestone, numerical gaps retained)
 
 `test/support/reference.py` supplies a separate exact integer/rational numeric

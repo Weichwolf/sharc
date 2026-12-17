@@ -680,15 +680,33 @@ void native_reads_with_owner_writes(sharc::ExecutionMode mode) {
       [&] { static_cast<void>(fixture::compile(program.code.code, mode)); },
       "A write callback on a protected layout was accepted");
   layout.ordinary_regions = true;
-  const auto image = fixture::compile(program.code.code, mode);
+  const auto normal = fixture::compile(program.code.code, mode);
+  const auto image = sharc::Core::compile(
+      program.code.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
   NativeReadStorage owner{.bytes = program.ram, .issue = std::nullopt};
   auto memory = program.memory();
   memory.io = {.owner = &owner, .write = NativeReadStorage::write};
   sharc::Core core(memory, mode);
   owner.core = &core;
+  fixture::install(core, normal, initial());
+  const auto without_boundaries = core.state();
+  fixture::throws<std::logic_error>(
+      [&] { static_cast<void>(core.run_until_before_io(4)); },
+      "An ordinary image accepted a grant with an unprepared owner boundary");
+  check(core.state() == without_boundaries && owner.writes == 0,
+        "The refused grant modified guest state");
   fixture::install(core, image, initial());
   const auto start = core.save();
-  check(fixture::completed(core.run_until(4), 4, 4) && owner.writes == 1 && owner.issue == store &&
+  const auto cut = core.run_until_before_io(4);
+  check(!cut.has_fault && cut.before_owner_io && cut.execution == sharc::ExecutionState::yielded &&
+            cut.progress == sharc::Progress{.instructions = 2, .base_cycles = 2} &&
+            core.registers().pc == store.pc && owner.writes == 0 && program.ram == initial_ram,
+        "Native prefix executed an owner write or stopped at the wrong instruction");
+  const auto stopped = core.state();
+  const auto repeat = core.run_until_before_io(4);
+  check(repeat.before_owner_io && repeat.progress == sharc::Progress{} && stopped == core.state(),
+        "Retrying the owner cut changed guest state");
+  check(fixture::completed(core.run_until(4), 2, 2) && owner.writes == 1 && owner.issue == store &&
             core.registers().pe[0].data[0][1] == expected,
         "A native read missed the owner write or used an incorrect issue clock");
   core.restore(start);
@@ -953,9 +971,10 @@ void predicated_store_io(sharc::ExecutionMode mode,
   Program program(words);
   auto &target = program.code.code.variants.front().layout.regions.back();
   target.first = (mask & 1) != 0 ? ram_address : ram_address + 1;
-  target.count = static_cast<std::uint64_t>(std::popcount(mask));
+  target.count = mask == 0 ? 1U : static_cast<std::uint64_t>(std::popcount(mask));
   target.initialized = false;
-  const auto native = fixture::compile(program.code.code, mode);
+  const auto native = sharc::Core::compile(
+      program.code.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
   Peripheral device{.fault_on = mask == both ? 2U : 0U};
   auto memory = program.code.memory();
   memory.io = device.binding();
@@ -978,7 +997,13 @@ void predicated_store_io(sharc::ExecutionMode mode,
     pe.data[0][4] = (payload[lane] << word_shift) | 1;
   }
   fixture::install(core, native, before);
-  const auto result = core.run(1);
+  const auto prefix = core.run_until_before_io(1);
+  if (mask != 0) {
+    check(prefix.before_owner_io && !prefix.has_fault && prefix.progress == sharc::Progress{} &&
+              core.registers() == before && device.calls == 0,
+          "The selected I/O lane changed state before the native owner boundary");
+  }
+  const auto result = mask == 0 ? prefix : core.run(1);
   auto expected = before;
   if (mask != both) {
     if (mask != 0) {
@@ -996,7 +1021,8 @@ void predicated_store_io(sharc::ExecutionMode mode,
               result.fault.detail.contains(std::to_string(ram_address + 1)) && device.words[1] == 0,
           "predicated implicit refusal lost its instruction or earlier store");
   }
-  check(core.registers() == expected && device.calls == target.count,
+  check(core.registers() == expected &&
+            device.calls == static_cast<unsigned int>(std::popcount(mask)),
         "predicated store changed masked state or communicated a masked lane");
   unsigned call{};
   for (unsigned lane = 0; lane < payload.size(); ++lane) {
@@ -1277,6 +1303,38 @@ void short_px_third_callback_refusal(sharc::ExecutionMode mode, bool write) {
 
 constexpr std::uint64_t fixed_parallel_add = 0x34c89a001401;
 constexpr std::uint64_t floating_parallel_add = 0x34c89a081401;
+
+void parallel_owner_boundary(sharc::ExecutionMode mode) {
+  constexpr std::array words{fixed_parallel_add, fixture::immediate(1, 9)};
+  ParallelProgram program(words, ram_address, 2);
+  program.code.code.variants[0].layout.regions.back().initialized = false;
+  const auto native = sharc::Core::compile(
+      program.code.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
+  std::array<std::byte, 2 * word_bytes> backing{};
+  const auto initial_backing = backing;
+  Peripheral peripheral{.words = {13, 14}};
+  auto memory = program.code.memory(ram_id, backing);
+  memory.io = peripheral.binding();
+  sharc::Core core(memory, mode);
+  peripheral.core = &core;
+  auto before = initial();
+  before.mode1 = simd_bit;
+  before.dag[0][2].index = ram_address;
+  before.dag[0][10].index = ram_address;
+  before.dag[0][3].modifier = 2;
+  before.dag[0][11].modifier = 2;
+  before.pe[0].data[0][4] = std::uint64_t{11} << word_shift;
+  before.pe[1].data[0][4] = std::uint64_t{12} << word_shift;
+  fixture::install(core, native, before);
+  const auto cut = core.run_until_before_io(2);
+  check(cut.before_owner_io && !cut.has_fault && cut.progress == sharc::Progress{} &&
+            peripheral.calls == 0 && backing == initial_backing && core.registers() == before,
+        "An owner PM read let a parallel native DM store run ahead of its instruction");
+  const auto result = core.run(1);
+  check(fixture::completed(result, 1, 1) && !result.before_owner_io && peripheral.calls == 2 &&
+            backing[0] == std::byte{11} && backing[word_bytes] == std::byte{12},
+        "An admitted parallel packet lost its ordered native stores or owner reads");
+}
 
 void parallel_io(sharc::ExecutionMode mode, std::uint64_t packet) {
   // DM stores R4, PM loads R4, and the ALU also writes R4.
@@ -1989,7 +2047,10 @@ int main() {
     }
     extended_io();
     runtime_io();
-    for (const auto mode : fixture::numeric_modes) { native_reads_with_owner_writes(mode); }
+    for (const auto mode : fixture::numeric_modes) {
+      native_reads_with_owner_writes(mode);
+      parallel_owner_boundary(mode);
+    }
     for (const auto mode : fixture::numeric_modes) { io_after_native_prefix(mode); }
     delayed_io();
     parallel_io(sharc::ExecutionMode::strict, fixed_parallel_add);
