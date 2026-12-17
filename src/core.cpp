@@ -106,6 +106,26 @@ std::uint64_t instruction_key(std::uint32_t variant, std::uint32_t address) {
   return (std::uint64_t{variant} << std::numeric_limits<std::uint32_t>::digits) | address;
 }
 
+struct FixedPointBranch {
+  std::uint64_t address;
+  unsigned int cycles;
+  InstructionSet set;
+};
+
+std::vector<FixedPointBranch> fixed_point_branches(std::span<const detail::Instruction> decoded) {
+  std::vector<FixedPointBranch> out;
+  for (const auto &instruction : decoded) {
+    const auto cycles = detail::fixed_point_branch_cycles(instruction);
+    if (cycles != 0) {
+      out.push_back({.address = instruction_key(instruction.variant, instruction.address),
+                     .cycles = cycles,
+                     .set = instruction.instruction_set});
+    }
+  }
+  std::ranges::sort(out, {}, &FixedPointBranch::address);
+  return out;
+}
+
 struct RegisterStep {
   std::uint64_t address;
   std::uint32_t prefix{1};
@@ -148,6 +168,7 @@ struct NativeImage::Impl {
   std::vector<FaultAccess> accesses;
   std::vector<AbsoluteDataAccess> absolute_data;
   std::vector<RegisterStep> register_steps;
+  std::vector<FixedPointBranch> fixed_point_branches;
   std::map<std::uint64_t, unsigned> compressed_widths;
 };
 
@@ -923,6 +944,7 @@ struct Core::Impl {
   [[nodiscard]] bool timer_interrupt_latched() const noexcept;
   [[nodiscard]] bool timer_interrupt_on_return(bool expired) const noexcept;
   [[nodiscard]] bool needs_instruction_boundary() const noexcept;
+  [[nodiscard]] bool quiet_execution() const;
   [[nodiscard]] bool latch_timer_expiry() noexcept;
   [[nodiscard]] bool clock_timer(std::uint64_t edges) noexcept;
   [[nodiscard]] bool observe_timer(const detail::ControlWords &control,
@@ -1020,6 +1042,7 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   validate_fault_map(*bound->image, bound->text_ranges, bound->sites, decoded);
   bound->absolute_data = absolute_dm_operands(decoded);
   bound->register_steps = register_steps(decoded);
+  bound->fixed_point_branches = fixed_point_branches(decoded);
   for (const auto &op : decoded) {
     if (op.instruction_set == InstructionSet::visa && op.bits < detail::full_instruction_bits) {
       bound->compressed_widths.emplace(instruction_key(op.variant, op.address),
@@ -1186,20 +1209,22 @@ RunResult Core::run_until(std::uint64_t base_cycle_deadline) {
                         base_cycle_deadline > now ? base_cycle_deadline - now : 0);
 }
 
+bool Core::Impl::quiet_execution() const {
+  if (!installed || state.has_fault || state.execution != ExecutionState::stopped ||
+      owner_events != 0 || transfer || delayed_target != 0 || loops.active() ||
+      state.registers.loop_address_depth != 0 || has_stack_pointer_history() ||
+      needs_instruction_boundary() || !entry_allowed() || !prepared_unit()) {
+    return false;
+  }
+  const auto cycle = state.progress.base_cycles;
+  return cycle >= flag_effect.deadline && cycle >= interrupt_latch_effect.deadline &&
+         cycle >= interrupt_mask_effect.deadline && cycle >= interrupt_mode_effect.deadline &&
+         cycle >= lirptl_mask_effect && cycle >= mode_mask_effect.latest.deadline;
+}
+
 std::uint64_t Core::foreground_prefix() const {
   const auto &self = *impl_;
-  if (!self.installed || self.state.has_fault || self.state.execution != ExecutionState::stopped ||
-      self.owner_events != 0 || self.transfer || self.delayed_target != 0 || self.loops.active() ||
-      self.state.registers.loop_address_depth != 0 || self.has_stack_pointer_history() ||
-      self.needs_instruction_boundary() || !self.entry_allowed() || !self.prepared_unit()) {
-    return 0;
-  }
-  const auto cycle = self.state.progress.base_cycles;
-  if (cycle < self.flag_effect.deadline || cycle < self.interrupt_latch_effect.deadline ||
-      cycle < self.interrupt_mask_effect.deadline || cycle < self.interrupt_mode_effect.deadline ||
-      cycle < self.lirptl_mask_effect || cycle < self.mode_mask_effect.latest.deadline) {
-    return 0;
-  }
+  if (!self.quiet_execution()) { return 0; }
   const auto &steps = self.installed->register_steps;
   const auto key = instruction_key(self.variant, self.state.registers.pc);
   const auto found = std::ranges::partition_point(
@@ -1207,6 +1232,20 @@ std::uint64_t Core::foreground_prefix() const {
   return found != steps.end() && found->address == key && found->set == self.state.instruction_set
              ? found->prefix
              : 0;
+}
+
+unsigned int Core::fixed_point_branch_cycles() const {
+  const auto &self = *impl_;
+  if (!self.quiet_execution() || !self.continuing() || !self.interrupt_frames.empty()) { return 0; }
+  const auto key = instruction_key(self.variant, self.state.registers.pc);
+  const auto &branches = self.installed->fixed_point_branches;
+  const auto entry = std::ranges::partition_point(
+      branches, [key](const FixedPointBranch &branch) { return branch.address < key; });
+  if (entry == branches.end() || entry->address != key ||
+      entry->set != self.state.instruction_set) {
+    return 0;
+  }
+  return entry->cycles;
 }
 
 std::optional<IoInstruction> Core::current_io_instruction() const noexcept {

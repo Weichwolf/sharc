@@ -8319,7 +8319,11 @@ void Lowering::complete_loop(Values values, const Instruction &op) {
     taken = builder_.CreateAnd(taken, builder_.CreateExtractElement(lanes, builder_.getInt32(1)));
   }
   values[hazard_value] = builder_.getIntN(hazard_bits, 0);
-  auto *remaining = builder_.CreateSub(values[loop_remaining_value], builder_.getInt64(1));
+  // A plain unconditional self-branch has no per-turn architectural writes.
+  const bool fixed_point = fixed_point_branch_cycles(op) != 0;
+  auto *remaining = fixed_point
+                        ? builder_.getInt64(0)
+                        : builder_.CreateSub(values[loop_remaining_value], builder_.getInt64(1));
   values[loop_remaining_value] = remaining;
   auto *account = llvm::BasicBlock::Create(module_.getContext(), "grant.account", function_);
   auto *again = builder_.CreateAnd(taken, builder_.CreateICmpNE(remaining, builder_.getInt64(0)));
@@ -9471,6 +9475,15 @@ encode_module(llvm::Module &module, llvm::DIBuilder &debug, std::string_view ide
   return bytes;
 }
 } // namespace
+
+unsigned int fixed_point_branch_cycles(const Instruction &op) {
+  if (op.type != direct_branch_type || call_branch_instruction(op) || loop_abort(op) ||
+      delayed(op) || (op.word & clear_interrupt_branch) != 0 ||
+      branch_condition(op) != true_condition || branch_target(op) != op.address) {
+    return 0;
+  }
+  return 1 + branch_penalty;
+}
 
 bool foreground_register_op(const Instruction &op) {
   constexpr auto compact_nop = std::uint64_t{1} << 32;

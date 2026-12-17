@@ -717,6 +717,87 @@ void streamed_units() {
         "Independent images sharing a linker must retain their own native dispatcher");
 }
 
+constexpr auto repeat_entry = fixture::code_address;
+constexpr std::uint64_t jump = 0x063e00000000;
+constexpr std::uint64_t relative_jump = 0x073e00000000;
+constexpr unsigned int branch_clocks = 4;
+
+fixture::Program self_branch_program(sharc::InstructionSet set) {
+  if (set == sharc::InstructionSet::isa) {
+    return fixture::Program(std::array{jump | repeat_entry});
+  }
+  fixture::Program input(std::array{std::uint64_t{0}});
+  input.code.variants.front().entries = {repeat_entry + 0x40};
+  sharc::CodeSpan span;
+  fixture::append(span, relative_jump);
+  fixture::add_visa_code(input, repeat_entry + 0x40, span.parcels);
+  return input;
+}
+
+void self_branch_grants(sharc::InstructionSet set, sharc::ExecutionMode mode) {
+  auto input = self_branch_program(set);
+  const auto pc = input.code.variants.front().entries.front();
+  const auto image = fixture::compile(input.code, mode);
+  sharc::Core core(input.memory(), mode);
+  core.reset(pc, set);
+  auto registers = core.registers();
+  constexpr std::uint32_t retained_register_word = 0xabcd0123;
+  registers.pe[0].data[0][1] = retained_register_word;
+  fixture::install(core, image, registers);
+  fixture::check(core.fixed_point_branch_cycles() == 0, "An unobserved branch must not grant time");
+  fixture::check(fixture::completed(core.run(1), 1, branch_clocks) &&
+                     core.fixed_point_branch_cycles() == branch_clocks,
+                 "The stopped repeat does not expose its exact branch period");
+  const auto initial = core.save();
+  core.request_yield();
+  fixture::check(core.fixed_point_branch_cycles() == 0,
+                 "Pending owner work must suppress the certified branch window");
+  core.restore(initial);
+  constexpr std::uint64_t maximum_grant = 28;
+  for (std::uint64_t clocks = 1; clocks <= maximum_grant; ++clocks) {
+    const auto branches = (clocks + branch_clocks - 1) / branch_clocks;
+    core.restore(initial);
+    for (std::uint64_t branch = 0; branch < branches; ++branch) {
+      fixture::check(fixture::completed(core.run(1), 1, branch_clocks),
+                     "Self-branch clock changed");
+    }
+    const auto stepped = core.state();
+    core.restore(initial);
+    const auto result = core.run_until(clocks + branch_clocks);
+    fixture::check(fixture::completed(result, branches, branches * branch_clocks) &&
+                       core.state() == stepped && core.state().registers.pc == pc,
+                   "Idle grant changed its exact bound, register state or continuation");
+    fixture::check(fixture::completed(core.run(1), 1, branch_clocks) &&
+                       core.state().registers.pc == pc,
+                   "Idle grant lost its precise continuation");
+  }
+}
+
+void self_branch_timer_boundary() {
+  constexpr unsigned timer_enable = 1U << 5;
+  constexpr std::uint8_t timer_high = 4;
+  constexpr auto set = sharc::InstructionSet::isa;
+  auto input = self_branch_program(set);
+  const auto image = sharc::Core::compile(input.code);
+  sharc::Core core(input.memory());
+  core.reset(repeat_entry, set);
+  auto registers = core.registers();
+  registers.mode2 = timer_enable;
+  registers.tcount = branch_clocks + 1;
+  constexpr std::uint32_t reload_period = 100;
+  registers.tperiod = reload_period;
+  fixture::install(core, image, registers);
+  check(fixture::completed(core.run(1), 1, branch_clocks) && core.timer_expiry_in() == 1 &&
+            core.fixed_point_branch_cycles() == 0,
+        "An enabled timer must prevent a quiet branch window");
+  constexpr unsigned long_grant = 128;
+  const auto result = core.run_until(long_grant);
+  check(fixture::completed(result, 1, branch_clocks) &&
+            result.execution == sharc::ExecutionState::yielded &&
+            core.interrupt_latched(timer_high) && core.registers().pc == repeat_entry,
+        "A native self-branch grant must end on the instruction that expires the timer");
+}
+
 } // namespace
 
 int main() {
@@ -726,6 +807,11 @@ int main() {
     contiguous_visa_storage();
     connected_entries();
     streamed_units();
+    for (const auto mode : fixture::numeric_modes) {
+      self_branch_grants(sharc::InstructionSet::isa, mode);
+      self_branch_grants(sharc::InstructionSet::visa, mode);
+    }
+    self_branch_timer_boundary();
     cached_call(false, sharc::ExecutionMode::strict);
     cached_call(true, sharc::ExecutionMode::strict);
     cached_call(true, sharc::ExecutionMode::fast_fp32);
