@@ -1844,6 +1844,97 @@ void visa_delayed_branches() {
   }
 }
 
+struct UstatLoop {
+  static constexpr unsigned body_words = 5;
+  static constexpr auto isa_entry = fixture::code_address;
+  static constexpr std::uint32_t visa_entry = 0x120600;
+  static constexpr unsigned simd = 1U << 21;
+  static constexpr std::uint64_t raw_unit = 1U << 8;
+
+  static std::array<std::uint64_t, body_words + 2> code(unsigned reg, unsigned units) {
+    // Programming Reference 2.4, Type 12a. UREG occupies bits 38:32.
+    constexpr std::uint64_t opcode = 0x0d0000000000;
+    constexpr unsigned source_shift = 32;
+    return {opcode | (std::uint64_t{reg} << source_shift) | (std::uint64_t{body_words} * units),
+            fixture::add(0, 0, 1),
+            0,
+            0,
+            0,
+            0,
+            0};
+  }
+};
+
+void verify_ustat_loop(fixture::Program &program,
+                       unsigned source,
+                       bool visa,
+                       sharc::ExecutionMode mode,
+                       unsigned context) {
+  const auto image =
+      sharc::Core::compile(program.code, {.mode = mode, .callbacks = {}, .mode1_context = context});
+  sharc::Core core(program.memory(), mode);
+  sharc::Registers initial;
+  initial.pc = UstatLoop::isa_entry;
+  initial.mode1 = context;
+  initial.ustat = {2, 5, 3, 4};
+  initial.pe[0].data[0][1] = UstatLoop::raw_unit;
+  initial.pe[1].data[0][1] = 2 * UstatLoop::raw_unit;
+  fixture::install(core, image, initial);
+  const auto entry = visa ? UstatLoop::visa_entry : UstatLoop::isa_entry;
+  const auto units = visa ? 3U : 1U;
+  if (visa) {
+    check(fixture::completed(core.run(1), 1, 4) && core.registers().pc == entry,
+          "USTAT loop did not reach its full-width VISA setup");
+  }
+  const auto count = initial.ustat[source];
+  const auto head = entry + units;
+  const auto end = entry + (UstatLoop::body_words * units);
+  check(fixture::completed(core.run(1), 1, 1), "USTAT loop setup did not retire");
+  const auto started = core.registers();
+  constexpr std::uint32_t counted_frame = 0xef000000;
+  check(started.ustat == initial.ustat && started.lcntr == count && started.pc == head &&
+            started.loop_address_stack[0] == (counted_frame | end) &&
+            started.loop_counter_stack[0] == count && started.pc_stack[0] == head,
+        "Type 12a did not load LCNTR and CURLCNTR from the named USTAT");
+  const auto pending = core.save();
+  const auto turns = UstatLoop::body_words * count;
+  const auto deadline = core.state().progress.base_cycles + turns;
+  check(fixture::completed(core.run_until(deadline), turns, turns),
+        "USTAT loop reached the wrong exact retirement deadline");
+  const auto &finished = core.state();
+  const auto final = finished.registers;
+  check(final.pc == end + units && final.ustat == initial.ustat && final.lcntr == count &&
+            final.loop_address_depth == 0 && final.loop_counter_depth == 0 &&
+            final.pc_stack_pointer == 0 && final.pe[0].data[0][0] == count * UstatLoop::raw_unit &&
+            final.pe[1].data[0][0] ==
+                (context == 0 ? 0U : std::uint64_t{2} * count * UstatLoop::raw_unit),
+        "USTAT loop executed the wrong turn count or processor lanes");
+  sharc::Core replay(program.memory(), mode);
+  (void)replay.install(image, fixture::Program::variant_id);
+  replay.restore(pending);
+  check(fixture::completed(replay.run(turns), turns, turns) && replay.state() == finished,
+        "USTAT loop snapshot did not retain the exact setup");
+}
+
+void ustat_counted_loops() {
+  constexpr std::array registers{0x70U, 0x71U, 0x7eU, 0x7fU};
+  for (unsigned source = 0; source < registers.size(); ++source) {
+    const auto words = UstatLoop::code(registers[source], 1);
+    fixture::Program isa(words);
+    constexpr std::uint64_t jump = 0x063e00000000ULL | UstatLoop::visa_entry;
+    fixture::Program visa(std::array{jump});
+    sharc::CodeSpan body;
+    for (const auto word : UstatLoop::code(registers[source], 3)) { fixture::append(body, word); }
+    fixture::add_visa_code(visa, UstatLoop::visa_entry, body.parcels);
+    for (const auto mode : fixture::numeric_modes) {
+      for (const auto context : {0U, UstatLoop::simd}) {
+        verify_ustat_loop(isa, source, false, mode, context);
+        verify_ustat_loop(visa, source, true, mode, context);
+      }
+    }
+  }
+}
+
 struct VisaAbortRange {
   static constexpr std::uint32_t entry = 0x1206c0;
   static constexpr std::uint32_t head = entry + 3;
@@ -6727,6 +6818,7 @@ void visa_code_alias() {
 
 void visa_counted_loop_forms() {
   visa_loop_abort();
+  ustat_counted_loops();
   visa_nested_counted_loops();
   visa_short_counted_loops();
 }

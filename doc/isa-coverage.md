@@ -71,6 +71,9 @@ two-turn Fetch1 and Decode progression from Tables 4-25 and 4-26. The
 four-instruction single-turn fixture checks the startup stall from Table 4-27.
 Both arithmetic modes check the mixed-width tail, stack expiry and stepwise
 and grouped grants.
+Classic and full-width VISA Type 12a accept USTAT1–4 as register counts.
+The five-instruction fixtures use a distinct count in each USTAT and check
+the loop stacks, exact deadlines, SISD and SIMD results, and snapshot replay.
 Full-width one-, two- and three-instruction forward VISA arithmetic DO with
 EQ, LT, LE, NE, GE or GT use the short-loop pipeline. The one-instruction
 fixtures check all six predicates. The two-instruction EQ, LT and GE fixtures
@@ -249,13 +252,15 @@ Appendix A. The target executes in the newly prepared mode. An installed
 mixed-width fixture checks the old bank in the first slot, the new bank at
 the destination and restoration from the saved final-slot boundary.
 
-LIRPTL BIT SET, CLR and TGL update the ten source masks while preserving
-latches, service pointers and reserved bits. With IRPTEN enabled, the write
-requires clear interrupt latches and service pointers in both banks. A
-request arriving during the one-clock effect interval stays latched and
-waits for recognition. Synthetic tests cover readback, exact retirement,
-snapshot replay, receipt during the interval and atomic refusal for earlier
-requests. Other LIRPTL write forms and programmable pointer latency remain open.
+LIRPTL BIT SET, CLR and TGL update the ten source masks and programmable
+latches while preserving service pointers and reserved bits. Mask-only
+writes with IRPTEN enabled require clear interrupt latches and service
+pointers in both banks. A write selecting latch bits requires IRPTEN clear
+and no active interrupt service. A request arriving during the one-clock
+mask effect interval stays latched and waits for recognition. Synthetic
+tests cover readback, exact retirement, snapshot replay, IRQ admission,
+RTI clearing, and refusal during interrupt activity. Other LIRPTL write forms
+and programmable pointer latency remain open.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode

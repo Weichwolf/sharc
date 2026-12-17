@@ -708,6 +708,62 @@ void lirptl_mask_write(sharc::ExecutionMode mode) {
   }
 }
 
+void lirptl_latch_write(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t set = 0x140d00000000 | p6_enable | p6_latch;
+  constexpr std::uint64_t clear = 0x142d00000000 | p6_latch;
+  constexpr std::uint64_t toggle = 0x144d00000000 | p6_latch;
+  constexpr std::uint64_t enable = 0x140200000000 | interrupt_enable;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint32_t unrelated = (1U << 30) | (1U << 2);
+  constexpr auto masked_latch = unrelated | p6_enable | p6_latch;
+  fixture::Program program(std::array{set, clear, toggle, enable, nop, idle});
+  program.add_span(p6.vector, std::array{rti});
+  program.code.variants.front().interrupt_vectors = {p6};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  const auto reset = [&](std::uint32_t mode1, std::uint32_t lirptl) {
+    core.reset(base);
+    auto registers = core.registers();
+    registers.mode1 = mode1;
+    registers.lirptl = lirptl;
+    core.set_registers(registers);
+  };
+  reset(0, unrelated);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().lirptl == masked_latch &&
+            core.interrupt_latched(p6.source) && !core.interrupt_ready(p6),
+        "BIT SET did not latch the programmable interrupt while globally masked");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().lirptl == (unrelated | p6_enable) &&
+            !core.interrupt_latched(p6.source),
+        "BIT CLR on a programmable latch changed its mask or another source");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().lirptl == masked_latch &&
+            core.interrupt_latched(p6.source) && !core.interrupt_ready(p6),
+        "BIT TGL did not restore the masked programmable latch");
+  check(fixture::completed(core.run(1), 1, 1) && !core.interrupt_ready(p6) &&
+            fixture::completed(core.run(1), 1, 2) && core.interrupt_ready(p6),
+        "Guest unmask did not admit the pending programmable interrupt after Decode");
+  const auto unmasked = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run(4), 4, 5) && core.state() == unmasked &&
+            core.interrupt_ready(p6),
+        "Restoring a masked programmable latch changed its later admission");
+  core.interrupt(p6);
+  check(fixture::completed(core.run(1), 1, 4) &&
+            (core.registers().lirptl == (unrelated | p6_enable)),
+        "RTI did not clear only the serviced programmable latch and pointer");
+  for (const auto globally_enabled : {true, false}) {
+    reset(globally_enabled ? interrupt_enable : 0,
+          globally_enabled ? unrelated : unrelated | p6_active);
+    const auto before = core.registers();
+    const auto result = core.run(1);
+    check(result.has_fault && result.fault.instruction == set &&
+              result.progress == sharc::Progress{} && core.registers() == before,
+          "Unsupported programmable latch mutation changed architectural state");
+  }
+}
+
 void irq_mask_write(sharc::ExecutionMode mode) {
   constexpr unsigned imask = 0x7b;
   constexpr std::uint32_t reserved = 1U << 7;
@@ -1663,6 +1719,7 @@ int main() {
       irq_control_bits(mode);
       irq_mask_write(mode);
       lirptl_mask_write(mode);
+      lirptl_latch_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);
       irq_in_counted_loop(mode);
