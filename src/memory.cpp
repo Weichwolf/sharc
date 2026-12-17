@@ -167,6 +167,14 @@ void validate_memory_layout(const CodeVariant &variant, std::string_view identit
       refuse(
           FaultReason::invalid_image, identity, variant.id, a.first, "unknown memory view or bus");
     }
+    if (a.write_via_io && (!variant.layout.ordinary_regions || !a.initialized || !a.writable ||
+                           is_instruction_view(a.view) || a.count == 0)) {
+      refuse(FaultReason::invalid_image,
+             identity,
+             variant.id,
+             a.first,
+             "write callback requires an ordinary initialized writable data view");
+    }
     if (a.count > address_count - a.first) {
       refuse(FaultReason::invalid_image,
              identity,
@@ -228,7 +236,7 @@ direct_memory(const PreparedImage &image, std::uint32_t variant_id, const Memory
              "direct storage is missing, truncated or has an invalid stride");
     }
     result[i] = region->bytes.data() + static_cast<std::size_t>(layout.byte_offset);
-    result[count + i] = result[i];
+    if (!layout.write_via_io) { result[count + i] = result[i]; }
     const auto space = static_cast<std::size_t>(layout.space);
     if (layout.view == MemoryView::normal_word && layout.byte_stride == normal_bytes &&
         !memory.views().read[space].data.empty()) {

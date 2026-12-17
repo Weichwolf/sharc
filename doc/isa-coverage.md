@@ -293,6 +293,10 @@ store/load visibility, paired wrapping, rebinding and snapshot replay, Exact
 checked denials and actual Direct write-view faults in both numerical modes.
 Both memory modes use volatile word operations to preserve physical aliases.
 Other formats and macOS ARM64 remain unqualified.
+Ordinary initialized views may keep native reads and route writes through the
+synchronous owner callback. Installed fixtures cover visibility of callback
+writes to subsequent native loads, the write issue clock, and a refused write
+with an unchanged backing and exact retired prefix in both numerical modes.
 Streamed native preparation accepts consumer-provided objects at the export
 boundary before emitting their IR. The installed split-image fixture checks
 cold preparation, each possible single hit, a fully reused image and an input

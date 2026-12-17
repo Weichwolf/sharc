@@ -38,6 +38,9 @@ struct RegionLayout {
   bool readable{true};
   bool writable{true};
   bool initialized{};
+  // In an ordinary initialized view only reads access this backing directly.
+  // The synchronous write callback must update the backing before returning.
+  bool write_via_io{};
 };
 
 // Overlapping physical bytes use one storage id; express logical aliases in layouts.

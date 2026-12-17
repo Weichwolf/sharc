@@ -639,6 +639,70 @@ struct Peripheral {
   }
 };
 
+struct NativeReadStorage {
+  std::span<std::byte> bytes;
+  const sharc::Core *core{};
+  std::optional<sharc::IoInstruction> issue;
+  unsigned int writes{};
+  bool reject{};
+
+  static bool write(void *owner,
+                    sharc::MemorySpace space,
+                    sharc::MemoryView view,
+                    std::uint32_t address,
+                    const std::uint64_t value) noexcept {
+    auto &storage = *static_cast<NativeReadStorage *>(owner);
+    ++storage.writes;
+    storage.issue = storage.core->current_io_instruction();
+    if (storage.reject || space != sharc::MemorySpace::data ||
+        view != sharc::MemoryView::normal_word || address != ram_address) {
+      return false;
+    }
+    constexpr unsigned int byte_bits = std::numeric_limits<std::uint8_t>::digits;
+    for (unsigned int index = 0; index < sizeof(std::uint32_t); ++index) {
+      storage.bytes[index] = static_cast<std::byte>(value >> (index * byte_bits));
+    }
+    return true;
+  }
+};
+
+void native_reads_with_owner_writes(sharc::ExecutionMode mode) {
+  constexpr auto base = fixture::code_address;
+  constexpr std::uint32_t marker = 0xff123456;
+  constexpr auto load_r1 = load_r0 | (std::uint64_t{1} << 32);
+  constexpr std::uint64_t expected = std::uint64_t{marker} << word_shift;
+  constexpr sharc::IoInstruction store{
+      .base_cycle = 2, .pc = base + 2, .variant = fixture::Program::variant_id};
+  Program program(std::array{load_r0, fixture::immediate(0, marker), store_r0, load_r1});
+  auto &layout = program.code.code.variants.front().layout;
+  layout.regions.back().write_via_io = true;
+  fixture::throws<sharc::PreparationError>(
+      [&] { static_cast<void>(fixture::compile(program.code.code, mode)); },
+      "A write callback on a protected layout was accepted");
+  layout.ordinary_regions = true;
+  const auto image = fixture::compile(program.code.code, mode);
+  NativeReadStorage owner{.bytes = program.ram, .issue = std::nullopt};
+  auto memory = program.memory();
+  memory.io = {.owner = &owner, .write = NativeReadStorage::write};
+  sharc::Core core(memory, mode);
+  owner.core = &core;
+  fixture::install(core, image, initial());
+  const auto start = core.save();
+  check(fixture::completed(core.run_until(4), 4, 4) && owner.writes == 1 && owner.issue == store &&
+            core.registers().pe[0].data[0][1] == expected,
+        "A native read missed the owner write or used an incorrect issue clock");
+  core.restore(start);
+  program.ram = initial_ram;
+  owner.reject = true;
+  const auto result = core.run_until(4);
+  constexpr sharc::Progress prefix{.instructions = 2, .base_cycles = 2};
+  check(result.has_fault && result.fault.reason == sharc::FaultReason::access_fault &&
+            result.fault.address == store.pc && result.progress == prefix &&
+            program.ram == initial_ram && owner.writes == 2 && owner.issue == store &&
+            !core.current_io_instruction(),
+        "A refused write changed native backing or lost its retired prefix");
+}
+
 void extended_io() {
   const std::array words{load_r0, store_r0 | 1};
   Program program(words);
@@ -1925,6 +1989,7 @@ int main() {
     }
     extended_io();
     runtime_io();
+    for (const auto mode : fixture::numeric_modes) { native_reads_with_owner_writes(mode); }
     for (const auto mode : fixture::numeric_modes) { io_after_native_prefix(mode); }
     delayed_io();
     parallel_io(sharc::ExecutionMode::strict, fixed_parallel_add);
