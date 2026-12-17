@@ -26,6 +26,81 @@ constexpr std::uint64_t idle = 0x008000000000;
 constexpr std::uint32_t stack_empty = 1U << 22;
 constexpr std::uint32_t stack_full = 1U << 21;
 
+void declared_owner_boundary(sharc::ExecutionMode mode) {
+  constexpr auto entry = fixture::code_address;
+  constexpr std::uint64_t add = fixture::add(0, 0, 1);
+  constexpr std::uint64_t do_four = 0x0c0004000004;
+  constexpr std::array words{do_four, add, add, add, add, std::uint64_t{0}};
+  constexpr auto cut = entry + 3;
+  constexpr std::uint64_t deadline = 64;
+  constexpr unsigned shift = 8;
+  fixture::Program program(words);
+  program.code.variants.front().owner_boundaries = {cut};
+  const auto image = sharc::Core::compile(
+      program.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
+  sharc::Core core(program.memory(), mode);
+  auto registers = core.registers();
+  registers.pc = entry;
+  registers.pe[0].data[0][1] = 1U << shift;
+  fixture::install(core, image, registers);
+  const auto first = core.run_until_before_io(deadline);
+  check(first.before_owner_io && !first.has_fault && first.progress.instructions == 3 &&
+            core.registers().pc == cut && core.registers().pe[0].data[0][0] == (2U << shift),
+        "A native hardware-loop grant crossed its declared owner boundary");
+  const auto saved = core.save();
+  check(fixture::completed(core.run(1), 1, 1), "A regular grant did not resume the owner PC");
+  const auto second = core.run_until_before_io(deadline);
+  check(second.before_owner_io && !second.has_fault && second.progress.instructions == 3 &&
+            core.registers().pc == cut && core.registers().pe[0].data[0][0] == (6U << shift),
+        "The native loop did not stop at the declared owner PC on its next turn");
+  const auto repeated = core.state();
+  core.restore(saved);
+  check(fixture::completed(core.run(4), 4, 4) && core.registers() == repeated.registers,
+        "The owner cut was not replayable through the same prepared loop");
+  check(fixture::completed(core.run(10), 10, 10) && core.registers().pc == entry + 5 &&
+            core.registers().pe[0].data[0][0] == (16U << shift),
+        "Ordinary grants did not preserve the complete guest loop");
+}
+
+void visa_owner_boundary(sharc::ExecutionMode mode) {
+  constexpr std::uint32_t entry = 0x120d00;
+  constexpr std::uint64_t deadline = 8;
+  constexpr std::uint16_t compact_nop = 0x0001;
+  constexpr std::uint16_t immediate_r1 = 0x0f81;
+  constexpr std::uint16_t marker = 0x0234;
+  const std::array parcels{compact_nop, immediate_r1, marker, compact_nop};
+  fixture::Program program(std::array{std::uint64_t{0}});
+  fixture::add_visa_code(program, entry, parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries = {entry};
+  variant.owner_boundaries = {entry + 1, entry + 3};
+  const sharc::CompileOptions options{.mode = mode, .callbacks = {}, .owner_io_boundaries = true};
+  const auto image = sharc::Core::compile(program.code, options);
+  sharc::Core core(program.memory(), mode);
+  core.reset(entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  check(core.foreground_prefix() == 1, "The foreground grant crossed its next VISA owner cut");
+  const auto first = core.run_until_before_io(deadline);
+  check(first.before_owner_io && fixture::completed(first, 1, 1) &&
+            core.registers().pc == entry + 1 && core.registers().pe[0].data[0][1] == 0,
+        "The VISA grant executed the 32-bit instruction it stopped before");
+  constexpr unsigned scale = 8;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == entry + 3 &&
+            core.registers().pe[0].data[0][1] == std::uint64_t{marker} << scale,
+        "The ordinary continuation lost the two VISA parcels or immediate value");
+  const auto second = core.run_until_before_io(deadline);
+  check(second.before_owner_io && second.progress == sharc::Progress{} && !second.has_fault &&
+            core.registers().pc == entry + 3,
+        "The second VISA owner cut retired a compact instruction");
+  fixture::throws<sharc::PreparationError>(
+      [&] { static_cast<void>(sharc::Core::lower(program.code)); },
+      "An image could carry owner cuts while omitting owner grant lowering");
+  variant.owner_boundaries = {entry + 2};
+  fixture::throws<sharc::PreparationError>(
+      [&] { static_cast<void>(sharc::Core::lower(program.code, options)); },
+      "A VISA data parcel was accepted as an owner instruction boundary");
+}
+
 void branch_boundaries() {
   // R0 accumulates three increments; R1 counts down; NE returns to the ADD.
   constexpr std::uint64_t decrement_r1 = 0x013e0002a110;
@@ -6823,10 +6898,18 @@ void visa_counted_loop_forms() {
   visa_short_counted_loops();
 }
 
+void owner_boundary_forms() {
+  for (const auto mode : fixture::numeric_modes) {
+    declared_owner_boundary(mode);
+    visa_owner_boundary(mode);
+  }
+}
+
 } // namespace
 
 int main() {
   return fixture::run_test([] {
+    owner_boundary_forms();
     branch_boundaries();
     missing_target();
     pending_handoff();

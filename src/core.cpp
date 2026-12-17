@@ -133,17 +133,24 @@ struct RegisterStep {
   std::uint8_t width;
 };
 
-std::vector<RegisterStep> register_steps(std::span<const detail::Instruction> decoded) {
+std::vector<RegisterStep> register_steps(std::span<const detail::Instruction> decoded,
+                                         const CodeImage &image) {
+  std::set<std::uint64_t> owner_boundaries;
+  for (const auto &variant : image.variants) {
+    for (const auto pc : variant.owner_boundaries) {
+      owner_boundaries.insert(instruction_key(variant.id, pc));
+    }
+  }
   std::vector<RegisterStep> steps;
   for (const auto &op : decoded) {
-    if (!detail::foreground_register_op(op)) { continue; }
+    const auto address = instruction_key(op.variant, op.address);
+    if (!detail::foreground_register_op(op) || owner_boundaries.contains(address)) { continue; }
     const auto width =
         op.instruction_set == InstructionSet::isa ? 1U : op.bits / detail::short_instruction_bits;
     const auto next = op.address + width;
     if (next > detail::maximum_pc) { continue; }
-    steps.push_back({.address = instruction_key(op.variant, op.address),
-                     .set = op.instruction_set,
-                     .width = static_cast<std::uint8_t>(width)});
+    steps.push_back(
+        {.address = address, .set = op.instruction_set, .width = static_cast<std::uint8_t>(width)});
   }
   std::ranges::sort(steps, {}, &RegisterStep::address);
   std::optional<RegisterStep> following;
@@ -1063,7 +1070,7 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   const auto decoded = detail::decode(bound->image->code, image.identity());
   validate_fault_map(*bound->image, bound->text_ranges, bound->sites, decoded);
   bound->absolute_data = absolute_dm_operands(decoded);
-  bound->register_steps = register_steps(decoded);
+  bound->register_steps = register_steps(decoded, bound->image->code);
   bound->fixed_point_branches = fixed_point_branches(decoded);
   for (const auto &op : decoded) {
     if (op.instruction_set == InstructionSet::visa && op.bits < detail::full_instruction_bits) {
@@ -1245,7 +1252,8 @@ bool Core::Impl::quiet_execution() const {
   if (!installed || state.has_fault || state.execution != ExecutionState::stopped ||
       owner_events != 0 || transfer || delayed_target != 0 || loops.active() ||
       state.registers.loop_address_depth != 0 || has_stack_pointer_history() ||
-      needs_instruction_boundary() || !entry_allowed() || !prepared_unit()) {
+      needs_instruction_boundary() || !entry_allowed() || !prepared_unit() ||
+      std::ranges::contains(installed_variant()->owner_boundaries, state.registers.pc)) {
     return false;
   }
   const auto cycle = state.progress.base_cycles;

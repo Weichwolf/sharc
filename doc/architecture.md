@@ -155,6 +155,13 @@ earlier packets retain the permissions and ordering of the installed
 image. A consumer that speculates across writable direct views still
 owns their recovery.
 
+A variant can declare additional instruction boundaries in `owner_boundaries`.
+Before-owner grants return at these addresses with the pending instruction
+unchanged, including within a hardware loop. The foreground query also ends
+at the next declared boundary. Regular grants resume execution at that PC.
+Every address must begin a decoded instruction in its variant, including in
+mixed-width VISA code.
+
 Complete normal-word PM/DM views support separate lent read/write reservations,
 optional mirrored tails, explicit Direct preparation and a
 terminal host-fault adapter; see [memory.md](memory.md). Cross-unit flag recipes,

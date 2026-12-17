@@ -336,13 +336,25 @@ MemoryMoves memory_moves(const Instruction &instruction) {
   return {.transfers = {data, program}, .count = 2};
 }
 
-void validate_options(const CompileOptions &options, std::string_view identity) {
+void validate_options(const CodeImage &image,
+                      const CompileOptions &options,
+                      std::string_view identity) {
   if (options.mode != ExecutionMode::strict && options.mode != ExecutionMode::fast_fp32) {
     refuse(FaultReason::invalid_image, identity, 0, 0, "unknown numerical mode");
   }
   if (options.memory_mode != CompileOptions::MemoryMode::exact &&
       options.memory_mode != CompileOptions::MemoryMode::direct) {
     refuse(FaultReason::invalid_image, identity, 0, 0, "unknown memory mode");
+  }
+  if (!options.owner_io_boundaries) {
+    for (const auto &variant : image.variants) {
+      if (variant.owner_boundaries.empty()) { continue; }
+      refuse(FaultReason::invalid_image,
+             identity,
+             variant.id,
+             variant.owner_boundaries.front(),
+             "declared owner boundaries require owner I/O grant support");
+    }
   }
   std::set<std::string_view> roles;
   for (const auto &binding : options.callbacks) {
@@ -353,6 +365,20 @@ void validate_options(const CompileOptions &options, std::string_view identity) 
           FaultReason::invalid_image, identity, 0, 0, "invalid or duplicated I/O symbol binding");
     }
   }
+}
+
+namespace {
+
+void digest_owner_boundaries(Digest &digest, const CodeImage &image) {
+  for (const auto &variant : image.variants) {
+    if (variant.owner_boundaries.empty()) { continue; }
+    digest.text("owner_boundaries");
+    digest.number(variant.id);
+    digest.number(variant.owner_boundaries.size());
+    for (const auto address : variant.owner_boundaries) { digest.number(address); }
+  }
+}
+
 }
 
 std::string input_identity(const CodeImage &image, const CompileOptions &options) {
@@ -417,6 +443,7 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
     digest.number(transition.to_variants.size());
     for (const auto target : transition.to_variants) { digest.number(target); }
   }
+  digest_owner_boundaries(digest, image);
   return digest.finish();
 }
 
@@ -480,6 +507,7 @@ public:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto &code_span : code.spans) { span(code_span, code.id, ranges); }
     for (const auto address : code.entries) { entry(code.id, address); }
+    for (const auto address : code.owner_boundaries) { entry(code.id, address); }
     std::set<std::uint8_t> sources;
     for (const auto &vector : code.interrupt_vectors) {
       if (vector.source >= interrupt_source_count || !sources.insert(vector.source).second) {
