@@ -137,6 +137,7 @@ struct RunResult {
   ExecutionState execution{ExecutionState::stopped};
   bool has_fault{};
   Fault fault;
+  bool before_owner_io{};
 };
 
 struct CodeSpan {
@@ -203,6 +204,8 @@ struct CompileOptions {
   // relevant bits at each native entry or resume.
   std::optional<std::uint32_t> mode1_context = std::nullopt;
   std::optional<std::vector<std::uint32_t>> mode1_contexts = std::nullopt;
+  // Prepare for grants that may pause before an owner data access.
+  bool owner_io_boundaries{};
 };
 
 struct NativeSymbol {
@@ -319,6 +322,10 @@ public:
   [[nodiscard]] PreparationReport install(const NativeImage &image, std::uint32_t variant);
   [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
   [[nodiscard]] RunResult run_until(std::uint64_t base_cycle_deadline);
+  // Stop before an instruction that would call the memory owner. No lane
+  // of that instruction executes before the owner resumes a regular grant.
+  // Requires an installed image prepared with owner_io_boundaries.
+  [[nodiscard]] RunResult run_until_before_io(std::uint64_t base_cycle_deadline);
   // Stopped-owner foreground guarantee in nominal cycles, excluding asynchronous IRQs.
   // Only straight-line register work is certified. The owner maintains the code and
   // input bindings. State or binding changes require a new query. Zero is uncertified.

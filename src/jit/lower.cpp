@@ -1812,6 +1812,7 @@ public:
            PipelineWrites writes)
       : module_(module),
         memory_mode_(options.memory_mode),
+        owner_io_boundaries_(options.owner_io_boundaries),
         execution_mode_(options.mode),
         code_transitions_(code_transitions),
         stack_pointer_effects_(writes.pointer),
@@ -2132,6 +2133,10 @@ private:
                              const Instruction &op,
                              const MemoryMove &move,
                              const MemoryOperands &operands);
+  void guard_owner_io(const Values &values,
+                      const Instruction &op,
+                      const MemoryOperands &operands,
+                      bool partial);
   llvm::Value *direct_word(const MemoryMove &move, const MemoryWord &word, llvm::Value *payload);
   llvm::Value *memory_word(const Values &values,
                            const Instruction &op,
@@ -2469,6 +2474,7 @@ private:
 
   llvm::Module &module_;
   CompileOptions::MemoryMode memory_mode_;
+  bool owner_io_boundaries_;
   ExecutionMode execution_mode_;
   bool runtime_io_{};
   bool code_transitions_{}, code_storage_known_{};
@@ -4503,6 +4509,7 @@ void Lowering::memory_instruction(Values &values,
       guard_loop_address_write(values, op, writes_address, partial);
     }
   }
+  guard_owner_io(values, op, operands, partial);
   const auto read = memory_transfer(values, op, move, operands);
   const bool mode_load = loads_mode_from_memory(op);
   const bool flag_load = loads_flags_from_memory(op);
@@ -4549,6 +4556,8 @@ void Lowering::parallel_memory_instruction(Values &values, const Instruction &op
   const auto [data, program] = memory_moves(op).transfers;
   const auto data_operands = memory_operands(values, op, data, partial);
   const auto program_operands = memory_operands(values, op, program, partial);
+  guard_owner_io(values, op, data_operands, partial);
+  guard_owner_io(values, op, program_operands, partial);
   // A contended memory block completes the DM access before the PM access.
   const auto data_read = memory_transfer(values, op, data, data_operands);
   const auto program_read = memory_transfer(values, op, program, program_operands);
@@ -4984,6 +4993,29 @@ MemoryRead Lowering::memory_transfer(const Values &values,
   return read;
 }
 
+void Lowering::guard_owner_io(const Values &values,
+                              const Instruction &op,
+                              const MemoryOperands &operands,
+                              bool partial) {
+  if (!owner_io_boundaries_ || operands.callback == nullptr) { return; }
+  const std::array enabled{operands.first_enabled, operands.paired, operands.short_px};
+  llvm::Value *uses_owner = builder_.getFalse();
+  for (std::size_t cell = 0; cell < enabled.size(); ++cell) {
+    auto *host = operands.words[cell].host;
+    if (host == nullptr || enabled[cell] == builder_.getFalse()) { continue; }
+    auto *selected =
+        builder_.CreateSelect(enabled[cell], builder_.CreateIsNull(host), builder_.getFalse());
+    uses_owner = builder_.CreateOr(uses_owner, selected);
+  }
+  if (uses_owner == builder_.getFalse()) { return; }
+  auto *limit = builder_.CreateGEP(builder_.getInt64Ty(),
+                                   function_->getArg(unit_controls),
+                                   builder_.getInt64(stop_before_owner_io));
+  auto *stop = builder_.CreateIsNotNull(builder_.CreateLoad(builder_.getInt64Ty(), limit));
+  auto *allowed = builder_.CreateNot(builder_.CreateAnd(stop, uses_owner));
+  instruction_guard(values, op, allowed, partial, NativeExit::owner_io);
+}
+
 llvm::Value *Lowering::store_word(const Values &values,
                                   const Instruction &op,
                                   const MemoryMove &move,
@@ -5385,7 +5417,7 @@ void Lowering::instruction_guard(const Values &values,
     auto *completed = builder_.CreateSub(values[credit_value], builder_.getInt64(pending));
     credit(prefix, completed, builder_.CreateAdd(completed, values[extra_cycles_value]), false);
   }
-  if (reason != NativeExit::unsupported_stack) {
+  if (reason != NativeExit::unsupported_stack && reason != NativeExit::owner_io) {
     auto *word = builder_.CreateGEP(builder_.getInt64Ty(),
                                     function_->getArg(unit_controls),
                                     builder_.getInt64(fault_instruction));
