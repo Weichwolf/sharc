@@ -1419,7 +1419,7 @@ bool visa_classic_lowering(const Instruction &op) {
   const bool forward_comparison = (term & condition_without_complement) <= last_comparison &&
                                   displacement >= word_parcels && displacement <= maximum_pc / 2;
   return (op.type == conditional_loop_type && (flag_condition(term) || forward_comparison)) ||
-         (op.type == direct_branch_type && !loop_abort(op)) ||
+         (op.type == direct_branch_type && (!loop_abort(op) || !delayed(op))) ||
          (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op))) ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_move_type || op.type == register_modify_type ||
@@ -7441,7 +7441,8 @@ void Lowering::guard_loop_abort(const Values &values,
   auto *target = jump_target(values, op);
   auto *offset = builder_.CreateAnd(builder_.CreateSub(target, builder_.getInt32(shape.start)),
                                     builder_.getInt32(maximum_pc));
-  auto *outside = builder_.CreateICmpUGE(offset, builder_.getInt32(shape.length));
+  const auto body_units = ((shape.end - shape.start) & maximum_pc) + shape.address_units;
+  auto *outside = builder_.CreateICmpUGE(offset, builder_.getInt32(body_units));
   auto *one_level =
       builder_.CreateAnd(outside, abort_target_in_parent(target, values, already_exited));
   auto *stack_matches =
@@ -9101,7 +9102,9 @@ void validate_visa_loop_word(const Instruction &body,
   const auto slots = delayed(body) ? delay_slot_count : 0U;
   const bool before_fetch = remaining > loop_fetch_distance + slots;
   const bool endpoint_call = !shape.short_body() && remaining == 0 && !delayed(body);
-  if (!call_branch_instruction(body) || (!before_fetch && !endpoint_call)) {
+  const bool early_abort = body.type == direct_branch_type && loop_abort(body) && !delayed(body) &&
+                           before_fetch && !shape.short_body();
+  if (!early_abort && (!call_branch_instruction(body) || (!before_fetch && !endpoint_call))) {
     reject(
         body, identity, FaultReason::unsupported_instruction, "branch near the VISA DO endpoint");
   }

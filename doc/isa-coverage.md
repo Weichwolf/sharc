@@ -95,6 +95,10 @@ Fetch1 and Decode addresses, both loop stacks, and exact-bound and snapshot
 replay. The mixed-width call fixture checks an early compact indirect CALL
 with an ordinary RTS and a full-width conditional endpoint CALL with RTS (LR),
 including an untaken endpoint, a loop backedge and a final fallthrough.
+An early full-width, non-delayed VISA JUMP (LA) checks a target outside the
+loop in parcel units. Installed Classic-to-VISA fixtures cover full-width and
+compact predecessors, taken and untaken branches, snapshot replay and refusal
+without a live loop in both arithmetic modes.
 
 Uncompressed VISA direct ordinary flow, absolute memory, immediate register
 moves, system bit operations and NOP reuse the classic lowering. Type 5b
