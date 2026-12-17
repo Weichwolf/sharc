@@ -1042,6 +1042,11 @@ std::string_view Core::compiler_identity() noexcept {
   return SHARC_COMPILER_IDENTITY;
 }
 
+std::vector<AbsoluteDataAccess> Core::absolute_data_accesses(const CodeImage &image) {
+  const auto identity = detail::input_identity(image, {});
+  return absolute_dm_operands(detail::decode(image, identity));
+}
+
 SemanticImage Core::lower(const CodeImage &image, const CompileOptions &options) {
   SemanticImage result;
   result.impl_ = std::make_shared<const SemanticImage::Impl>(

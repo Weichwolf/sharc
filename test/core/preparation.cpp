@@ -477,6 +477,7 @@ void absolute_data_accesses() {
   constexpr std::uint64_t dm_write = 0x110200000654;
   constexpr std::uint64_t pm_read = 0x120300000765;
   constexpr std::uint64_t indexed_dm = 0xa00000000432;
+  constexpr std::uint64_t classic_read = 0x100400000777;
   auto code = fixture::image(InstructionSet::visa, dm_read);
   auto &spans = code.variants.front().spans;
   fixture::append(spans.front(), compact_move, fixture::Width::wide_word);
@@ -485,11 +486,13 @@ void absolute_data_accesses() {
   constexpr std::uint32_t classic_pc = 0x200;
   spans.push_back({.address = classic_pc, .instruction_set = InstructionSet::isa, .parcels = {}});
   fixture::append(spans.back(), indexed_dm, fixture::Width::full_word);
+  fixture::append(spans.back(), classic_read, fixture::Width::full_word);
   const sharc::CompileOptions options{.callbacks = {}, .mode1_context = 0};
   const auto native = Core::compile(code, options);
   constexpr std::uint32_t load_address = 0x0321;
   constexpr std::uint32_t store_address = 0x0654;
   constexpr std::uint32_t store_pc = 0x0105;
+  constexpr std::uint32_t classic_address = 0x0777;
   constexpr std::array expected{sharc::AbsoluteDataAccess{.variant = fixture::Program::variant_id,
                                                           .pc = fixture::code_address,
                                                           .address = load_address,
@@ -497,9 +500,18 @@ void absolute_data_accesses() {
                                 sharc::AbsoluteDataAccess{.variant = fixture::Program::variant_id,
                                                           .pc = store_pc,
                                                           .address = store_address,
-                                                          .write = true}};
+                                                          .write = true},
+                                sharc::AbsoluteDataAccess{.variant = fixture::Program::variant_id,
+                                                          .pc = classic_pc + 1,
+                                                          .address = classic_address,
+                                                          .write = false}};
+  check(std::ranges::equal(expected, Core::absolute_data_accesses(code)),
+        "operand inspection lost a DM address, direction or mode-specific PC");
   check(std::ranges::equal(expected, native.absolute_data_accesses()),
-        "prepared operands lost the DM address, direction or VISA PC");
+        "bound operands lost a DM address, direction or mode-specific PC");
+  spans.front().parcels.pop_back();
+  fixture::throws<sharc::PreparationError>([&] { (void)Core::absolute_data_accesses(code); },
+                                           "operand inspection accepted a truncated VISA form");
 }
 
 void identities() {
