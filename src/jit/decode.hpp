@@ -141,7 +141,9 @@ inline constexpr std::string_view io_write_role = "write";
   return {};
 }
 
-void validate_options(const CompileOptions &options, std::string_view identity);
+void validate_options(const CodeImage &image,
+                      const CompileOptions &options,
+                      std::string_view identity);
 
 [[nodiscard]] unsigned int fixed_point_branch_cycles(const Instruction &op);
 [[nodiscard]] bool foreground_register_op(const Instruction &op);

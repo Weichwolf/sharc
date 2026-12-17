@@ -176,6 +176,8 @@ struct CodeVariant {
   VariantLayout layout;
   // A two-word type-0 loop already established by guest code.
   std::optional<DeferredArithmeticLoop> deferred_loop = std::nullopt;
+  // Instruction addresses where a fenced grant returns to the owner.
+  std::vector<std::uint32_t> owner_boundaries{};
 };
 
 struct CodeTransition {
@@ -322,8 +324,8 @@ public:
   [[nodiscard]] PreparationReport install(const NativeImage &image, std::uint32_t variant);
   [[nodiscard]] RunResult run(std::uint64_t instruction_budget);
   [[nodiscard]] RunResult run_until(std::uint64_t base_cycle_deadline);
-  // Stop before an instruction that would call the memory owner. No lane
-  // of that instruction executes before the owner resumes a regular grant.
+  // Stop before a declared owner boundary or a packet that calls the owner.
+  // The owner resumes the same instruction with a regular grant.
   // Requires an installed image prepared with owner_io_boundaries.
   [[nodiscard]] RunResult run_until_before_io(std::uint64_t base_cycle_deadline);
   // Stopped-owner foreground guarantee in nominal cycles, excluding asynchronous IRQs.

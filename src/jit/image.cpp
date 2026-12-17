@@ -391,7 +391,7 @@ std::shared_ptr<const PreparedImage> load_image(const CodeImage &code,
                                                 const CompileOptions &options,
                                                 std::span<const std::byte> artifact) {
   const auto identity = input_identity(code, options);
-  validate_options(options, identity);
+  validate_options(code, options, identity);
   constexpr std::size_t checksum_bytes = 32;
   if (artifact.size() < checksum_bytes) {
     refuse(FaultReason::invalid_image, identity, 0, 0, "truncated semantic artifact");

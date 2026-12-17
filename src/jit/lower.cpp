@@ -2186,6 +2186,7 @@ private:
   llvm::Value *pack_delayed_target(llvm::Value *target, std::uint32_t phase, llvm::Value *fetch);
   [[nodiscard]] bool delay_boundary(std::uint32_t pc) const;
   [[nodiscard]] bool sequencer_boundary(std::uint32_t pc) const;
+  void guard_native_instruction(Values &values, const Instruction &op, bool partial);
   void plan_hardware_loops(const LoopMap &shapes);
   void plan_short_body(const LoopShape &shape);
   void plan_overlapping_loop_fetches(const LoopMap &shapes);
@@ -6575,7 +6576,19 @@ bool Lowering::sequencer_boundary(std::uint32_t pc) const {
          short_bodies_.contains(pc) || short_successors_.contains(pc) || aborts_.contains(pc) ||
          overlapping_fetches_.contains(pc) || jump_refills_.contains(pc) || not_lce_.contains(pc) ||
          clock_reads_.contains(pc) || loop_address_edits_.contains(pc) ||
-         timed_control_writes_.contains(pc);
+         timed_control_writes_.contains(pc) || std::ranges::contains(variant_.owner_boundaries, pc);
+}
+
+void Lowering::guard_native_instruction(Values &values, const Instruction &op, bool partial) {
+  if (std::ranges::contains(variant_.owner_boundaries, op.address)) {
+    auto *slot = builder_.CreateGEP(builder_.getInt64Ty(),
+                                    function_->getArg(unit_controls),
+                                    builder_.getInt64(stop_before_owner_io));
+    auto *allowed = builder_.CreateIsNull(builder_.CreateLoad(builder_.getInt64Ty(), slot));
+    instruction_guard(values, op, allowed, partial, NativeExit::owner_io);
+  }
+  guard_deferred_loop(values, op, partial);
+  guard_fifo(values, op, partial);
 }
 
 void Lowering::plan_hardware_loops(const LoopMap &shapes) {
@@ -7941,6 +7954,7 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
           const auto test = loop_tests_.find(op.address);
           return !branch(op) && !idle(op) && !loop_setup(op) && !delay_boundary(op.address) &&
                  !timed_control_writes_.contains(op.address) &&
+                 !std::ranges::contains(variant_.owner_boundaries, op.address) &&
                  (test == loop_tests_.end() || test->second.end == shape.end ||
                   overlapping_refill(shape, test->second) ||
                   overlapping_short_tail(shape, test->second)) &&
@@ -8594,8 +8608,7 @@ void Lowering::emit_instruction(std::size_t i,
   jump(fast_[i], values);
   builder_.SetInsertPoint(fast_[i].block);
   values = fast_[i].values();
-  guard_deferred_loop(values, op, false);
-  guard_fifo(values, op, false);
+  guard_native_instruction(values, op, false);
   auto *lanes = branch_lanes(values, op, false);
   auto pipeline = begin_pipeline(values, op, lanes, false);
   auto *old_status = values[status_value];
@@ -8630,8 +8643,7 @@ void Lowering::emit_instruction(std::size_t i,
   builder_.SetInsertPoint(bound);
   exit(values, builder_.getInt32(op.address), NativeExit::bound);
   builder_.SetInsertPoint(execute);
-  guard_deferred_loop(values, op, true);
-  guard_fifo(values, op, true);
+  guard_native_instruction(values, op, true);
   if (branch(op)) { delayed_slot(values, op, true, values[status_value]); }
   check_loop_end(values, op, true);
   lanes = branch_lanes(values, op, true);
@@ -9542,7 +9554,7 @@ std::shared_ptr<const PreparedImage>
 lower_image(const CodeImage &image, const CompileOptions &options, const NativeBuilder *builder) {
   auto result = std::make_shared<PreparedImage>();
   result->identity = input_identity(image, options);
-  validate_options(options, result->identity);
+  validate_options(image, options, result->identity);
   const auto instructions = decode(image, result->identity);
   std::map<std::uint32_t, InstructionMap> variant_code;
   for (const auto &instruction : instructions) {
