@@ -892,15 +892,28 @@ struct Core::Impl {
   [[nodiscard]] std::optional<std::size_t> prepared_unit() const {
     const auto &units = installed->image->units;
     const auto entry = resume && continuing() ? resume->entry : state.registers.pc;
+    const auto mode = state.registers.mode1;
+    if (selection && selection->entry == entry && selection->mode == mode) {
+      return selection->index;
+    }
     const auto unit = std::ranges::find_if(units, [&](const auto &candidate) {
       return candidate.variant == variant && candidate.entry == entry &&
-             (state.registers.mode1 & candidate.mask) == candidate.context;
+             (mode & candidate.mask) == candidate.context;
     });
     if (unit == units.end()) { return std::nullopt; }
     return static_cast<std::size_t>(unit - units.begin());
   }
 
   RunResult execute(std::uint64_t instructions, std::uint64_t cycles, bool stop_before_io = false);
+
+  void remember_resume(const detail::ControlWords &control) {
+    const auto &identity = installed->image->identity;
+    if (!resume || resume->identity != identity) { resume.emplace(Resume{.identity = identity}); }
+    resume->variant = variant;
+    resume->address = state.registers.pc;
+    resume->entry = static_cast<std::uint32_t>(control[detail::resume_entry]);
+  }
+
   std::optional<RunResult> open_run(bool has_budget);
   std::optional<RunResult> native_stop(const detail::ControlWords &control, Progress progress);
   [[nodiscard]] const CodeTransition *transfer_target(bool code_changed) const;
@@ -921,6 +934,7 @@ struct Core::Impl {
 
   void revoke_binding() noexcept {
     installed.reset();
+    selection.reset();
     views.clear();
     native_call.bind({}, {});
   }
@@ -973,6 +987,14 @@ struct Core::Impl {
   CacheControl cache;
   detail::CoreTimer timer;
   std::shared_ptr<const NativeImage::Impl> installed;
+
+  struct UnitSelection {
+    std::size_t index;
+    std::uint32_t entry;
+    std::uint32_t mode;
+  };
+
+  std::optional<UnitSelection> selection;
   bool has_visa{};
   std::uint32_t variant{};
   std::optional<Resume> resume;
@@ -1950,6 +1972,8 @@ Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles, bool stop_
     if (instructions == progress.instructions || cycle_budget == 0) { break; }
     const auto index = prepared_unit();
     if (!index) { return failure(FaultReason::unsupported_feature, "no prepared MODE1 context"); }
+    selection =
+        UnitSelection{.index = *index, .entry = image.units[*index].entry, .mode = registers.mode1};
     detail::ControlWords control{};
     const bool single_step = needs_instruction_boundary();
     control[detail::instruction_budget] = single_step ? 1 : instructions - progress.instructions;
@@ -1969,10 +1993,7 @@ Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles, bool stop_
     observe_cache(control, retired);
     const bool timer_transition = (owner_events & detail::timer_mode_event) != 0;
     const bool timer_expired = observe_timer(control, retired, previous_count, previous_period);
-    resume = Resume{.identity = image.identity,
-                    .variant = variant,
-                    .address = state.registers.pc,
-                    .entry = static_cast<std::uint32_t>(control[detail::resume_entry])};
+    remember_resume(control);
     if (const auto result = native_stop(control, progress)) { return *result; }
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
     const bool can_continue = continue_after(reason, single_step || timer_transition, retired);
