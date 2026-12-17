@@ -787,7 +787,7 @@ struct Core::Impl {
             control, "MODE1 write needs qualified data controls and a mode-independent successor");
         break;
       case detail::NativeExit::unsupported_lirptl_write:
-        result = encoded_failure(control, "LIRPTL mask write overlaps interrupt activity");
+        result = encoded_failure(control, "LIRPTL write overlaps interrupt activity");
         break;
       case detail::NativeExit::invalid_cache_follower:
         result = fail(FaultReason::unsupported_feature,

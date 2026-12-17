@@ -610,11 +610,11 @@ bool writes_interrupt_move(const Instruction &op) {
          supports_control_move_compute(op.compute);
 }
 
-bool writes_lirptl_mask(const Instruction &op) {
+bool writes_lirptl_bits(const Instruction &op) {
   return op.type == system_bit_type &&
          system_bit_register(op) == std::to_underlying(ControlRegister::lirptl) &&
          !tests_system_bits(system_bit_operation(op)) &&
-         (static_cast<std::uint32_t>(op.word) & ~lirptl_enable_mask) == 0;
+         (static_cast<std::uint32_t>(op.word) & ~(lirptl_enable_mask | lirptl_latch_mask)) == 0;
 }
 
 unsigned dag_number(unsigned reg) {
@@ -1079,7 +1079,7 @@ void validate_loop(const Instruction &op, std::string_view identity) {
       reject(op, identity, FaultReason::invalid_encoding, "reserved register-count bits");
     }
     const auto reg = count_register(op);
-    if (!data_register(reg) && !dag_register(reg)) {
+    if (!data_register(reg) && !dag_register(reg) && !user_status(reg)) {
       reject(
           op, identity, FaultReason::unsupported_instruction, "DO count register is unqualified");
     }
@@ -1299,7 +1299,7 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
     reject(op, identity, FaultReason::invalid_encoding, "reserved system bit operation or SREG");
   }
   const auto reg = system_bit_register(op);
-  if (writes_mode_bits(op) || writes_interrupt_bits(op) || writes_lirptl_mask(op) ||
+  if (writes_mode_bits(op) || writes_interrupt_bits(op) || writes_lirptl_bits(op) ||
       writes_timer_enable(op)) {
     return;
   }
@@ -2449,7 +2449,7 @@ private:
                                ControlWriteInput input = {});
   void write_mode_mask(const Values &values, ControlWriteInput input, llvm::Value *stall);
   void
-  write_lirptl_mask(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
+  write_lirptl_bits(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
   void
   register_instruction(Values &values, const Instruction &op, const Values &before, bool partial);
@@ -4165,8 +4165,8 @@ void Lowering::system_instruction(Values &values,
     if (op.compute.kind != ComputeKind::none) {
       compute_instruction(values, before, op.compute, compute_condition(before, op));
     }
-  } else if (writes_lirptl_mask(op)) {
-    write_lirptl_mask(values, op, stall, partial);
+  } else if (writes_lirptl_bits(op)) {
+    write_lirptl_bits(values, op, stall, partial);
   } else {
     system_bit_instruction(values, op);
   }
@@ -6235,7 +6235,7 @@ void Lowering::write_mode_mask(const Values &values, ControlWriteInput input, ll
   publish(32, mode_mask_slot, input.word);
 }
 
-void Lowering::write_lirptl_mask(const Values &values,
+void Lowering::write_lirptl_bits(const Values &values,
                                  const Instruction &op,
                                  llvm::Value *stall,
                                  bool partial) {
@@ -6248,18 +6248,26 @@ void Lowering::write_lirptl_mask(const Values &values,
   auto *primary_settled = builder_.CreateICmpUGE(cycle, load(64, interrupt_latch_effect_slot));
   auto *old_requests = builder_.CreateSelect(
       primary_settled, builder_.getInt32(0), load(32, previous_interrupt_latch_slot));
+  auto *primary_service = load(32, interrupt_mask_pointer_slot);
   auto *secondary =
       builder_.CreateAnd(previous, builder_.getInt32(lirptl_latch_mask | lirptl_pointer_mask));
   auto *requests = builder_.CreateOr(builder_.CreateOr(irptl, old_requests), secondary);
-  requests = builder_.CreateOr(requests, load(32, interrupt_mask_pointer_slot));
+  requests = builder_.CreateOr(requests, primary_service);
   auto *settled = builder_.CreateICmpUGE(cycle, load(64, lirptl_mask_effect_slot));
   auto *quiet = builder_.CreateAnd(builder_.CreateIsNull(requests), settled);
   auto *masked =
       builder_.CreateIsNull(builder_.CreateAnd(load(32, mode_slot), builder_.getInt32(irpten)));
-  instruction_guard(
-      values, op, builder_.CreateOr(masked, quiet), partial, NativeExit::unsupported_lirptl_write);
-  auto *mask = builder_.getInt32(static_cast<std::uint32_t>(op.word));
-  store(change_system_bits(previous, mask, system_bit_operation(op)), extended_interrupt_slot);
+  const auto mask = static_cast<std::uint32_t>(op.word);
+  auto *allowed = builder_.CreateOr(masked, quiet);
+  if ((mask & lirptl_latch_mask) != 0) {
+    // A latch written during service can be cleared by the interrupt controller.
+    auto *secondary_service = builder_.CreateAnd(previous, builder_.getInt32(lirptl_pointer_mask));
+    allowed = builder_.CreateAnd(
+        masked, builder_.CreateIsNull(builder_.CreateOr(primary_service, secondary_service)));
+  }
+  instruction_guard(values, op, allowed, partial, NativeExit::unsupported_lirptl_write);
+  store(change_system_bits(previous, builder_.getInt32(mask), system_bit_operation(op)),
+        extended_interrupt_slot);
   store(deadline, lirptl_mask_effect_slot);
 }
 
@@ -8664,7 +8672,7 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
-        writes_mode(op) || writes_lirptl_mask(op) || writes_timer_enable(op)) {
+        writes_mode(op) || writes_lirptl_bits(op) || writes_timer_enable(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op)) { timed_control_writes_.insert(op.address); }
