@@ -1844,6 +1844,86 @@ void visa_delayed_branches() {
   }
 }
 
+struct VisaAbortRange {
+  static constexpr std::uint32_t entry = 0x1206c0;
+  static constexpr std::uint32_t head = entry + 3;
+  static constexpr unsigned tail_words = 6, count = 3;
+  std::uint32_t branch, end, outside;
+};
+
+void verify_visa_loop_abort(fixture::Program &program,
+                            const VisaAbortRange &range,
+                            sharc::ExecutionMode mode,
+                            bool taken) {
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.pe[0].astat = taken ? 1 : 0;
+  fixture::install(core, image, initial);
+  check(fixture::completed(core.run(2), 2, 5) && core.registers().pc == VisaAbortRange::head &&
+            core.registers().pc_stack[0] == VisaAbortRange::head &&
+            core.registers().loop_counter_stack[0] == VisaAbortRange::count,
+        "VISA LA test did not enter the counted loop");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == range.branch,
+        "VISA LA did not follow its full-width or compact predecessor");
+  const auto before = core.save();
+  const auto after_branch = taken ? range.outside : range.branch + 3;
+  const auto live_depth = taken ? 0U : 1U;
+  check(fixture::completed(core.run(1), 1, taken ? 4 : 1) && core.registers().pc == after_branch &&
+            core.registers().pc_stack_pointer == live_depth &&
+            core.registers().loop_address_depth == live_depth &&
+            core.registers().loop_counter_depth == live_depth,
+        "VISA LA did not apply the conditional pop and target in parcel units");
+  const auto branched = core.state();
+  core.restore(before);
+  check(fixture::completed(core.run(1), 1, taken ? 4 : 1) && branched == core.state(),
+        "VISA LA snapshot changed the branch result");
+  if (!taken) {
+    constexpr unsigned remaining = ((2 + VisaAbortRange::tail_words) * VisaAbortRange::count) - 2;
+    check(fixture::completed(core.run(remaining), remaining, remaining) &&
+              core.registers().pc == range.outside && core.registers().pc_stack_pointer == 0 &&
+              core.registers().loop_address_depth == 0 && core.registers().loop_counter_depth == 0,
+          "Untaken VISA LA disturbed the subsequent counted turns");
+  }
+  core.reset(range.branch, sharc::InstructionSet::visa);
+  auto unframed = core.registers();
+  unframed.pe[0].astat = 1;
+  core.set_registers(unframed);
+  const auto invalid = core.run(1);
+  check(invalid.has_fault && invalid.fault.reason == sharc::FaultReason::unsupported_feature &&
+            invalid.fault.address == range.branch && invalid.progress == sharc::Progress{} &&
+            core.registers() == unframed,
+        "Unframed VISA LA was not refused before state changed");
+}
+
+void visa_loop_abort() {
+  constexpr std::uint64_t jump = 0x063e00000000 | VisaAbortRange::entry;
+  constexpr std::uint64_t do_three = 0x0c0003000000;
+  constexpr std::uint64_t jump_eq_la = 0x064000000000;
+  constexpr std::uint64_t nop = 0;
+  for (const bool compact : {false, true}) {
+    const auto branch = VisaAbortRange::head + (compact ? 1U : 3U);
+    const auto end = branch + (3 * VisaAbortRange::tail_words);
+    const VisaAbortRange range{.branch = branch, .end = end, .outside = end + 3};
+    sharc::CodeSpan body;
+    fixture::append(body, do_three | (range.end - VisaAbortRange::entry));
+    fixture::append(body,
+                    compact ? 0x000100000000 : nop,
+                    compact ? fixture::Width::short_word : fixture::Width::full_word);
+    fixture::append(body, jump_eq_la | range.outside);
+    for (unsigned i = 0; i <= VisaAbortRange::tail_words; ++i) { fixture::append(body, nop); }
+    fixture::Program program(std::array{jump});
+    program.code.variants.front().entries.push_back(range.branch);
+    fixture::add_visa_code(program, VisaAbortRange::entry, body.parcels);
+    for (const auto mode : fixture::numeric_modes) {
+      for (const bool taken : {false, true}) {
+        verify_visa_loop_abort(program, range, mode, taken);
+      }
+    }
+  }
+}
+
 void visa_nested_counted_loops() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint32_t visa = 0x120600;
@@ -6645,6 +6725,12 @@ void visa_code_alias() {
         "a changed VISA parcel was written without a prepared transition");
 }
 
+void visa_counted_loop_forms() {
+  visa_loop_abort();
+  visa_nested_counted_loops();
+  visa_short_counted_loops();
+}
+
 } // namespace
 
 int main() {
@@ -6685,8 +6771,7 @@ int main() {
     visa_delayed_indirect_call(true);
     visa_relative_jump();
     visa_delayed_branches();
-    visa_nested_counted_loops();
-    visa_short_counted_loops();
+    visa_counted_loop_forms();
     visa_arithmetic_loops();
     visa_mixed_width_loop_fetch();
     for (const bool delayed : {false, true}) { visa_mixed_width_loop_calls(delayed); }
