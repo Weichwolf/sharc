@@ -199,9 +199,9 @@ data-register transfer. Installed VISA fixtures check the old store operand,
 lane predicates, postmodification and the next compact instruction in both
 numerical modes.
 
-MODE1 bit operations can update interrupt controls, rounding, ALU saturation,
-circular buffer control, register banks, multiplier register selection, PEy enable,
-indexed broadcast and short-word sign extension. An ALUSAT-only change can
+MODE1 bit operations can update interrupt controls, rounding, truncation, ALU
+saturation, circular buffer control, register banks, multiplier register selection,
+PEy enable, indexed broadcast and short-word sign extension. An ALUSAT-only change can
 precede a literal register write or an absolute memory transfer. Installed
 ISA and VISA fixtures check raw absolute loads and stores, the Decode hold,
 positive and negative SIMD overflow, and snapshot replay.

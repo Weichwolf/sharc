@@ -531,7 +531,7 @@ constexpr std::uint32_t writable_mode_bits = 0x01e1fcff;
 constexpr std::uint32_t supported_mode_data_bits =
     circular_mode | rounding32_mode | dag1_low_mode | dag1_high_mode | dag2_low_mode |
     dag2_high_mode | low_bank_mode | high_bank_mode | multiplier_swap_mode | short_sign_mode |
-    simd_mode | broadcast1_mode | broadcast9_mode | saturation_mode;
+    simd_mode | broadcast1_mode | broadcast9_mode | saturation_mode | truncation_mode;
 
 bool writes_mode_bits(const Instruction &op) {
   constexpr auto writable = interrupt_mode_bits | supported_mode_data_bits;
