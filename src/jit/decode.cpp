@@ -406,6 +406,7 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
       digest.number(static_cast<std::uint64_t>(region.readable));
       digest.number(static_cast<std::uint64_t>(region.writable));
       digest.number(static_cast<std::uint64_t>(region.initialized));
+      digest.number(static_cast<std::uint64_t>(region.write_via_io));
     }
   }
   digest.number(image.transitions.size());

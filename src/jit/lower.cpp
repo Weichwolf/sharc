@@ -1665,8 +1665,12 @@ LinkedIoCallbacks declare_io_callbacks(llvm::Module &module, const PreparedImage
   return callbacks;
 }
 
+bool native_backing(const RegionLayout &layout, bool writing) {
+  return layout.initialized && !(writing && layout.write_via_io);
+}
+
 bool callback_region(const RegionLayout &layout) {
-  return !layout.initialized && !is_instruction_view(layout.view) && layout.count != 0;
+  return !native_backing(layout, true) && !is_instruction_view(layout.view) && layout.count != 0;
 }
 
 std::uint32_t broadcast_mode(const MemoryMove &move) {
@@ -1855,7 +1859,7 @@ private:
   }
 
   bool host_protected(const RegionLayout &layout) const {
-    return memory_mode_ == CompileOptions::MemoryMode::direct && layout.initialized &&
+    return memory_mode_ == CompileOptions::MemoryMode::direct && native_backing(layout, true) &&
            layout.view == MemoryView::normal_word && layout.count == (std::uint64_t{1} << 32);
   }
 
@@ -4350,7 +4354,7 @@ bool Lowering::plan_changing_memory(const Instruction &op, const MemoryMove &mov
   for (std::size_t i = 0; i < variant_.layout.regions.size(); ++i) {
     const auto &layout = variant_.layout.regions[i];
     if (layout.space != move.space || layout.count != (std::uint64_t{1} << 32) ||
-        layout.view != MemoryView::normal_word || !layout.initialized ||
+        layout.view != MemoryView::normal_word || !native_backing(layout, move.write) ||
         (!host_protected(layout) && (!(move.write ? layout.writable : layout.readable) ||
                                      (move.write && aliases_code(variant_, i))))) {
       continue;
@@ -4371,8 +4375,9 @@ std::optional<NativeExit> Lowering::memory_region_failure(const MemoryMove &move
     return NativeExit::access_fault;
   }
   if (!supported_memory_view(move, layout.view)) { return NativeExit::unsupported_memory_width; }
-  if (!layout.initialized && callback == nullptr) { return NativeExit::unsupported_memory; }
-  if (!protected_view && move.write && (!layout.initialized || !code_storage_known_) &&
+  const bool direct = native_backing(layout, move.write);
+  if (!direct && callback == nullptr) { return NativeExit::unsupported_memory; }
+  if (!protected_view && move.write && (!direct || !code_storage_known_) &&
       aliases_code(variant_, region)) {
     return NativeExit::code_alias;
   }
@@ -4428,7 +4433,7 @@ void Lowering::resolve_memory(const Values &values,
         builder_.SetInsertPoint(matched);
       }
       llvm::Value *host = llvm::ConstantPointerNull::get(builder_.getPtrTy());
-      if (layout.initialized) {
+      if (native_backing(layout, move.write)) {
         auto *offset = builder_.CreateMul(builder_.CreateZExt(index, builder_.getInt64Ty()),
                                           builder_.getInt64(layout.byte_stride));
         host = builder_.CreateGEP(builder_.getInt8Ty(), memory_binding(i, move.write), offset);
@@ -4585,8 +4590,8 @@ Lowering::effective_address(const MemoryMove &move, llvm::Value *index, llvm::Va
 
 void Lowering::select_memory_callback(const MemoryMove &move, MemoryOperands &operands) {
   if (!runtime_io_ || std::ranges::none_of(variant_.layout.regions, [&](const auto &layout) {
-        return callback_region(layout) && layout.space == move.space &&
-               (move.write ? layout.writable : layout.readable);
+        return callback_region(layout) && !native_backing(layout, move.write) &&
+               layout.space == move.space && (move.write ? layout.writable : layout.readable);
       })) {
     return;
   }
@@ -4882,7 +4887,8 @@ Lowering::direct_word(const MemoryMove &move, const MemoryWord &word, llvm::Valu
       move.write ? nullptr : llvm::IRBuilder<>(done).CreatePHI(builder_.getInt64Ty(), views.size());
   for (const auto view : views) {
     if (std::ranges::none_of(variant_.layout.regions, [&](const auto &layout) {
-          return layout.space == move.space && layout.view == view && layout.initialized;
+          return layout.space == move.space && layout.view == view &&
+                 native_backing(layout, move.write);
         })) {
       continue;
     }
@@ -8357,7 +8363,7 @@ std::pair<llvm::Value *, llvm::Value *> Lowering::plan_pointer(const MemoryMove 
   for (std::size_t i = 0; i < variant_.layout.regions.size(); ++i) {
     const auto &layout = variant_.layout.regions[i];
     if (layout.space != move.space || layout.count == 0 || layout.view != MemoryView::normal_word ||
-        !layout.initialized ||
+        !native_backing(layout, move.write) ||
         (!host_protected(layout) && (!(move.write ? layout.writable : layout.readable) ||
                                      (move.write && aliases_code(variant_, i))))) {
       continue;
@@ -8613,7 +8619,7 @@ void Lowering::plan_code_writes() {
   if (!code_storage_known_) { return; }
   for (std::size_t i = 0; i < variant_.layout.regions.size(); ++i) {
     const auto &region = variant_.layout.regions[i];
-    if (is_instruction_view(region.view) || !region.initialized || !region.writable ||
+    if (is_instruction_view(region.view) || !native_backing(region, true) || !region.writable ||
         region.count == 0 || host_protected(region)) {
       continue;
     }
