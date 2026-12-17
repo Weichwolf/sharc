@@ -323,6 +323,10 @@ public:
   // Only straight-line register work is certified. The owner maintains the code and
   // input bindings. State or binding changes require a new query. Zero is uncertified.
   [[nodiscard]] std::uint64_t foreground_prefix() const;
+  // The stopped branch has an unchanged PC and no data or pin effects.
+  // The owner still executes through the native grant before publishing state.
+  [[nodiscard]] unsigned int fixed_point_branch_cycles() const;
+
   // Available inside a synchronous data callback on this core's thread.
   // Both transfers of one guest instruction report the same preceding clock.
   [[nodiscard]] std::optional<IoInstruction> current_io_instruction() const noexcept;

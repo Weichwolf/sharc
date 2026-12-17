@@ -1297,6 +1297,15 @@ Remaining system UREG transfers, DAG addressing variants and silicon
 confirmation of contended register writeback are tracked in #26. Remaining
 compound control forms and system-register effects are tracked in #27.
 
+## Bounded unconditional branch repetition
+
+Prepared classic and VISA unconditional nondelayed self-branches can account
+for complete branch turns within a native grant. The stopped owner can query
+the exact period after the first native execution. Active interrupts, timer
+events and pending architectural changes constrain the grant. Installed
+fixtures compare exact retirement, registers and resumption after split
+bounds in Strict and FastFP32 and exercise timer expiry inside a grant.
+
 ## S2 independent expectations (complete milestone, numerical gaps retained)
 
 `test/support/reference.py` supplies a separate exact integer/rational numeric
