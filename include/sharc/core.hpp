@@ -91,6 +91,12 @@ struct Progress {
   bool operator==(const Progress &) const = default;
 };
 
+struct IoInstruction {
+  std::uint64_t base_cycle{}; // Absolute CCLK count before the instruction retires.
+  std::uint32_t pc{}, variant{};
+  bool operator==(const IoInstruction &) const = default;
+};
+
 struct InstructionCacheState {
   bool known_empty{};
   bool invalidation_pending{};
@@ -317,6 +323,9 @@ public:
   // Only straight-line register work is certified. The owner maintains the code and
   // input bindings. State or binding changes require a new query. Zero is uncertified.
   [[nodiscard]] std::uint64_t foreground_prefix() const;
+  // Available inside a synchronous data callback on this core's thread.
+  // Both transfers of one guest instruction report the same preceding clock.
+  [[nodiscard]] std::optional<IoInstruction> current_io_instruction() const noexcept;
   void request_yield() noexcept;
   // Effective FLAGS outputs. Odd bits enable the drivers, even bits are driven high.
   [[nodiscard]] std::uint32_t flag_outputs() const noexcept;

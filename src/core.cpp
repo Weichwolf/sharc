@@ -937,6 +937,7 @@ struct Core::Impl {
   State state;
   std::uint8_t owner_events{};
   bool executing{};
+  const detail::ControlWords *active_control{};
   bool terminal_fault{};
   detail::NativeCall native_call;
   std::vector<detail::HostView> views;
@@ -1206,6 +1207,16 @@ std::uint64_t Core::foreground_prefix() const {
   return found != steps.end() && found->address == key && found->set == self.state.instruction_set
              ? found->prefix
              : 0;
+}
+
+std::optional<IoInstruction> Core::current_io_instruction() const noexcept {
+  const auto *control = impl_->active_control;
+  if (control == nullptr) { return {}; }
+  const auto pc = (*control)[detail::io_instruction_pc];
+  if (pc == 0) { return {}; }
+  return IoInstruction{.base_cycle = (*control)[detail::io_instruction_clock],
+                       .pc = static_cast<std::uint32_t>(pc - 1),
+                       .variant = impl_->variant};
 }
 
 void Core::request_yield() noexcept {
@@ -1593,7 +1604,11 @@ void Core::Impl::return_from_interrupt() {
 
 bool Core::Impl::enter(std::size_t index, detail::ControlWords &control) {
   executing = true;
-  const auto release = llvm::make_scope_exit([&] { executing = false; });
+  active_control = &control;
+  const auto release = llvm::make_scope_exit([&] {
+    active_control = nullptr;
+    executing = false;
+  });
   if (views.empty()) {
     installed->entries[index](pointers.data(), control.data());
     return true;
