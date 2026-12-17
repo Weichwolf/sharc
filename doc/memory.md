@@ -301,6 +301,10 @@ the resolved destination after a delay slot. Execution re-entry is rejected.
 address and direction of prepared absolute DM operands. The consumer can
 match these against its device map before scheduling a transfer. Indexed, PM
 and forced long-word operands are outside this list.
+`Core::absolute_data_accesses(code)` supplies the same structural operands
+before lowering, so a consumer can declare timed instruction boundaries in
+its code variants. Structural decode errors use the normal preparation
+diagnostics. Lowering validates the selected execution options separately.
 
 `CompileOptions::callbacks` can bind `read` and `write` to definitions
 provided by the consumer's LLVM link. The semantic artifact declares each used

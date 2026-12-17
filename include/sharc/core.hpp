@@ -177,7 +177,7 @@ struct CodeVariant {
   // A two-word type-0 loop already established by guest code.
   std::optional<DeferredArithmeticLoop> deferred_loop = std::nullopt;
   // Instruction addresses where a fenced grant returns to the owner.
-  std::vector<std::uint32_t> owner_boundaries{};
+  std::vector<std::uint32_t> owner_boundaries;
 };
 
 struct CodeTransition {
@@ -307,6 +307,10 @@ public:
   Core &operator=(const Core &other) = delete;
 
   [[nodiscard]] static std::string_view compiler_identity() noexcept;
+  // Inspect absolute DM word operands before declaring owner boundaries.
+  // Reports the same variant, PC, address and direction as the bound image.
+  [[nodiscard]] static std::vector<AbsoluteDataAccess>
+  absolute_data_accesses(const CodeImage &image);
   [[nodiscard]] static SemanticImage lower(const CodeImage &image,
                                            const CompileOptions &options = {});
   [[nodiscard]] static SemanticImage
