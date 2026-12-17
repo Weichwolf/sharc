@@ -1661,6 +1661,46 @@ void bit_flag_consumers() {
   }
 }
 
+void mode1_bit_writes() {
+  using enum UserBitAction;
+  constexpr std::uint32_t truncate = 1U << 15;
+  constexpr std::uint32_t saturate = 1U << 13;
+  const std::array operations{
+      std::pair{set, truncate},      std::pair{set, saturate}, std::pair{clear, truncate},
+      std::pair{toggle, truncate | saturate}, std::pair{set, truncate | saturate},
+      std::pair{clear, saturate}};
+  std::vector<std::uint64_t> words;
+  for (const auto &[action, mask] : operations) { words.push_back(bit_word(action, mode1_code, mask)); }
+  const auto writes = words.size();
+  words.push_back(0);
+  words.push_back(0);
+  fixture::Program program(words);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    (void)core.install(native, fixture::Program::variant_id);
+    auto expected = initial(0);
+    core.set_registers(expected);
+    const auto beginning = core.save();
+    auto mode1 = expected.mode1;
+    for (unsigned count = 1; count <= writes; ++count) {
+      const auto &[action, mask] = operations[count - 1];
+      switch (action) {
+        case set: mode1 |= mask; break;
+        case clear: mode1 &= ~mask; break;
+        case toggle: mode1 ^= mask; break;
+        default: break;
+      }
+      expected.mode1 = mode1;
+      // A mode write stalls its successor once for the control-context change.
+      fixture::boundary(expected, {.pc = expected.pc + 1, .clock = expected.emuclk + (count == 1 ? 1U : 2U)});
+      core.restore(beginning);
+      check(fixture::completed(core.run(count), count, 2 * count - 1) && core.registers() == expected,
+            "MODE1 bit write changed the wrong mode bits or architectural state");
+    }
+  }
+}
+
 void user_status_bit_refusals() {
   constexpr std::array reserved{
       0x146000000001ULL, 0x14c000000001ULL, 0x14e000000001ULL, 0x141000000001ULL};
@@ -1927,6 +1967,7 @@ void register_transfers() {
   system_immediates();
   user_status_bits();
   sticky_bit_writes();
+  mode1_bit_writes();
   astat_effects();
   control_bit_reads();
   bit_flag_consumers();
