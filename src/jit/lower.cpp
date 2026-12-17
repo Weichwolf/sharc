@@ -4928,9 +4928,16 @@ llvm::Value *Lowering::memory_word(const Values &values,
   auto *native_done = builder_.GetInsertBlock();
   builder_.CreateBr(done);
   builder_.SetInsertPoint(callback);
-  auto *buffer = builder_.CreateGEP(
-      builder_.getInt64Ty(), function_->getArg(unit_controls), builder_.getInt64(io_word));
+  const auto control_pointer = [&](unsigned slot) {
+    return builder_.CreateGEP(
+        builder_.getInt64Ty(), function_->getArg(unit_controls), builder_.getInt64(slot));
+  };
+  auto *buffer = control_pointer(io_word);
+  auto *instruction_pc = control_pointer(io_instruction_pc);
   builder_.CreateStore(move.write ? payload : builder_.getInt64(0), buffer);
+  builder_.CreateStore(builder_.getInt64(std::uint64_t{op.address} + 1), instruction_pc);
+  builder_.CreateStore(builder_.CreateAdd(load(64, progress_cycle_slot), elapsed_cycles(values)),
+                       control_pointer(io_instruction_clock));
   auto *result = builder_.CreateCall(io_callback_type(builder_),
                                      operands.callback,
                                      {pointer(operands.callback_owner),
@@ -4941,6 +4948,7 @@ llvm::Value *Lowering::memory_word(const Values &values,
   result->setDoesNotThrow();
   result->addParamAttr(1, llvm::Attribute::ZExt);
   result->addParamAttr(2, llvm::Attribute::ZExt);
+  builder_.CreateStore(builder_.getInt64(0), instruction_pc);
   builder_.CreateCondBr(builder_.CreateICmpNE(result, builder_.getInt32(0)), accepted, failed);
   builder_.SetInsertPoint(failed);
   memory_failure(values, op, move, word.address, NativeExit::access_fault);

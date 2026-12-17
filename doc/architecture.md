@@ -42,6 +42,13 @@ revokes the binding; execution continues only after a declared variant is
 installed. Record code identities and dependencies by explicit generation, never
 by hashing guest memory at run time.
 
+Inside a synchronous data callback, `Core::current_io_instruction()` reports
+the absolute core clock, guest PC and variant of the issuing instruction.
+The clock includes the retired native prefix and any preceding pipeline delay.
+All transfers in the same instruction use its issue clock. The owner can use
+this position for peripheral timing while the core retains the native block.
+The context is scoped to the active data callback on the owning thread.
+
 The optional `NativeBuilder` interface emits individual native units into
 independent LLVM modules. Each variant defines its dispatch, register reload
 and spill functions once. The names include the image identity so multiple

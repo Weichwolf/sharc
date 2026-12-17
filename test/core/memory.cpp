@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
@@ -593,6 +594,7 @@ struct Peripheral {
   sharc::MemoryView format{sharc::MemoryView::normal_word};
   std::array<std::uint64_t, 2> words{};
   std::array<Access, 4> trace{};
+  std::array<std::optional<sharc::IoInstruction>, 4> instructions{};
   unsigned calls{}, refusals{}, yield_on{}, fault_on{};
 
   bool access(sharc::MemorySpace space,
@@ -606,6 +608,7 @@ struct Peripheral {
       (void)core->run(1);
     } catch (const std::logic_error &) { ++refusals; }
     if (!writing) { word = words[index]; }
+    instructions[calls] = core->current_io_instruction();
     trace[calls++] = {.space = space, .address = address, .word = word, .writing = writing};
     if (calls == yield_on) { core->request_yield(); }
     if (calls == fault_on) { return false; }
@@ -711,6 +714,47 @@ void runtime_io() {
   check(fixture::completed(finish, 1, 1) && peripheral.calls == 3 && peripheral.refusals == 3 &&
             core.registers().pe[0].data[0][1] == (marker << word_shift),
         "resume after I/O re-executed the effect or skipped ordinary code");
+  constexpr auto variant = fixture::Program::variant_id;
+  constexpr auto pc = fixture::code_address;
+  constexpr sharc::IoInstruction first{.base_cycle = 0, .pc = pc, .variant = variant};
+  constexpr sharc::IoInstruction second{.base_cycle = 1, .pc = pc + 1, .variant = variant};
+  check(peripheral.instructions[0] == first && peripheral.instructions[1] == second &&
+            peripheral.instructions[2] == second && !core.current_io_instruction(),
+        "Callback issue position changed across yield, refusal and retry");
+}
+
+void io_after_native_prefix(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t nop = 0;
+  const std::array words{nop, nop, load_r0, store_r0 | 1, nop};
+  Program program(words);
+  program.code.code.variants[0].layout.regions.back().initialized = false;
+  const auto image = fixture::compile(program.code.code, mode);
+  constexpr unsigned first_writes = 17;
+  Peripheral peripheral{.words = {first_writes, 0}};
+  auto memory = program.code.memory();
+  memory.io = peripheral.binding();
+  sharc::Core core(memory, mode);
+  peripheral.core = &core;
+  fixture::install(core, image, initial());
+  const auto start = core.save();
+  constexpr auto base = fixture::code_address;
+  constexpr auto variant = fixture::Program::variant_id;
+  constexpr sharc::IoInstruction load{.base_cycle = 2, .pc = base + 2, .variant = variant};
+  constexpr sharc::IoInstruction store{.base_cycle = 3, .pc = base + 3, .variant = variant};
+  for (const bool split : {false, true}) {
+    core.restore(start);
+    peripheral.calls = 0;
+    if (split) {
+      check(fixture::completed(core.run_until(2), 2, 2) && !core.current_io_instruction(),
+            "The callback became visible before its instruction");
+    }
+    const auto expected = split ? 3U : 5U;
+    check(fixture::completed(core.run_until(5), expected, expected) &&
+              peripheral.instructions[0] == load && peripheral.instructions[1] == store &&
+              peripheral.calls == 2 && peripheral.words[1] == first_writes &&
+              !core.current_io_instruction(),
+          "The callback lost exact issue position inside a native prefix");
+  }
 }
 
 void delayed_io() {
@@ -738,6 +782,10 @@ void delayed_io() {
             after.pe[0].data[0][1] == (1U << word_shift) && after.pe[0].data[0][2] == 0 &&
             after.pe[0].data[0][3] == 0,
         "I/O yield lost the delayed branch or advanced into its target");
+  constexpr sharc::IoInstruction slot_issue{
+      .base_cycle = 2, .pc = fixture::code_address + 2, .variant = fixture::Program::variant_id};
+  check(peripheral.instructions[0] == slot_issue && !core.current_io_instruction(),
+        "The delay-slot access did not expose its instruction issue cycle");
   const auto finish = core.run(1);
   check(fixture::completed(finish, 1, 1) && peripheral.calls == 1 &&
             core.registers().pe[0].data[0][3] == (3U << word_shift),
@@ -1205,6 +1253,12 @@ void parallel_io(sharc::ExecutionMode mode, std::uint64_t packet) {
         {.space = pm, .address = ram_address, .word = stored[0]},
         {.space = pm, .address = ram_address + 1, .word = stored[1]},
     }};
+    constexpr sharc::IoInstruction issue{
+        .base_cycle = 0, .pc = fixture::code_address, .variant = fixture::Program::variant_id};
+    check(std::ranges::all_of(peripheral.instructions,
+                              [&](const auto &context) { return context == issue; }) &&
+              !core.current_io_instruction(),
+          "The four bus lanes disagreed on their instruction issue position");
     check(peripheral.trace == trace && peripheral.calls == trace.size() &&
               peripheral.words == stored,
           "parallel callbacks lost DM-before-PM or explicit-before-implicit ordering");
@@ -1871,6 +1925,7 @@ int main() {
     }
     extended_io();
     runtime_io();
+    for (const auto mode : fixture::numeric_modes) { io_after_native_prefix(mode); }
     delayed_io();
     parallel_io(sharc::ExecutionMode::strict, fixed_parallel_add);
     parallel_writeback();
