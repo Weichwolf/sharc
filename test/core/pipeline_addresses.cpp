@@ -392,10 +392,120 @@ void verify_dm_programs(const sharc::CompileOptions &options,
   }
 }
 
+constexpr unsigned raw_bits = 8;
+constexpr std::uint64_t one = std::uint64_t{1} << raw_bits;
+constexpr std::uint64_t compute_field = 0x7fffff;
+constexpr std::uint64_t always = std::uint64_t{31} << 33;
+constexpr auto fetch_add = read_fetch | (fixture::add(2, 0, 3) & compute_field);
+constexpr auto decode_add = read_decode | (fixture::add(1, 1, 3) & compute_field);
+constexpr auto decode_slot_add = decode_add | always;
+
+void seed_parallel(sharc::Core &core, LinearCase input) {
+  core.reset(start);
+  auto state = core.registers();
+  state.mode1 = input.mode;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto &peer = state.pe[lane];
+    peer.astat = (input.predicates & (1U << lane)) != 0 ? zero : 0U;
+    peer.data[0][0] = (1U + lane) * one;
+    peer.data[0][1] = (4U + lane) * one;
+    peer.data[0][2] = initial;
+    peer.data[0][3] = 2 * one;
+  }
+  core.set_registers(state);
+}
+
+void verify_pipeline_compute(sharc::Core &core, bool fetch, LinearCase input) {
+  seed_parallel(core, input);
+  const auto before = core.registers();
+  const auto saved = core.save();
+  check(fixture::completed(core.run(1), 1, 1), "Parallel pipeline read changed its issue clock");
+  const auto output = core.registers();
+  const auto destination = fetch ? 0U : 1U;
+  const auto address = std::uint64_t{start + (fetch ? 4U : 2U)} << raw_bits;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const auto &initial_lane = before.pe[lane];
+    const auto &actual = output.pe[lane];
+    const bool active = lane == 0 || input.mode == simd;
+    const bool selected = active && (fetch || (input.predicates & (1U << lane)) != 0);
+    check(actual.data[0][destination] == (selected ? address : initial_lane.data[0][destination]) &&
+              actual.data[0][2] == (fetch && selected ? (3U + lane) * one : initial) &&
+              actual.astat == (selected ? 0U : initial_lane.astat) &&
+              actual.stky == initial_lane.stky && actual.data[0][3] == 2 * one,
+          "Pipeline read or parallel ADD changed its predicate, old operand or transfer priority");
+  }
+  check(output.pc == start + 1 && fixture::completed(core.run(1), 1, 1),
+        "The continuation after a parallel pipeline read changed");
+  const auto exact = core.state();
+  core.restore(saved);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == exact,
+        "A grouped parallel pipeline sample changed the result or progress");
+}
+
+void verify_pipeline_compute_slots(sharc::Core &core, std::uint32_t mode) {
+  seed_parallel(core, {.mode = mode, .predicates = 3U});
+  constexpr auto target = start + 5;
+  constexpr auto first = std::uint64_t{target + 1} << raw_bits;
+  constexpr auto second = std::uint64_t{target} << raw_bits;
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == start + 2,
+        "The first parallel delay slot changed the native bound");
+  const auto slot = core.save();
+  const auto checked_first_slot = core.registers();
+  const auto finish = [&] {
+    check(fixture::completed(core.run(1), 1, 2) && core.registers().pc == target,
+          "The second parallel delay slot changed the redirect clocks");
+    const auto result = core.registers();
+    for (unsigned lane = 0; lane < 2; ++lane) {
+      const bool selected = lane == 0 || mode == simd;
+      const auto &data = result.pe[lane].data[0];
+      check(checked_first_slot.pe[lane].data[0][0] == (selected ? first : (1U + lane) * one) &&
+                data[0] == checked_first_slot.pe[lane].data[0][0] &&
+                data[1] == (selected ? second : (4U + lane) * one) &&
+                data[2] == (selected ? (3U + lane) * one : initial) &&
+                result.pe[lane].astat == (selected ? 0U : zero),
+            "Parallel delayed reads changed the fetched address, old operand or move result");
+    }
+  };
+  finish();
+  const auto exact = core.state();
+  core.restore(slot);
+  finish();
+  check(core.state() == exact, "Parallel delayed pipeline snapshots lost the pending redirect");
+}
+
+void verify_pipeline_compute_programs(const sharc::CompileOptions &options,
+                                      bool prepare_only,
+                                      bool install_only) {
+  for (const auto word : {fetch_add, decode_add, delayed_jump}) {
+    const bool delayed = word == delayed_jump;
+    const std::array words{
+        word, delayed ? fetch_add : nop, delayed ? decode_slot_add : nop, nop, nop, nop};
+    fixture::Program program(words);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto image = sharc::Core::compile(program.code, options);
+    sharc::Core core(program.memory(), options.mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const auto mode : {0U, simd}) {
+      if (delayed) {
+        verify_pipeline_compute_slots(core, mode);
+        continue;
+      }
+      for (unsigned mask = 0; mask < 4; ++mask) {
+        verify_pipeline_compute(core, word == fetch_add, {.mode = mode, .predicates = mask});
+      }
+    }
+  }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
+  verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_dm_programs(options, prepare_only, install_only);
   verify_dm_delayed_programs(options, prepare_only, install_only);
   verify_register_delay_programs(options, prepare_only, install_only);

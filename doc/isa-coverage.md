@@ -1314,6 +1314,10 @@ the target in both slots, Decode into the target in the second slot,
 SISD and SIMD predicates, false jumps, bounded retirement and snapshot
 replay in both numerical modes. A first-slot DADDR read and reads in
 unqualified loop or transfer contexts stop at the issuing instruction.
+Classic Type 5a also permits the qualified reads alongside a fixed ALU
+operation. Installed fixtures compare original register operands, transfer
+write priority on an aliased destination, arithmetic flags, SISD and SIMD,
+and the redirected stage samples in bounded execution.
 Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and
