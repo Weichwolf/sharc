@@ -1093,7 +1093,7 @@ void validate_loop(const Instruction &op, std::string_view identity) {
       reject(op, identity, FaultReason::invalid_encoding, "reserved register-count bits");
     }
     const auto reg = count_register(op);
-    if (!data_register(reg) && !dag_register(reg) && !user_status(reg)) {
+    if (!ordinary_ureg(reg) && !direct_control_write_slot(reg)) {
       reject(
           op, identity, FaultReason::unsupported_instruction, "DO count register is unqualified");
     }
