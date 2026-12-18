@@ -816,7 +816,11 @@ Separate Classic Type 9a and two-parcel VISA Type 9b fixtures without parallel
 compute check the signed index modifier, unchanged DAG state, both branch
 decisions, two VISA caller slots and the tagged continuation. Plain Classic
 Type 11a and compact Type 11c RTS sample the same pin. Their installed fixtures check the saved call frame,
-untaken fallthrough and snapshot replay in SISD and SIMD. RTI also accepts
+untaken fallthrough and snapshot replay in SISD and SIMD. FLAG-qualified
+Classic and VISA RTS (LR) restore a Classic counted loop after the saved
+call. Immediate and delayed cases exercise both pin polarities, compute,
+return slots, a retained frame on a false predicate and snapshot replay.
+RTI also accepts
 pin predicates in Classic, full-width VISA and compact VISA
 (Programming Reference 2.4, pages 9-44 through 9-47).
 The installed fixtures verify taken and untaken paths, the sampled pin

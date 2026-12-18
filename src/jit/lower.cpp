@@ -1048,10 +1048,11 @@ unsigned branch_modifier(const Instruction &op) {
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
   const auto type = instruction.type;
-  const bool plain_return = type == return_branch_type && !return_reenters_loop(instruction) &&
-                            instruction.compute.kind == ComputeKind::none;
+  const bool flag_return =
+      type == return_branch_type &&
+      (!interrupt_return(instruction) || instruction.compute.kind == ComputeKind::none);
   const bool flag_transfer = (type == direct_branch_type || type == computed_branch_type ||
-                              type == conditional_loop_type || plain_return) &&
+                              type == conditional_loop_type || flag_return) &&
                              !loop_abort(instruction);
   if (flag_condition(branch_condition(instruction)) && type != conditional_compute_type &&
       type != register_move_type && type != register_modify_type && type != immediate_shift_type &&
