@@ -93,6 +93,10 @@ endpoint at a 14-parcel displacement. Strict and FastFP32 both check
 the preceding AZ/AN sample against a conflicting result from the current
 instruction, the mixed-width fetch redirection, two exit clocks and
 exact state after a 15-clock grant and snapshot replay.
+Forward VISA DO also accepts AC and NOT AC. The four- and six-instruction
+fixtures wrap a 32-bit ADD on different turns for the two predicates. The
+next ADD produces the opposite carry. The checks compare both carry samples,
+the full-width loop tail, mixed-width refill and exact snapshot replay.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
