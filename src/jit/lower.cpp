@@ -3216,7 +3216,7 @@ llvm::Value *Lowering::read_stack_register(const Values &values, unsigned reg) {
 std::optional<DelayedPipelineRead> Lowering::delayed_pipeline_read(const Instruction &op,
                                                                    unsigned reg) const {
   if (op.instruction_set != InstructionSet::isa ||
-      (!single_memory_transfer(op) && !conditional_memory(op))) {
+      (op.type != register_move_type && !single_memory_transfer(op) && !conditional_memory(op))) {
     return {};
   }
   const auto first = delay_starts_.find(op.address);
