@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "../support/check.hpp"
+#include "../support/isa.hpp"
+
+#include <array>
+#include <cstdint>
+#include <sharc/core.hpp>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using fixture::check;
+constexpr auto start = fixture::code_address;
+constexpr std::uint64_t read_fetch = 0x763e00000000;  // R0 = FADDR.
+constexpr std::uint64_t read_decode = 0x760080800000; // IF EQ R1 = DADDR.
+constexpr std::uint64_t write_fetch = 0x703e30000000; // FADDR = R0.
+constexpr std::uint64_t nop = 0;
+constexpr std::uint32_t simd = 1U << 21;
+constexpr std::uint32_t zero = 1U;
+constexpr std::uint64_t initial = 0x52;
+constexpr std::uint64_t expected_fetch = 0x10400;
+constexpr std::uint64_t expected_decode = 0x10300;
+constexpr std::uint64_t delayed_jump = 0x063e04000105;
+constexpr std::uint64_t count_twice = 0x0c0002000005;
+constexpr unsigned full_instruction_bits = 48;
+constexpr std::array linear{read_fetch, read_decode, nop, nop, nop};
+constexpr std::array delay{delayed_jump, read_decode, nop, nop, nop, nop};
+constexpr std::array loop{count_twice, read_fetch, nop, nop, nop, nop, nop};
+
+void check_read_only(const sharc::CompileOptions &options) {
+  const fixture::Program program(std::array{write_fetch});
+  try {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+  } catch (const sharc::PreparationError &error) {
+    const auto &fault = error.fault();
+    check(fault.address == start && fault.instruction == write_fetch &&
+              fault.instruction_bits == full_instruction_bits,
+          "A read-only FADDR write lost its raw instruction or PC");
+    return;
+  }
+  throw std::runtime_error("Accepted a write to FADDR");
+}
+
+struct LinearCase {
+  std::uint32_t mode{};
+  unsigned predicates{};
+};
+
+void verify_linear(sharc::Core &core, LinearCase input) {
+  const auto [mode, predicates] = input;
+  core.reset(start);
+  auto registers = core.registers();
+  registers.mode1 = mode;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto &peer = registers.pe[lane];
+    peer.astat = (predicates & (1U << lane)) != 0 ? zero : 0;
+    peer.data[0][0] = peer.data[0][1] = initial;
+  }
+  core.set_registers(registers);
+  const auto snapshot = core.save();
+  for (const bool grouped : {false, true}) {
+    core.restore(snapshot);
+    if (grouped) {
+      check(fixture::completed(core.run(2), 2, 2), "A native pair changed pipeline read timing");
+    } else {
+      check(fixture::completed(core.run(1), 1, 1) && fixture::completed(core.run(1), 1, 1),
+            "A scalar bound changed pipeline read timing");
+    }
+    const auto &result = core.registers();
+    for (unsigned lane = 0; lane < 2; ++lane) {
+      const auto &peer = result.pe[lane];
+      const bool active = lane == 0 || mode == simd;
+      const bool decode = active && (predicates & (1U << lane)) != 0;
+      check(peer.data[0][0] == (active ? expected_fetch : initial) &&
+                peer.data[0][1] == (decode ? expected_decode : initial) &&
+                peer.astat == registers.pe[lane].astat,
+            "Classic FADDR or DADDR lost the sampled address, predicate or raw lane");
+    }
+    check(result.pc == start + 2, "Pipeline address read moved the continuation");
+  }
+}
+
+void verify_held(sharc::Core &core, std::uint64_t instruction, bool delayed) {
+  core.reset(start);
+  auto registers = core.registers();
+  registers.pe[0].astat = zero;
+  registers.pe[0].data[0][0] = registers.pe[0].data[0][1] = initial;
+  core.set_registers(registers);
+  const auto result = core.run(32);
+  const auto &fault = result.fault;
+  const auto data = core.registers().pe[0].data[0];
+  if (!result.has_fault || result.progress.instructions != 1 ||
+      fault.reason != sharc::FaultReason::unsupported_feature || fault.address != start + 1 ||
+      fault.instruction != instruction || fault.instruction_bits != full_instruction_bits ||
+      data[0] != initial || data[1] != initial) {
+    const std::string_view context = delayed ? "Delayed JUMP" : "Counted DO";
+    throw std::runtime_error(std::string(context) +
+                             ": expected the second instruction to refuse; " + "retired " +
+                             std::to_string(result.progress.instructions) + ", PC " +
+                             std::to_string(core.registers().pc) + ", " + fault.detail);
+  }
+  if (delayed) {
+    core.reset(start);
+    auto skipped = core.registers();
+    skipped.pe[0].astat = 0;
+    core.set_registers(skipped);
+    check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == start + 2,
+          "A skipped predicate should leave the pending delayed JUMP executable");
+  }
+}
+
+void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
+  const sharc::CompileOptions options{
+      .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
+  check_read_only(options);
+  const std::array<std::span<const std::uint64_t>, 3> programs{linear, delay, loop};
+  for (const auto words : programs) {
+    fixture::Program program(words);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    sharc::Core core(program.memory(), mode);
+    core.reset(start);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    if (words[0] == delayed_jump) {
+      verify_held(core, read_decode, true);
+    } else if (words[0] == count_twice) {
+      verify_held(core, read_fetch, false);
+    } else {
+      for (const auto mode1 : {0U, simd}) {
+        for (unsigned predicates = 0; predicates < 4; ++predicates) {
+          verify_linear(core, {.mode = mode1, .predicates = predicates});
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  return fixture::run_test([&] {
+    const auto command = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+    const bool prepare_only = command == "--prepare-only";
+    const bool install_only = command == "--install-only";
+    check(argc == 1 || prepare_only || install_only, "Unexpected pipeline test option");
+    for (const auto mode : fixture::numeric_modes) {
+      verify_programs(mode, prepare_only, install_only);
+    }
+  });
+}

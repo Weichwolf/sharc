@@ -927,8 +927,10 @@ seven-word body saw the active frame. LADDR and CURLCNTR return
 `0xffffffff` when empty (pp. 4-48–4-49). Native tests also check unpaired
 stores and a retained stack word from an owner-provided stack.
 
-FADDR and DADDR remain open for guest reads. In the simulator, ordinary
-register transfers saw PC+4 and PC+2 in linear code. Another 36 probes
+Ordinary register transfers saw FADDR at PC+4 and DADDR at PC+2 in
+linear Classic code. The core uses these offsets for qualified Type 5a
+register reads. Programming Reference 2.4, p. A-9, shows the same
+Fetch1 and Decode addresses. Another 36 simulator probes
 compared absolute and post-modifying DM and PM stores in linear code and
 both slots of a taken delayed branch. Linear DM stores matched the register
 transfers. Linear PM stores saw PC+3 and PC+1. In the delay slots, DM stores
