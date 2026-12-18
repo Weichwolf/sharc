@@ -13,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -2896,8 +2897,10 @@ constexpr std::uint32_t entry = 0x120940;
 constexpr std::uint64_t unit = 1U << 8;
 constexpr std::uint32_t zero = 1;
 constexpr std::uint32_t negative = 4;
-constexpr std::uint32_t comparison_flags = zero | negative;
+constexpr std::uint32_t carry = 8;
+constexpr std::uint32_t alu_flags = zero | negative | carry;
 constexpr std::uint32_t complement_condition = 16;
+constexpr std::uint32_t carry_condition = 3;
 
 struct Comparison {
   std::uint32_t encoding;
@@ -2917,13 +2920,28 @@ constexpr std::array comparisons{
         .encoding = complement_condition + 2, .initial = -1, .increment = 1, .competing = -2},
 };
 
+// Table 10-4. Unsigned wrap changes AC on the second pass, while the
+// following ADD writes the opposite carry before the loop returns to its body.
+constexpr std::array carry_tests{
+    Comparison{.encoding = carry_condition, .initial = -2, .increment = 1, .competing = 0},
+    Comparison{.encoding = complement_condition + carry_condition,
+               .initial = -1,
+               .increment = 1,
+               .competing = -2},
+};
+
 constexpr std::uint64_t raw(std::int32_t value) {
   return std::uint64_t{static_cast<std::uint32_t>(value)} << 8U;
 }
 
-constexpr std::uint32_t flags(std::int32_t value) {
-  if (value == 0) { return zero; }
-  return value < 0 ? negative : 0U;
+constexpr std::uint32_t flags(std::int32_t value, std::int32_t addend) {
+  constexpr std::uint64_t maximum_word = std::numeric_limits<std::uint32_t>::max();
+  const auto sum =
+      std::uint64_t{static_cast<std::uint32_t>(value)} + static_cast<std::uint32_t>(addend);
+  const auto result = value + addend;
+  const auto carry_bit = sum > maximum_word ? carry : 0U;
+  if (result == 0) { return carry_bit | zero; }
+  return carry_bit | (result < 0 ? negative : 0U);
 }
 
 fixture::Program make_program(Comparison test, bool short_second) {
@@ -2985,14 +3003,14 @@ void verify(sharc::ExecutionMode mode, Comparison test, bool short_second) {
             core.registers().loop_address_depth == 1,
         "VISA comparison loop did not execute one full turn and the short word on the second turn");
   check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == entry + 9 - shift &&
-            (core.registers().pe[0].astat & comparison_flags) == flags(second) &&
+            (core.registers().pe[0].astat & alu_flags) == flags(first, test.increment) &&
             core.registers().loop_address_depth == 1,
         "VISA comparison loop did not preserve the preceding comparison flags until the "
         "terminating sample");
   const auto sampled = core.save();
   check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == entry + 12 - shift &&
             core.registers().faddr == continuation &&
-            (core.registers().pe[0].astat & comparison_flags) == flags(competing_second) &&
+            (core.registers().pe[0].astat & alu_flags) == flags(test.competing + 1, 1) &&
             core.registers().loop_address_depth == 0,
         "VISA comparison loop ignored the preceding comparison flags or did not redirect to the "
         "short continuation");
@@ -3059,6 +3077,16 @@ void visa_arithmetic_loops() {
   visa_short_arithmetic_loops();
   for (const auto mode : fixture::numeric_modes) {
     for (const auto test : visa_forward_arithmetic::comparisons) {
+      visa_forward_arithmetic::verify(mode, test, false);
+      visa_forward_arithmetic::verify(mode, test, true);
+      visa_forward_arithmetic::four_instruction_body(mode, test);
+    }
+  }
+}
+
+void visa_carry_loops() {
+  for (const auto mode : fixture::numeric_modes) {
+    for (const auto test : visa_forward_arithmetic::carry_tests) {
       visa_forward_arithmetic::verify(mode, test, false);
       visa_forward_arithmetic::verify(mode, test, true);
       visa_forward_arithmetic::four_instruction_body(mode, test);
@@ -6905,9 +6933,7 @@ void owner_boundary_forms() {
   }
 }
 
-} // namespace
-
-int main() {
+int run_control_suite() {
   return fixture::run_test([] {
     owner_boundary_forms();
     branch_boundaries();
@@ -7026,5 +7052,19 @@ int main() {
     }
     mode_load_before_interrupt_return();
     visa_code_alias();
+  });
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc == 1) {
+    const auto carry = fixture::run_test(visa_carry_loops);
+    return carry == 0 ? run_control_suite() : carry;
+  }
+  return fixture::run_test([&] {
+    check(argc == 2 && std::string_view(argv[1]) == "--visa-carry-loops",
+          "Expected --visa-carry-loops or no arguments");
+    visa_carry_loops();
   });
 }
