@@ -208,8 +208,18 @@ enum ControlSlot : std::uint8_t {
   timer_count_written,
   io_instruction_pc,
   io_instruction_clock,
-  stop_before_owner_io,
+  owner_boundary_mask,
+  last_instruction_start,
   control_count
+};
+
+enum OwnerBoundary : std::uint8_t {
+  no_owner_boundary = 0,
+  declared_owner_boundary = 1U,
+  callback_owner_boundary = 2U,
+  control_owner_boundary = 4U,
+  all_io_boundaries = declared_owner_boundary | callback_owner_boundary,
+  local_io_boundaries = declared_owner_boundary | control_owner_boundary
 };
 enum class NativeExit : std::uint8_t {
   bound,

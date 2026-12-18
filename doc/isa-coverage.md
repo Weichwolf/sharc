@@ -1321,6 +1321,17 @@ repeated refusal to advance the untouched packet, selected SIMD lanes and
 parallel PM I/O with a native DM store. A regular grant then observes the
 same issue clock and ordered effects in Strict and FastFP32.
 
+The owner-local callback fixtures check private RAM access, declared and
+timed control stops, and the issue clock after a grouped absolute or indirect
+JUMP. A DAG dependency adds two CCLKs to a grouped prefix before JUMP.
+A bounded fixed-point JUMP checks the final issue before its refill.
+An IRQ2 fixture holds RTI with the in-service frame intact and replays the
+return across a snapshot under ordinary dispatch.
+The mixed Classic/VISA fixture replays the saved VISA continuation with
+16-, 32- and 48-bit instructions in the same grant and compares the two
+owner cuts with the scalar clock and register sequence. It also verifies
+addressed refusal of interior parcels and a truncated full-width JUMP.
+
 ## S2 independent expectations (complete milestone, numerical gaps retained)
 
 `test/support/reference.py` supplies a separate exact integer/rational numeric

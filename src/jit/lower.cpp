@@ -361,6 +361,15 @@ struct PipelineEffects {
   llvm::Value *stall{}, *tag{};
 };
 
+struct InstructionCompletion {
+  PipelineEffects pipeline;
+  llvm::Value *old_status{}, *prior_stalls{};
+};
+
+struct Retirement {
+  llvm::Value *count{}, *cycles{}, *final_issue_offset{};
+};
+
 struct RegisterMove {
   unsigned source{}, destination{};
   bool swap{};
@@ -1532,7 +1541,8 @@ constexpr std::size_t instruction_remaining_value = sticky_value + 1;
 constexpr std::size_t cycle_remaining_value = instruction_remaining_value + 1;
 constexpr std::size_t cycle_overrun_value = cycle_remaining_value + 1;
 constexpr std::size_t credit_value = cycle_overrun_value + 1;
-constexpr std::size_t hazard_value = credit_value + 1;
+constexpr std::size_t retirement_stamp_value = credit_value + 1;
+constexpr std::size_t hazard_value = retirement_stamp_value + 1;
 constexpr std::size_t extra_cycles_value = hazard_value + 1;
 constexpr std::size_t pc_stack_depth_value = extra_cycles_value + 1;
 constexpr std::size_t interrupt_latch_value = pc_stack_depth_value + 1;
@@ -1985,6 +1995,7 @@ private:
     result.block = llvm::BasicBlock::Create(module_.getContext(), name, function_);
     llvm::IRBuilder<> start(result.block);
     for (std::size_t i = 0; i < state_value_count; ++i) {
+      if (i == retirement_stamp_value && !owner_io_boundaries_) { continue; }
       if (i >= fifo_value ? !uses_fifo_ : i >= accumulator_value && !uses_multiplier_) { continue; }
       if (i >= index_value && i < accumulator_value && dag_[i - index_value] == nullptr) {
         continue;
@@ -2162,7 +2173,15 @@ private:
   void finish_instruction(Values values, const Instruction &op, std::uint32_t next, bool partial);
   void observe_program_cache_access();
   void readmit(const Values &values, std::uint32_t next);
-  void credit(Values &values, llvm::Value *count, llvm::Value *cycles, bool partial);
+  void credit(Values &values,
+              llvm::Value *count,
+              llvm::Value *cycles,
+              bool partial,
+              llvm::Value *final_issue_offset = nullptr);
+  void stamp_retirement(Values &values, Retirement retirement);
+  llvm::Value *retirement_stamp_address();
+  llvm::Value *group_issue_offset(llvm::Value *count, const InstructionCompletion &completion);
+  void initial_grant_values(Values &values);
   void block_interrupt_after_loop_sample(const Values &values, llvm::Value *clocks = nullptr);
   llvm::Value *short_sample_shadow(const Values &values, llvm::Value *late_sample, bool credited);
   void advance_lce(llvm::Value *cycles, std::size_t slot);
@@ -2171,8 +2190,7 @@ private:
                 const Instruction &op,
                 bool partial,
                 llvm::Value *lanes,
-                PipelineEffects pipeline,
-                llvm::Value *old_status);
+                const InstructionCompletion &completion);
   void
   delayed_slot(const Values &values, const Instruction &op, bool partial, llvm::Value *old_status);
   void redirect(Values values, const Instruction &op, llvm::Value *target, bool partial);
@@ -2468,6 +2486,7 @@ private:
   std::pair<llvm::Value *, llvm::Value *> plan_pointer(const MemoryMove &move,
                                                        llvm::Value *address);
   void emit_instruction(std::size_t i, const std::optional<BlockCost> &grant, bool dead_status);
+  void emit_partial_instruction(std::size_t i);
   [[nodiscard]] std::vector<bool> dead_alu_status() const;
   void plan_loops();
   void complete_loop(Values values, const Instruction &op);
@@ -5011,8 +5030,9 @@ void Lowering::guard_owner_io(const Values &values,
   if (uses_owner == builder_.getFalse()) { return; }
   auto *limit = builder_.CreateGEP(builder_.getInt64Ty(),
                                    function_->getArg(unit_controls),
-                                   builder_.getInt64(stop_before_owner_io));
-  auto *stop = builder_.CreateIsNotNull(builder_.CreateLoad(builder_.getInt64Ty(), limit));
+                                   builder_.getInt64(owner_boundary_mask));
+  auto *mask = builder_.CreateLoad(builder_.getInt64Ty(), limit);
+  auto *stop = builder_.CreateIsNotNull(builder_.CreateAnd(mask, callback_owner_boundary));
   auto *allowed = builder_.CreateNot(builder_.CreateAnd(stop, uses_owner));
   instruction_guard(values, op, allowed, partial, NativeExit::owner_io);
 }
@@ -6110,7 +6130,15 @@ void Lowering::return_to_caller(Values values, llvm::Value *target, bool partial
   exit(values, target, NativeExit::returned);
 }
 
-void Lowering::credit(Values &values, llvm::Value *count, llvm::Value *cycles, bool partial) {
+void Lowering::credit(Values &values,
+                      llvm::Value *count,
+                      llvm::Value *cycles,
+                      bool partial,
+                      llvm::Value *final_issue_offset) {
+  if (owner_io_boundaries_) {
+    stamp_retirement(values,
+                     {.count = count, .cycles = cycles, .final_issue_offset = final_issue_offset});
+  }
   for (const auto slot : lce_slots_) { advance_lce(cycles, slot); }
   values[instruction_remaining_value] =
       builder_.CreateSub(values[instruction_remaining_value], count);
@@ -6122,6 +6150,53 @@ void Lowering::credit(Values &values, llvm::Value *count, llvm::Value *cycles, b
         builder_.CreateBinaryIntrinsic(llvm::Intrinsic::usub_sat, cycles, available);
   }
   values[cycle_remaining_value] = remaining;
+  values[extra_cycles_value] = builder_.getInt64(0);
+}
+
+void Lowering::stamp_retirement(Values &values, Retirement retirement) {
+  const auto [count, cycles, final_issue_offset] = retirement;
+  if (final_issue_offset != nullptr) {
+    values[retirement_stamp_value] = builder_.CreateAdd(elapsed_cycles(values), final_issue_offset);
+    return;
+  }
+  // Each instruction consumes at least one CCLK. A unit-cost aggregate
+  // therefore has a known last start. A single instruction starts before its
+  // stalls and refill, just as it would in a one-instruction grant.
+  auto *unit_cost = builder_.CreateICmpEQ(count, cycles);
+  auto *known = builder_.CreateOr(unit_cost, builder_.CreateICmpEQ(count, builder_.getInt64(1)));
+  auto *offset = builder_.CreateSelect(unit_cost, count, builder_.getInt64(1));
+  auto *one_based = builder_.CreateSelect(
+      known, builder_.CreateAdd(elapsed_cycles(values), offset), builder_.getInt64(0));
+  values[retirement_stamp_value] = builder_.CreateSelect(
+      builder_.CreateIsNull(count), values[retirement_stamp_value], one_based);
+}
+
+llvm::Value *Lowering::retirement_stamp_address() {
+  return builder_.CreateGEP(builder_.getInt64Ty(),
+                            function_->getArg(unit_controls),
+                            builder_.getInt64(last_instruction_start));
+}
+
+llvm::Value *Lowering::group_issue_offset(llvm::Value *count,
+                                          const InstructionCompletion &completion) {
+  if (!owner_io_boundaries_ || completion.prior_stalls == nullptr) { return nullptr; }
+  // Count includes the final instruction and supplies the one-based offset.
+  return builder_.CreateAdd(count, completion.prior_stalls);
+}
+
+void Lowering::initial_grant_values(Values &values) {
+  values[instruction_remaining_value] = function_->getArg(unit_instructions);
+  values[cycle_remaining_value] = function_->getArg(unit_cycles);
+  values[cycle_overrun_value] = function_->getArg(unit_cycle_overrun);
+  values[credit_value] = builder_.getInt64(0);
+  // A tail dispatch may already have retired work in this native call.
+  if (owner_io_boundaries_) {
+    values[retirement_stamp_value] =
+        builder_.CreateLoad(builder_.getInt64Ty(), retirement_stamp_address());
+  }
+  values[loop_grant_value] = builder_.getInt64(0);
+  values[loop_remaining_value] = builder_.getInt64(0);
+  values[tail_value] = builder_.getFalse();
   values[extra_cycles_value] = builder_.getInt64(0);
 }
 
@@ -6355,17 +6430,20 @@ void Lowering::complete(Values values,
                         const Instruction &op,
                         bool partial,
                         llvm::Value *lanes,
-                        PipelineEffects pipeline,
-                        llvm::Value *old_status) {
+                        const InstructionCompletion &completion) {
   if (!partial && loop_ends_.contains(addresses_.at(op.address))) {
     complete_loop(values, op);
     return;
   }
+  const auto &pipeline = completion.pipeline;
+  auto *old_status = completion.old_status;
   auto *count = partial ? builder_.getInt64(1) : values[credit_value];
+  auto *final_issue = group_issue_offset(count, completion);
   const auto next = next_pc(op);
   if (!branch(op)) {
     retire_short_observation(op.address);
-    credit(values, count, builder_.CreateAdd(count, values[extra_cycles_value]), partial);
+    credit(
+        values, count, builder_.CreateAdd(count, values[extra_cycles_value]), partial, final_issue);
     finish_instruction(values, op, next, partial);
     return;
   }
@@ -6398,7 +6476,7 @@ void Lowering::complete(Values values,
   if (delayed(op)) {
     if (target == nullptr) { target = builder_.getInt32(branch_target(op)); }
     branch_values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
-    credit(branch_values, count, cycles, partial);
+    credit(branch_values, count, cycles, partial, final_issue);
     auto *fetch =
         jump_refills_.contains(op.address)
             ? jump_fetch(branch_values, target, op, target, {.clock = 0, .clocks_retired = 1})
@@ -6420,7 +6498,8 @@ void Lowering::complete(Values values,
     credit(branch_values,
            count,
            builder_.CreateAdd(cycles, builder_.getInt64(branch_penalty)),
-           partial);
+           partial,
+           final_issue);
     redirect(branch_values, op, target, partial);
   }
   builder_.SetInsertPoint(fallthrough);
@@ -6435,7 +6514,8 @@ void Lowering::complete(Values values,
       hardware_ends_.contains(op.address) || reentry_calls_.contains(op.address)) {
     loop_retirement(values, op, old_status, partial);
   }
-  credit(values, count, builder_.CreateAdd(count, values[extra_cycles_value]), partial);
+  credit(
+      values, count, builder_.CreateAdd(count, values[extra_cycles_value]), partial, final_issue);
   finish(values, next, partial);
 }
 
@@ -6580,11 +6660,19 @@ bool Lowering::sequencer_boundary(std::uint32_t pc) const {
 }
 
 void Lowering::guard_native_instruction(Values &values, const Instruction &op, bool partial) {
+  std::uint64_t mask{};
   if (std::ranges::contains(variant_.owner_boundaries, op.address)) {
+    mask |= declared_owner_boundary;
+  }
+  if (owner_io_boundaries_ && timed_control_writes_.contains(op.address)) {
+    mask |= control_owner_boundary;
+  }
+  if (mask != 0) {
     auto *slot = builder_.CreateGEP(builder_.getInt64Ty(),
                                     function_->getArg(unit_controls),
-                                    builder_.getInt64(stop_before_owner_io));
-    auto *allowed = builder_.CreateIsNull(builder_.CreateLoad(builder_.getInt64Ty(), slot));
+                                    builder_.getInt64(owner_boundary_mask));
+    auto *state = builder_.CreateLoad(builder_.getInt64Ty(), slot);
+    auto *allowed = builder_.CreateIsNull(builder_.CreateAnd(state, mask));
     instruction_guard(values, op, allowed, partial, NativeExit::owner_io);
   }
   guard_deferred_loop(values, op, partial);
@@ -8196,6 +8284,9 @@ void Lowering::readmit(const Values &values, std::uint32_t next) {
 void Lowering::emit_exit() {
   builder_.SetInsertPoint(exit_.block);
   const auto values = exit_.values();
+  if (owner_io_boundaries_) {
+    builder_.CreateStore(values[retirement_stamp_value], retirement_stamp_address());
+  }
   for (const auto reg : written_) {
     if (reg < pinned_registers) { continue; }
     store(builder_.CreateExtractElement(values[reg], builder_.getInt32(0)), data_slot(0, reg));
@@ -8395,7 +8486,10 @@ void Lowering::complete_loop(Values values, const Instruction &op) {
   auto *cycles = builder_.CreateSub(
       builder_.CreateMul(turns, builder_.getInt64(cost.cycles)),
       builder_.CreateSelect(taken, builder_.getInt64(0), builder_.getInt64(branch_penalty)));
-  credit(values, count, cycles, false);
+  auto *final_issue = owner_io_boundaries_ && fixed_point
+                          ? builder_.CreateSub(cycles, builder_.getInt64(branch_penalty))
+                          : nullptr;
+  credit(values, count, cycles, false, final_issue);
   values[loop_grant_value] = builder_.getInt64(0);
   values[loop_remaining_value] = builder_.getInt64(0);
   auto *tail = llvm::BasicBlock::Create(module_.getContext(), "cold.loop.tail", function_);
@@ -8608,6 +8702,7 @@ void Lowering::emit_instruction(std::size_t i,
   jump(fast_[i], values);
   builder_.SetInsertPoint(fast_[i].block);
   values = fast_[i].values();
+  auto *const prior_stalls = values[extra_cycles_value];
   guard_native_instruction(values, op, false);
   auto *lanes = branch_lanes(values, op, false);
   auto pipeline = begin_pipeline(values, op, lanes, false);
@@ -8625,10 +8720,19 @@ void Lowering::emit_instruction(std::size_t i,
   if (costs_[i].instructions > 1) {
     jump(fast_[i + 1], values);
   } else {
-    complete(values, op, false, lanes, pipeline, old_status);
+    complete(values,
+             op,
+             false,
+             lanes,
+             {.pipeline = pipeline, .old_status = old_status, .prior_stalls = prior_stalls});
   }
+  emit_partial_instruction(i);
+}
+
+void Lowering::emit_partial_instruction(std::size_t i) {
+  const auto &op = instructions_[i];
   builder_.SetInsertPoint(partial_[i].block);
-  values = partial_[i].values();
+  auto values = partial_[i].values();
   auto *execute = llvm::BasicBlock::Create(
       module_.getContext(), "cold.execute." + std::to_string(i), function_);
   auto *bound =
@@ -8646,9 +8750,9 @@ void Lowering::emit_instruction(std::size_t i,
   guard_native_instruction(values, op, true);
   if (branch(op)) { delayed_slot(values, op, true, values[status_value]); }
   check_loop_end(values, op, true);
-  lanes = branch_lanes(values, op, true);
-  pipeline = begin_pipeline(values, op, lanes, true);
-  old_status = values[status_value];
+  auto *lanes = branch_lanes(values, op, true);
+  const auto pipeline = begin_pipeline(values, op, lanes, true);
+  auto *old_status = values[status_value];
   instruction(values, op, true, pipeline.stall);
   if (!branch(op)) {
     retire_pipeline(values, pipeline);
@@ -8662,7 +8766,7 @@ void Lowering::emit_instruction(std::size_t i,
            true);
     jump(partial_[i + 1], values);
   } else {
-    complete(values, op, true, lanes, pipeline, old_status);
+    complete(values, op, true, lanes, {.pipeline = pipeline, .old_status = old_status});
   }
 }
 
@@ -8687,7 +8791,9 @@ void Lowering::build_instruction_nodes() {
         writes_mode(op) || writes_lirptl_bits(op) || writes_timer_enable(op)) {
       timed_control_writes_.insert(op.address);
     }
-    if (flush_cache(op)) { timed_control_writes_.insert(op.address); }
+    if (flush_cache(op) || (owner_io_boundaries_ && interrupt_return(op))) {
+      timed_control_writes_.insert(op.address);
+    }
     unsigned control{};
     if (writes_interrupt_bits(op)) {
       control = system_bit_register(op);
@@ -8775,18 +8881,11 @@ void Lowering::emit() {
   initial[sticky_value] = function_->getArg(unit_sticky);
   load_accumulators(initial);
   load_fifo(initial);
-  initial[instruction_remaining_value] = function_->getArg(unit_instructions);
-  initial[cycle_remaining_value] = function_->getArg(unit_cycles);
-  initial[cycle_overrun_value] = function_->getArg(unit_cycle_overrun);
-  initial[credit_value] = builder_.getInt64(0);
-  initial[loop_grant_value] = builder_.getInt64(0);
-  initial[loop_remaining_value] = builder_.getInt64(0);
-  initial[tail_value] = builder_.getFalse();
+  initial_grant_values(initial);
   initial[astat_written_value] = builder_.getFalse();
   auto *pipeline = function_->getArg(unit_pipeline);
   initial[hazard_value] = builder_.CreateTrunc(pipeline, builder_.getIntNTy(hazard_bits));
   initial[dag_history_value] = builder_.CreateLShr(pipeline, builder_.getInt32(hazard_bits));
-  initial[extra_cycles_value] = builder_.getInt64(0);
   initial[pc_stack_depth_value] = builder_.getInt32(0);
   initial[interrupt_latch_value] = builder_.getInt32(0);
   for (unsigned index = 0; index < dag_.size(); ++index) {

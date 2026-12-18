@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "../support/check.hpp"
+#include "../support/isa.hpp"
+
+#include <array>
+#include <cstdint>
+#include <exception>
+#include <iostream>
+#include <optional>
+#include <sharc/core.hpp>
+#include <sharc/memory.hpp>
+#include <string_view>
+
+namespace {
+using fixture::check;
+
+constexpr std::uint32_t ram = 0x92000;
+constexpr std::uint32_t word = 0x12345678;
+constexpr std::uint32_t flag_level = 1;
+constexpr std::uint32_t flag_enable = 2;
+constexpr std::uint32_t timer_enable = 1U << 5;
+constexpr std::uint64_t deadline = 32;
+constexpr std::uint64_t load = 0xa00000000000 | ram;
+constexpr std::uint64_t store = 0xa10000000000 | (ram + 1);
+// Two successive toggles can leave the output at the original level.
+constexpr std::uint64_t toggle = 0x144500000000 | flag_level;
+constexpr std::uint64_t nop = 0;
+
+struct Ram {
+  sharc::Core &processor;
+  std::uint64_t written{};
+  std::optional<sharc::IoInstruction> read_at;
+  std::optional<sharc::IoInstruction> write_at;
+
+  sharc::Io callbacks() {
+    return {.owner = this,
+            .read =
+                [](void *owner,
+                   sharc::MemorySpace space,
+                   sharc::MemoryView view,
+                   std::uint32_t address,
+                   std::uint64_t &value) noexcept {
+                  auto &memory = *static_cast<Ram *>(owner);
+                  if (space != sharc::MemorySpace::data || view != sharc::MemoryView::normal_word ||
+                      address != ram) {
+                    return false;
+                  }
+                  value = word;
+                  memory.read_at = memory.processor.current_io_instruction();
+                  return memory.read_at.has_value();
+                },
+            .write =
+                [](void *owner,
+                   sharc::MemorySpace space,
+                   sharc::MemoryView view,
+                   auto address,
+                   auto value) noexcept {
+                  auto &memory = *static_cast<Ram *>(owner);
+                  if (space != sharc::MemorySpace::data || view != sharc::MemoryView::normal_word ||
+                      address != ram + 1) {
+                    return false;
+                  }
+                  memory.written = value;
+                  memory.write_at = memory.processor.current_io_instruction();
+                  return memory.write_at.has_value();
+                }};
+  }
+};
+
+void check_local_callbacks(sharc::ExecutionMode mode, sharc::InstructionSet isa) {
+  constexpr auto first = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120a00;
+  constexpr auto access_cut = 3;
+  constexpr std::array words{load, nop, store, toggle, nop, toggle, nop};
+  const auto visa_selected = isa == sharc::InstructionSet::visa;
+  fixture::Program program(words);
+  auto &variant = program.code.variants.front();
+  auto entry = first;
+  auto step = std::uint32_t{1};
+  if (visa_selected) {
+    // Embedded 48-bit instructions at consecutive VISA parcel ranges.
+    sharc::CodeSpan body;
+    for (auto instruction : words) { fixture::append(body, instruction); }
+    fixture::add_visa_code(program, visa, body.parcels);
+    entry = visa;
+    step = 3;
+    variant.entries = {entry};
+  }
+  const auto marker = entry + (6 * step);
+  variant.owner_boundaries = {marker};
+  variant.layout.regions.push_back(
+      {.first = ram, .count = 2, .storage_id = 1, .byte_stride = sizeof(word)});
+  const auto image = sharc::Core::compile(
+      program.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
+  sharc::Core core({}, mode);
+  Ram backing{.processor = core, .read_at = {}, .write_at = {}};
+  auto memory = program.memory();
+  memory.io = backing.callbacks();
+  core.set_memory(memory);
+  core.reset(entry, isa);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  auto registers = core.registers();
+  registers.flags = flag_enable;
+  core.set_registers(registers);
+
+  const auto ordinary = core.run_until_before_io(deadline);
+  check(ordinary.before_owner_io && fixture::completed(ordinary, 0, 0) && !backing.read_at &&
+            !backing.write_at && !ordinary.last_instruction_start,
+        "The default grant reached a callback");
+  const auto local = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(local.before_owner_io && fixture::completed(local, access_cut, access_cut) &&
+            core.registers().pc == entry + (access_cut * step) &&
+            core.flag_outputs() == flag_enable && backing.written == word &&
+            local.last_instruction_start == access_cut - 1,
+        "The local callback grant did not stop before the first FLAGS toggle");
+  check(backing.read_at ==
+                sharc::IoInstruction{.base_cycle = 0, .pc = entry, .variant = variant.id} &&
+            backing.write_at == sharc::IoInstruction{.base_cycle = 2,
+                                                     .pc = entry + (2 * step),
+                                                     .variant = variant.id},
+        "SHARC RAM callbacks moved from their guest issue clocks");
+
+  check(fixture::completed(core.run(1), 1, 1), "The owner could not retire the FLAGS toggle");
+  const auto saved = core.state();
+  const auto pending = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(pending.before_owner_io && fixture::completed(pending, 0, 0) && core.state() == saved &&
+            !pending.last_instruction_start,
+        "A local grant moved a pending FLAGS effect");
+  check(fixture::completed(core.run(1), 1, 1) && core.flag_outputs() == (flag_enable | flag_level),
+        "The ordinary grant did not publish the delayed FLAGS output");
+  const auto next = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(next.before_owner_io && fixture::completed(next, 0, 0), "The second FLAGS write escaped");
+
+  constexpr auto second_toggle_cycles = 1;
+  check(fixture::completed(core.run(second_toggle_cycles), 1, 1),
+        "The ordinary grant did not retire the second FLAGS write");
+  const auto marker_cut = core.run_until_before_io(deadline);
+  check(marker_cut.before_owner_io && fixture::completed(marker_cut, 0, 0) &&
+            core.registers().pc == marker,
+        "The ordinary I/O grant crossed its declared boundary");
+  const auto held_marker =
+      core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(held_marker.before_owner_io && fixture::completed(held_marker, 0, 0),
+        "A local grant escaped an unsettled FLAG while yielded");
+
+  core.reset(entry, isa);
+  registers = core.registers();
+  registers.mode2 = timer_enable;
+  core.set_registers(registers);
+  const auto timer = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(timer.before_owner_io && fixture::completed(timer, 0, 0),
+        "A local grant moved an active core timer");
+}
+
+void check_branch_retirement_clock() {
+  constexpr auto target = fixture::code_address + 2;
+  constexpr std::uint64_t jump = 0x063e00000000 | target;
+  constexpr std::array words{jump, nop, nop, nop};
+  constexpr std::uint64_t branch_clocks = 4;
+  fixture::Program program(words);
+  auto &variant = program.code.variants.front();
+  variant.owner_boundaries = {target};
+  const auto image =
+      sharc::Core::compile(program.code, {.callbacks = {}, .owner_io_boundaries = true});
+  sharc::Core core(program.memory());
+  sharc::Registers registers;
+  registers.pc = fixture::code_address;
+  fixture::install(core, image, registers);
+  const auto initial = core.save();
+  const auto scalar = core.run(1);
+  check(fixture::completed(scalar, 1, branch_clocks) && core.registers().pc == target,
+        "The scalar owner did not pay the immediate JUMP refill clocks");
+  const auto at_target = core.registers();
+  core.restore(initial);
+
+  const auto grouped = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(grouped.before_owner_io && fixture::completed(grouped, 1, branch_clocks) &&
+            grouped.last_instruction_start == 0 && core.registers() == at_target,
+        "The last retired instruction started before its JUMP refill clocks");
+  const auto held = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(held.before_owner_io && fixture::completed(held, 0, 0) && !held.last_instruction_start,
+        "A zero-work grant reused the previous retirement stamp");
+}
+
+enum class Jump : std::uint8_t { absolute, dag };
+
+void check_group_retirement_clock(Jump form, bool prepare_only) {
+  constexpr auto target = fixture::code_address + 4;
+  constexpr std::uint64_t absolute = 0x063e00000000 | target;
+  constexpr std::uint64_t via_i8 = 0x083e00000000; // JUMP (M8,I8)
+  constexpr std::uint64_t prefix_clocks = 2;
+  constexpr std::uint64_t jump_clocks = 4;
+  const std::array words{
+      fixture::immediate(0, 9), nop, form == Jump::dag ? via_i8 : absolute, nop, nop};
+  fixture::Program program(words);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(target);
+  variant.owner_boundaries = {target};
+  const auto image =
+      sharc::Core::compile(program.code, {.callbacks = {}, .owner_io_boundaries = true});
+  if (prepare_only) { return; }
+  sharc::Core core(program.memory());
+  sharc::Registers registers;
+  registers.pc = fixture::code_address;
+  registers.dag[0][8].index = target;
+  fixture::install(core, image, registers);
+  const auto initial = core.save();
+  for (std::uint64_t i = 0; i < prefix_clocks; ++i) {
+    check(fixture::completed(core.run(1), 1, 1), "The scalar prefix took an unexpected clock");
+  }
+  check(fixture::completed(core.run(1), 1, jump_clocks) && core.registers().pc == target,
+        "The scalar JUMP did not reach the owner boundary");
+  const auto expected = core.registers();
+  core.restore(initial);
+
+  const auto grant = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(grant.before_owner_io &&
+            fixture::completed(grant, prefix_clocks + 1, prefix_clocks + jump_clocks) &&
+            grant.last_instruction_start == prefix_clocks && core.registers() == expected,
+        "The grouped prefix or native dispatch lost the JUMP issue clock");
+}
+
+void check_stalled_prefix_clock(bool prepare_only) {
+  constexpr auto entry = fixture::code_address;
+  constexpr auto marker = entry + 4;
+  constexpr unsigned i7 = 0x17;
+  constexpr std::uint32_t initial_index = 0x00123456;
+  constexpr std::uint64_t modify_i7_by_one = 0x160700000001;
+  constexpr std::uint64_t jump = 0x063e00000000 | marker;
+  constexpr std::uint64_t load_clocks = 1;
+  constexpr std::uint64_t modify_clocks = 3;
+  constexpr std::uint64_t jump_clocks = 4;
+  constexpr auto jump_start = load_clocks + modify_clocks;
+  constexpr auto elapsed = jump_start + jump_clocks;
+  constexpr std::array words{
+      fixture::immediate(i7, initial_index), modify_i7_by_one, jump, nop, nop};
+  fixture::Program program(words);
+  program.code.variants.front().owner_boundaries = {marker};
+  const auto image =
+      sharc::Core::compile(program.code, {.callbacks = {}, .owner_io_boundaries = true});
+  if (prepare_only) { return; }
+  sharc::Core core(program.memory());
+  sharc::Registers registers;
+  registers.pc = entry;
+  fixture::install(core, image, registers);
+  const auto initial = core.save();
+  constexpr auto local = sharc::OwnerIoPolicy::local_callbacks;
+
+  const auto load_step = core.run_until_before_io(load_clocks, local);
+  check(fixture::completed(load_step, 1, load_clocks) && load_step.last_instruction_start == 0 &&
+            core.registers().pc == entry + 1,
+        "The first grant did not reach the I7 dependency");
+  const auto stalled_step = core.run_until_before_io(jump_start, local);
+  check(fixture::completed(stalled_step, 1, modify_clocks) &&
+            stalled_step.last_instruction_start == 0 && core.registers().pc == entry + 2 &&
+            core.registers().dag[0][7].index == initial_index + 1,
+        "MODIFY did not retain its two-clock DAG interlock across the boundary");
+  const auto final_step = core.run_until_before_io(deadline, local);
+  check(final_step.before_owner_io && fixture::completed(final_step, 1, jump_clocks) &&
+            final_step.last_instruction_start == 0 && core.registers().pc == marker,
+        "The split grant did not reach the owner marker");
+  const auto at_marker = core.state();
+  core.restore(initial);
+
+  const auto grouped = core.run_until_before_io(deadline, local);
+  check(grouped.before_owner_io && fixture::completed(grouped, 3, elapsed) &&
+            grouped.last_instruction_start == jump_start && core.state() == at_marker,
+        "The grouped JUMP issue clock lost the stalls of the preceding instruction");
+}
+
+void check_fixed_point_retirement_clock(bool prepare_only) {
+  constexpr std::uint64_t jump = 0x063e00000000 | fixture::code_address;
+  constexpr std::array words{jump};
+  constexpr std::uint64_t turns = 4;
+  constexpr std::uint64_t turn_clocks = 4;
+  constexpr auto total = turns * turn_clocks;
+  fixture::Program program(words);
+  const auto image =
+      sharc::Core::compile(program.code, {.callbacks = {}, .owner_io_boundaries = true});
+  if (prepare_only) { return; }
+  sharc::Core core(program.memory());
+  sharc::Registers registers;
+  registers.pc = fixture::code_address;
+  fixture::install(core, image, registers);
+  const auto initial = core.save();
+  for (std::uint64_t i = 0; i < turns; ++i) {
+    check(fixture::completed(core.run(1), 1, turn_clocks),
+          "A scalar fixed-point turn did not pay its refill clocks");
+  }
+  const auto expected = core.registers();
+  core.restore(initial);
+
+  const auto grant = core.run_until_before_io(total, sharc::OwnerIoPolicy::local_callbacks);
+  check(fixture::completed(grant, turns, total) &&
+            grant.last_instruction_start == total - turn_clocks && core.registers() == expected,
+        "The grouped fixed-point loop moved the start of its last turn");
+}
+
+void check_interrupt_return_boundary(bool prepare_only) {
+  constexpr auto entry = fixture::code_address;
+  constexpr sharc::InterruptRequest irq2{.source = 8, .vector = entry + 0x10};
+  constexpr std::uint32_t interrupt_enable = 1U << 12;
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  constexpr std::uint64_t return_clocks = 4;
+  fixture::Program program(std::array{nop});
+  program.add_span(irq2.vector, std::array{nop, rti});
+  program.code.variants.front().interrupt_vectors = {irq2};
+  const auto image =
+      sharc::Core::compile(program.code, {.callbacks = {}, .owner_io_boundaries = true});
+  if (prepare_only) { return; }
+  sharc::Core core(program.memory());
+  sharc::Registers registers;
+  registers.pc = entry;
+  registers.mode1 = interrupt_enable;
+  registers.imask |= 1U << irq2.source;
+  fixture::install(core, image, registers);
+  core.latch_interrupt(irq2.source);
+  core.interrupt(irq2);
+  const auto in_handler = core.save();
+
+  check(fixture::completed(core.run(1), 1, 1) && fixture::completed(core.run(1), 1, return_clocks),
+        "The scalar IRQ2 handler did not return after its NOP and RTI");
+  const auto returned = core.state();
+  core.restore(in_handler);
+  constexpr auto local = sharc::OwnerIoPolicy::local_callbacks;
+  const auto grant = core.run_until_before_io(deadline, local);
+  const auto held = core.state();
+  check(grant.before_owner_io && fixture::completed(grant, 1, 1) &&
+            grant.last_instruction_start == 0 && held.registers.pc == irq2.vector + 1 &&
+            held.registers.pc_stack_pointer == 1 && held.registers.status_depth == 1,
+        "The local grant retired RTI or changed the pending interrupt frame");
+  const auto snapshot = core.save();
+  const auto blocked = core.run_until_before_io(deadline, local);
+  check(blocked.before_owner_io && fixture::completed(blocked, 0, 0) &&
+            !blocked.last_instruction_start && core.state() == held,
+        "An additional local grant changed the held interrupt return");
+  core.restore(snapshot);
+  check(fixture::completed(core.run(1), 1, return_clocks) && core.state() == returned &&
+            core.registers().pc == entry && core.registers().pc_stack_pointer == 0 &&
+            core.registers().status_depth == 0 && !core.interrupt_latched(irq2.source),
+        "The owner could not complete the held RTI with its original clocks and frame");
+}
+}
+
+int main(int argc, char **argv) try {
+  const bool prepare_only = argc == 2 && std::string_view(argv[1]) == "--prepare-only";
+  check(prepare_only || argc == 1, "Expected --prepare-only or no arguments");
+  for (const auto jump : {Jump::absolute, Jump::dag}) {
+    check_group_retirement_clock(jump, prepare_only);
+  }
+  check_stalled_prefix_clock(prepare_only);
+  check_fixed_point_retirement_clock(prepare_only);
+  check_interrupt_return_boundary(prepare_only);
+  if (prepare_only) { return 0; }
+  check_branch_retirement_clock();
+  for (const auto mode : fixture::numeric_modes) {
+    for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      check_local_callbacks(mode, isa);
+    }
+  }
+} catch (const std::exception &error) {
+
+  std::cerr << error.what() << '\n';
+  return 1;
+}
