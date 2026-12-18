@@ -796,6 +796,9 @@ struct Core::Impl {
       case detail::NativeExit::unsupported_lirptl_write:
         result = encoded_failure(control, "LIRPTL write overlaps interrupt activity");
         break;
+      case detail::NativeExit::unsupported_pipeline_address:
+        result = encoded_failure(control, "FADDR or DADDR read during a loop or delayed transfer");
+        break;
       case detail::NativeExit::invalid_cache_follower:
         result = fail(FaultReason::unsupported_feature,
                       "program data access immediately after FLUSH CACHE");

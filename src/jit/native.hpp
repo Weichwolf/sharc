@@ -254,7 +254,8 @@ enum class NativeExit : std::uint8_t {
   unsupported_mode_write,
   unsupported_lirptl_write,
   unsupported_status_stack,
-  owner_io
+  owner_io,
+  unsupported_pipeline_address
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

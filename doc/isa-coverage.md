@@ -1275,8 +1275,13 @@ the loop samples the flags produced by that packet. The owned fixture
 checks the condition mismatch, unchanged architectural state on binding,
 late sampling, and retirement of a replacement word during the drain.
 General deferred frame shapes and mixed nested reentry remain open.
-Other system-register writes and their pipeline effects, FADDR/DADDR
-reads and unresolved event semantics remain open. See
+Classic Type 5a transfers read FADDR and DADDR into data registers in
+linear code. Installed fixtures check the two stage distances, both
+numerical modes, SISD and SIMD predicates, bounded retirement and
+snapshot replay. Selected reads in active loop or delayed-transfer
+contexts stop at the issuing instruction, including under a longer
+native grant. Buffered, delayed, VISA and memory forms remain open.
+Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
 [arithmetic status writes](numeric-reference.md#explicit-arithmetic-status-writes)

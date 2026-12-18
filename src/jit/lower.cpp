@@ -108,6 +108,7 @@ bool fifo_transfer(const Compute &compute) {
 
 constexpr unsigned shadow_register_first = 0x50;
 constexpr unsigned system_register_first = 0x60;
+constexpr unsigned faddr_register = 0x60, daddr_register = 0x61;
 constexpr unsigned pc_register = 0x63, pcstk_register = 0x64, pcstkp_register = 0x65;
 constexpr unsigned laddr_register = 0x66, curlcntr_register = 0x67;
 constexpr unsigned px_register = 0x6b;
@@ -439,6 +440,10 @@ bool lane_status_register(unsigned reg) {
 
 bool clock_register(unsigned reg) {
   return reg == emuclk_register || reg == emuclk2_register;
+}
+
+bool pipeline_address_register(unsigned reg) {
+  return reg == faddr_register || reg == daddr_register;
 }
 
 bool stack_register(unsigned reg) {
@@ -1167,8 +1172,12 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   if (move.swap && (instruction.word & ~swap_allowed) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved register-swap bits");
   }
+  const bool pipeline_read = pipeline_address_register(move.source) &&
+                             instruction.instruction_set == InstructionSet::isa &&
+                             data_register(move.destination) && !move.swap &&
+                             instruction.compute.kind == ComputeKind::none;
   const bool readable = ordinary_ureg(move.source) || move.source == px_register ||
-                        readable_control_register(move.source);
+                        readable_control_register(move.source) || pipeline_read;
   const bool writable = writable_ureg(move.destination) || writes_mode_value(instruction) ||
                         writes_flag_value(instruction) || writes_interrupt_move(instruction);
   if (!readable || !writable || !supported_compute(instruction.compute)) {
@@ -2424,6 +2433,7 @@ private:
   llvm::Value *pending_mode_write(const Values &values);
   llvm::Value *control_effect_deadline(const Values &values, llvm::Value *stall);
   llvm::Value *read_register(const Values &values, const Instruction &op, unsigned reg);
+  void guard_pipeline_address(const Values &values, const Instruction &op, bool partial);
   llvm::Value *read_stack_register(const Values &values, unsigned reg);
   llvm::Value *pc_stack_depth(const Values &values);
   llvm::Value *pc_stack_top_present(llvm::Value *depth);
@@ -2542,7 +2552,7 @@ private:
   std::map<std::uint32_t, LoopShape> hardware_grants_, short_bodies_;
   std::set<std::uint32_t> short_successors_;
   std::set<std::uint32_t> loop_setups_;
-  std::set<std::uint32_t> clock_reads_;
+  std::set<std::uint32_t> clock_reads_, pipeline_address_reads_;
   std::vector<Node> admission_, fast_entry_, fast_, partial_;
   std::map<std::pair<std::uint32_t, MemorySpace>, MemoryPlan> memory_plan_;
   llvm::Value *memory_admitted_{};
@@ -3206,6 +3216,11 @@ llvm::Value *Lowering::read_register(const Values &values, const Instruction &op
     return raw_words(pair(word, word, 32));
   }
   if (reg == pc_register) { return vector(64, std::uint64_t{op.address} << raw_extension_bits); }
+  if (pipeline_address_register(reg)) {
+    const auto distance = reg == faddr_register ? loop_fetch_distance : loop_decode_distance;
+    const auto address = (op.address + distance) & maximum_pc;
+    return vector(64, std::uint64_t{address} << raw_extension_bits);
+  }
   if (stack_register(reg)) {
     auto *word = read_stack_register(values, reg);
     return raw_words(pair(word, word, 32));
@@ -6655,8 +6670,30 @@ bool Lowering::sequencer_boundary(std::uint32_t pc) const {
          loop_tests_.contains(pc) || hardware_ends_.contains(pc) || hardware_grants_.contains(pc) ||
          short_bodies_.contains(pc) || short_successors_.contains(pc) || aborts_.contains(pc) ||
          overlapping_fetches_.contains(pc) || jump_refills_.contains(pc) || not_lce_.contains(pc) ||
-         clock_reads_.contains(pc) || loop_address_edits_.contains(pc) ||
-         timed_control_writes_.contains(pc) || std::ranges::contains(variant_.owner_boundaries, pc);
+         clock_reads_.contains(pc) || pipeline_address_reads_.contains(pc) ||
+         loop_address_edits_.contains(pc) || timed_control_writes_.contains(pc) ||
+         std::ranges::contains(variant_.owner_boundaries, pc);
+}
+
+void Lowering::guard_pipeline_address(const Values &values, const Instruction &op, bool partial) {
+  auto *occupied = builder_.CreateIsNotNull(load(8, loop_address_depth_slot));
+  for (auto *pending : {load(64, delayed_target_slot),
+                        load(64, loop_refill_slot),
+                        load(64, return_loop_tail_slot),
+                        load(64, short_counted_tail_slot),
+                        load(64, short_parent_tail_slot),
+                        short_word(short_remaining),
+                        short_word(short_parent_remaining),
+                        short_word(short_addresses)}) {
+    occupied = builder_.CreateOr(occupied, builder_.CreateIsNotNull(pending));
+  }
+  for (std::size_t index = 0; index < loop_stack_capacity; ++index) {
+    auto *tail = builder_.CreateIsNotNull(load(64, counted_tail_slot + index));
+    occupied = builder_.CreateOr(occupied, tail);
+  }
+  auto *selected = builder_.CreateOrReduce(condition(values, op));
+  auto *allowed = builder_.CreateNot(builder_.CreateAnd(occupied, selected));
+  instruction_guard(values, op, allowed, partial, NativeExit::unsupported_pipeline_address);
 }
 
 void Lowering::guard_native_instruction(Values &values, const Instruction &op, bool partial) {
@@ -6677,12 +6714,16 @@ void Lowering::guard_native_instruction(Values &values, const Instruction &op, b
   }
   guard_deferred_loop(values, op, partial);
   guard_fifo(values, op, partial);
+  if (pipeline_address_reads_.contains(op.address)) { guard_pipeline_address(values, op, partial); }
 }
 
 void Lowering::plan_hardware_loops(const LoopMap &shapes) {
   for (const auto &op : instructions_) {
     if (loop_setup(op)) { loop_setups_.insert(op.address); }
     if (reads_emuclk(op)) { clock_reads_.insert(op.address); }
+    if (op.type == register_move_type && pipeline_address_register(register_move(op).source)) {
+      pipeline_address_reads_.insert(op.address);
+    }
     if (op.instruction_set == InstructionSet::isa && loop_address_writes_ && not_lce_.empty() &&
         edits_loop_address(op) && !delay_boundary(op.address)) {
       loop_address_edits_.insert(op.address);
@@ -8042,6 +8083,7 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
           const auto test = loop_tests_.find(op.address);
           return !branch(op) && !idle(op) && !loop_setup(op) && !delay_boundary(op.address) &&
                  !timed_control_writes_.contains(op.address) &&
+                 !pipeline_address_reads_.contains(op.address) &&
                  !std::ranges::contains(variant_.owner_boundaries, op.address) &&
                  (test == loop_tests_.end() || test->second.end == shape.end ||
                   overlapping_refill(shape, test->second) ||
