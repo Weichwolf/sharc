@@ -26,6 +26,7 @@ constexpr std::uint64_t initial = 0x52;
 constexpr std::uint64_t expected_fetch = 0x10400;
 constexpr std::uint64_t expected_decode = 0x10300;
 constexpr std::uint64_t delayed_jump = 0x063e04000105;
+constexpr std::uint64_t delayed_jump_eq = 0x060004000105;
 constexpr std::uint64_t count_twice = 0x0c0002000005;
 constexpr unsigned full_instruction_bits = 48;
 constexpr std::array linear{read_fetch, read_decode, nop, nop, nop};
@@ -190,6 +191,92 @@ void verify_dm_held(sharc::Core &core, DmWords &ram, bool delayed) {
   }
 }
 
+void verify_dm_delayed(sharc::Core &core,
+                       DmWords &ram,
+                       bool fetch_in_second_slot,
+                       std::uint32_t mode) {
+  constexpr auto target = start + 5;
+  constexpr auto index = dm_base + 2;
+  core.reset(start);
+  auto before = core.registers();
+  before.mode1 = mode;
+  before.dag[0][1].index = index;
+  before.dag[0][3].modifier = 2;
+  before.pe[0].astat = before.pe[1].astat = zero;
+  core.set_registers(before);
+  ram.fill(untouched_word);
+  const auto seed = ram;
+  const auto beginning = core.save();
+  auto expected = seed;
+  const auto fetch = target + (fetch_in_second_slot ? 2U : 1U);
+  expected[0] = fetch;
+  if (mode == simd) { expected[1] = fetch; }
+  if (!fetch_in_second_slot) {
+    expected[2] = target;
+    if (mode == simd) { expected[3] = target; }
+  }
+
+  check(fixture::completed(core.run(3), 3, 4) && ram == expected && core.registers().pc == target &&
+            core.registers().dag[0][1].index == index + (fetch_in_second_slot ? 0U : 2U),
+        "A grouped DM delay-slot sample lost the redirected address or retirement");
+  core.restore(beginning);
+  ram = seed;
+  check(fixture::completed(core.run(1), 1, 1) && ram == seed && core.registers().pc == start + 1,
+        "The delayed JUMP touched DM before its first slot");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == start + 2,
+        "The first DM delay slot lost the following slot");
+  const auto next = core.save();
+  const auto prefix = ram;
+  const auto first_fetch = fetch_in_second_slot ? untouched_word : fetch;
+  check(prefix[0] == first_fetch && prefix[1] == (mode == simd ? first_fetch : untouched_word) &&
+            prefix[2] == untouched_word && prefix[3] == untouched_word,
+        "The first slot used the second slot's address or issued its store early");
+  for (int replay = 0; replay < 2; ++replay) {
+    core.restore(next);
+    ram = prefix;
+    check(fixture::completed(core.run(1), 1, 2) && ram == expected && core.registers().pc == target,
+          "Replaying the second DM store changed the sample or delayed refill");
+  }
+  core.reset(start);
+  before.pe[0].astat = before.pe[1].astat = 0;
+  core.set_registers(before);
+  ram = seed;
+  auto expected_linear = seed;
+  const auto linear_fetch = start + (fetch_in_second_slot ? 6U : 5U);
+  expected_linear[0] = linear_fetch;
+  if (mode == simd) { expected_linear[1] = linear_fetch; }
+  check(fixture::completed(core.run(3), 3, 3) && ram == expected_linear &&
+            core.registers().pc == start + 3 && core.registers().dag[0][1].index == index,
+        "An untaken delayed jump redirected a DM sample or changed the predicate");
+}
+
+void verify_dm_delayed_programs(const sharc::CompileOptions &options,
+                                bool prepare_only,
+                                bool install_only) {
+  for (const bool fetch_in_second_slot : {false, true}) {
+    const std::array words{delayed_jump_eq,
+                           fetch_in_second_slot ? nop : store_fetch,
+                           fetch_in_second_slot ? store_fetch : store_decode,
+                           nop,
+                           nop,
+                           nop};
+    fixture::Program program(words);
+    program.code.variants.front().layout.regions.push_back(
+        fixture::normal_region(dm_base, dm_cells, dm_id));
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    core.reset(start);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const auto mode : {0U, simd}) { verify_dm_delayed(core, ram, fetch_in_second_slot, mode); }
+  }
+}
+
 void verify_dm_programs(const sharc::CompileOptions &options,
                         bool prepare_only,
                         bool install_only) {
@@ -233,6 +320,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
   verify_dm_programs(options, prepare_only, install_only);
+  verify_dm_delayed_programs(options, prepare_only, install_only);
   const std::array<std::span<const std::uint64_t>, 3> programs{linear, delay, loop};
   for (const auto words : programs) {
     fixture::Program program(words);

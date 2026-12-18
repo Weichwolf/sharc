@@ -1291,9 +1291,13 @@ contexts stop at the issuing instruction, including under a longer
 native grant. Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and
-refusal before a store in an occupied loop or delayed context. Buffered,
-delayed, VISA and PM forms remain open. The simulator probes give separately
-qualified expectations for the program-fetch cache conflict.
+refusal before a store in an occupied loop or unqualified delayed context.
+A declared direct Classic delayed jump to Classic code also admits Fetch1
+in both slots and redirected Decode in the second. Installed fixtures
+check masks, postmodify, grouped and stepped retirement, replay and
+the ordinary sample after an untaken branch. Buffered, remaining
+delayed, VISA and PM forms remain open. The simulator probes give
+separately qualified expectations for the program-fetch cache conflict.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
