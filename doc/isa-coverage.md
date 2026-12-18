@@ -1290,11 +1290,13 @@ checks the condition mismatch, unchanged architectural state on binding,
 late sampling, and retirement of a replacement word during the drain.
 General deferred frame shapes and mixed nested reentry remain open.
 Classic Type 5a transfers read FADDR and DADDR into data registers in
-linear code. Installed fixtures check the two stage distances, both
-numerical modes, SISD and SIMD predicates, bounded retirement and
-snapshot replay. Selected reads in active loop or delayed-transfer
-contexts stop at the issuing instruction, including under a longer
-native grant. Absolute and post-modified Classic DM stores also sample both
+linear code and qualified slots of a direct Classic delayed JUMP.
+Installed fixtures check the two ordinary stage distances, Fetch1 into
+the target in both slots, Decode into the target in the second slot,
+SISD and SIMD predicates, false jumps, bounded retirement and snapshot
+replay in both numerical modes. A first-slot DADDR read and reads in
+unqualified loop or transfer contexts stop at the issuing instruction.
+Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and
 refusal before a store in an occupied loop or unqualified delayed context.

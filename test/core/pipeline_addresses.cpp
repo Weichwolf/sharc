@@ -191,6 +191,83 @@ void verify_dm_held(sharc::Core &core, DmWords &ram, bool delayed) {
   }
 }
 
+void verify_register_delay_slots(sharc::Core &core, bool fetch_in_second_slot, std::uint32_t mode) {
+  constexpr unsigned extension_bits = 8;
+  constexpr auto target = start + 5;
+  core.reset(start);
+  auto before = core.registers();
+  before.mode1 = mode;
+  before.pe[0].astat = zero;
+  before.pe[1].astat = mode == simd ? zero : 0;
+  for (auto &peer : before.pe) { peer.data[0][0] = peer.data[0][1] = initial; }
+  core.set_registers(before);
+  const auto clock = core.state().progress.base_cycles;
+  const auto start_state = core.save();
+  const auto fetch = std::uint64_t{target + (fetch_in_second_slot ? 2U : 1U)} << extension_bits;
+  const auto decode = fetch_in_second_slot ? initial : std::uint64_t{target} << extension_bits;
+  check(fixture::completed(core.run(3), 3, 4) && core.registers().pc == target &&
+            core.registers().pe[0].data[0][0] == fetch &&
+            core.registers().pe[0].data[0][1] == decode &&
+            core.registers().pe[1].data[0][0] == (mode == simd ? fetch : initial) &&
+            core.registers().pe[1].data[0][1] == (mode == simd ? decode : initial) &&
+            core.registers().pe[0].astat == before.pe[0].astat &&
+            core.registers().pe[1].astat == before.pe[1].astat,
+        "A Classic register move changed a redirected sample, its SIMD predicate or status");
+  const auto completed = core.state();
+  core.restore(start_state);
+  check(fixture::completed(core.run_until(clock + 2), 2, 2) && core.registers().pc == start + 2 &&
+            core.registers().pe[0].data[0][0] == (fetch_in_second_slot ? initial : fetch) &&
+            core.registers().pe[0].data[0][1] == initial,
+        "The two delay slots sampled the pipeline out of order");
+  const auto second_slot = core.save();
+  for (unsigned replay = 0; replay < 2; ++replay) {
+    core.restore(second_slot);
+    check(fixture::completed(core.run_until(clock + 4), 1, 2) && core.state() == completed,
+          "The second-slot register sample changed when its redirect was restored");
+  }
+
+  core.reset(start);
+  // The branch requires both SIMD predicates. The register move still
+  // samples each lane's own predicate after the rejected branch.
+  before.pe[0].astat = mode == simd ? zero : 0;
+  before.pe[1].astat = 0;
+  core.set_registers(before);
+  const auto linear = std::uint64_t{start + (fetch_in_second_slot ? 6U : 5U)} << extension_bits;
+  const auto linear_decode =
+      mode == simd && !fetch_in_second_slot ? std::uint64_t{start + 4U} << extension_bits : initial;
+  check(fixture::completed(core.run(3), 3, 3) && core.registers().pc == start + 3 &&
+            core.registers().pe[0].data[0][0] == linear &&
+            core.registers().pe[1].data[0][0] == (mode == simd ? linear : initial) &&
+            core.registers().pe[0].data[0][1] == linear_decode &&
+            core.registers().pe[1].data[0][1] == initial,
+        "An untaken JUMP redirected the next register sample");
+}
+
+void verify_register_delay_programs(const sharc::CompileOptions &options,
+                                    bool prepare_only,
+                                    bool install_only) {
+  for (const bool fetch_in_second_slot : {false, true}) {
+    fixture::Program program(std::array{delayed_jump_eq,
+                                        fetch_in_second_slot ? nop : read_fetch,
+                                        fetch_in_second_slot ? read_fetch : read_decode,
+                                        nop,
+                                        nop,
+                                        nop});
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    sharc::Core core(program.memory(), options.mode);
+    core.reset(start);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const auto mode : {0U, simd}) {
+      verify_register_delay_slots(core, fetch_in_second_slot, mode);
+    }
+  }
+}
+
 void verify_dm_delayed(sharc::Core &core,
                        DmWords &ram,
                        bool fetch_in_second_slot,
@@ -321,6 +398,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   check_read_only(options);
   verify_dm_programs(options, prepare_only, install_only);
   verify_dm_delayed_programs(options, prepare_only, install_only);
+  verify_register_delay_programs(options, prepare_only, install_only);
   const std::array<std::span<const std::uint64_t>, 3> programs{linear, delay, loop};
   for (const auto words : programs) {
     fixture::Program program(words);
