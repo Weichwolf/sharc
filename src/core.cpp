@@ -911,7 +911,10 @@ struct Core::Impl {
     return static_cast<std::size_t>(unit - units.begin());
   }
 
-  RunResult execute(std::uint64_t instructions, std::uint64_t cycles, bool stop_before_io = false);
+  RunResult execute(std::uint64_t instructions,
+                    std::uint64_t cycles,
+                    detail::OwnerBoundary owner_boundaries = detail::no_owner_boundary,
+                    std::optional<std::uint64_t> *last_instruction = nullptr);
 
   void remember_resume(const detail::ControlWords &control) {
     const auto &identity = installed->image->identity;
@@ -966,6 +969,7 @@ struct Core::Impl {
   [[nodiscard]] bool timer_interrupt_on_return(bool expired) const noexcept;
   [[nodiscard]] bool needs_instruction_boundary() const noexcept;
   [[nodiscard]] bool quiet_execution() const;
+  [[nodiscard]] bool control_effects_settled() const noexcept;
   [[nodiscard]] bool latch_timer_expiry() noexcept;
   [[nodiscard]] bool clock_timer(std::uint64_t edges) noexcept;
   [[nodiscard]] bool observe_timer(const detail::ControlWords &control,
@@ -1244,13 +1248,29 @@ RunResult Core::run_until(std::uint64_t base_cycle_deadline) {
 }
 
 RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline) {
+  return run_until_before_io(base_cycle_deadline, OwnerIoPolicy::fence_callbacks);
+}
+
+RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline, OwnerIoPolicy policy) {
   if (impl_->installed && !impl_->installed->image->options.owner_io_boundaries) {
     throw std::logic_error("SHARC native image lacks owner I/O boundaries");
   }
   const auto now = impl_->state.progress.base_cycles;
-  return impl_->execute(std::numeric_limits<std::uint64_t>::max(),
-                        base_cycle_deadline > now ? base_cycle_deadline - now : 0,
-                        true);
+  const auto local = policy == OwnerIoPolicy::local_callbacks;
+  const auto execution = impl_->state.execution;
+  const auto resumable =
+      execution == ExecutionState::stopped || execution == ExecutionState::yielded;
+  if (local && base_cycle_deadline > now && impl_->installed && resumable &&
+      (!impl_->control_effects_settled() || impl_->timer.clocking())) {
+    return {.progress = {}, .execution = execution, .fault = {}, .before_owner_io = true};
+  }
+  std::optional<std::uint64_t> last_instruction;
+  auto result = impl_->execute(std::numeric_limits<std::uint64_t>::max(),
+                               base_cycle_deadline > now ? base_cycle_deadline - now : 0,
+                               local ? detail::local_io_boundaries : detail::all_io_boundaries,
+                               local ? &last_instruction : nullptr);
+  result.last_instruction_start = last_instruction;
+  return result;
 }
 
 bool Core::Impl::quiet_execution() const {
@@ -1261,6 +1281,10 @@ bool Core::Impl::quiet_execution() const {
       std::ranges::contains(installed_variant()->owner_boundaries, state.registers.pc)) {
     return false;
   }
+  return control_effects_settled();
+}
+
+bool Core::Impl::control_effects_settled() const noexcept {
   const auto cycle = state.progress.base_cycles;
   return cycle >= flag_effect.deadline && cycle >= interrupt_latch_effect.deadline &&
          cycle >= interrupt_mask_effect.deadline && cycle >= interrupt_mode_effect.deadline &&
@@ -1963,8 +1987,27 @@ bool Core::Impl::observe_timer(const detail::ControlWords &control,
   return expired && latch_timer_expiry();
 }
 
-RunResult
-Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles, bool stop_before_io) {
+namespace {
+
+void observe_last_instruction(const detail::ControlWords &control,
+                              Progress progress,
+                              Progress retired,
+                              std::optional<std::uint64_t> *last_instruction) {
+  if (last_instruction == nullptr || retired.instructions == 0) { return; }
+  const auto start = control[detail::last_instruction_start];
+  if (start == 0 || start > retired.base_cycles) {
+    last_instruction->reset();
+    return;
+  }
+  *last_instruction = progress.base_cycles + (start - 1);
+}
+
+} // namespace
+
+RunResult Core::Impl::execute(std::uint64_t instructions,
+                              std::uint64_t cycles,
+                              detail::OwnerBoundary owner_boundaries,
+                              std::optional<std::uint64_t> *last_instruction) {
   idle_owner();
   if (const auto blocked = open_run(instructions != 0 && cycles != 0)) { return *blocked; }
   const auto &image = *installed->image;
@@ -1991,13 +2034,14 @@ Core::Impl::execute(std::uint64_t instructions, std::uint64_t cycles, bool stop_
     const bool single_step = needs_instruction_boundary();
     control[detail::instruction_budget] = single_step ? 1 : instructions - progress.instructions;
     control[detail::cycle_budget] = cycle_budget;
-    control[detail::stop_before_owner_io] = static_cast<std::uint64_t>(stop_before_io);
+    control[detail::owner_boundary_mask] = owner_boundaries;
     state.execution = ExecutionState::running;
     const auto previous_count = registers.tcount;
     const auto previous_period = registers.tperiod;
     if (!enter(*index, control)) { return host_failure(progress); }
     const Progress retired{.instructions = control[detail::retired_instructions],
                            .base_cycles = control[detail::retired_cycles]};
+    observe_last_instruction(control, progress, retired, last_instruction);
     observe_pipeline(retired);
     progress.instructions += retired.instructions;
     progress.base_cycles += retired.base_cycles;

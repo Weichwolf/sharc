@@ -132,12 +132,18 @@ struct State {
   bool operator==(const State &) const = default;
 };
 
+enum class OwnerIoPolicy : std::uint8_t { fence_callbacks, local_callbacks };
+
 struct RunResult {
   Progress progress;
   ExecutionState execution{ExecutionState::stopped};
   bool has_fault{};
   Fault fault;
   bool before_owner_io{};
+  // Local-callback grant clock at the start of the last retired instruction,
+  // relative to the beginning of the grant. An aggregate with an unknown
+  // final instruction clock carries no stamp.
+  std::optional<std::uint64_t> last_instruction_start = std::nullopt;
 };
 
 struct CodeSpan {
@@ -307,8 +313,8 @@ public:
   Core &operator=(const Core &other) = delete;
 
   [[nodiscard]] static std::string_view compiler_identity() noexcept;
-  // Inspect absolute DM word operands before declaring owner boundaries.
-  // Reports the same variant, PC, address and direction as the bound image.
+  // Inspect the same structural operand metadata that a bound image reports.
+  // The owner can declare timed sites before generating a native image.
   [[nodiscard]] static std::vector<AbsoluteDataAccess>
   absolute_data_accesses(const CodeImage &image);
   [[nodiscard]] static SemanticImage lower(const CodeImage &image,
@@ -332,6 +338,13 @@ public:
   // The owner resumes the same instruction with a regular grant.
   // Requires an installed image prepared with owner_io_boundaries.
   [[nodiscard]] RunResult run_until_before_io(std::uint64_t base_cycle_deadline);
+
+  // local_callbacks permits synchronous callbacks and fences timed control writes.
+  // It refuses a grant with unsettled control effects or an active core timer.
+  // Callbacks and writable memory must remain local to the owner during the grant.
+  [[nodiscard]] RunResult run_until_before_io(std::uint64_t base_cycle_deadline,
+                                              OwnerIoPolicy policy);
+
   // Stopped-owner foreground guarantee in nominal cycles, excluding asynchronous IRQs.
   // Only straight-line register work is certified. The owner maintains the code and
   // input bindings. State or binding changes require a new query. Zero is uncertified.

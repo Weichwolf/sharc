@@ -162,6 +162,18 @@ at the next declared boundary. Regular grants resume execution at that PC.
 Every address must begin a decoded instruction in its variant, including in
 mixed-width VISA code.
 
+The `local_callbacks` policy permits owner-local synchronous data callbacks
+and stops at declared boundaries and timed control instructions, including
+interrupt returns. Unsettled control effects and an active core timer require
+the owner to use ordinary dispatch. The consumer owns synchronization and
+recovery of local writes when running a speculative grant.
+
+A local-callback grant can report the final instruction's issue clock in
+base cycles relative to the grant's start. This is the clock before that
+instruction's interlocks or refill. The result separately carries total
+elapsed cycles and the count of retired instructions. The stamp is empty if
+the grant retires no work or an aggregate cannot prove its final issue clock.
+
 Complete normal-word PM/DM views support separate lent read/write reservations,
 optional mirrored tails, explicit Direct preparation and a
 terminal host-fault adapter; see [memory.md](memory.md). Cross-unit flag recipes,
