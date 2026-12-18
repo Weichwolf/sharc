@@ -1289,6 +1289,12 @@ the loop samples the flags produced by that packet. The owned fixture
 checks the condition mismatch, unchanged architectural state on binding,
 late sampling, and retirement of a replacement word during the drain.
 General deferred frame shapes and mixed nested reentry remain open.
+Classic and full-width VISA Type 11a accept sampled FLAG conditions on
+immediate RTI with parallel or ELSE compute. P6 fixtures also qualify the
+delayed form, including a change to the sampled pin after issue, both
+slot effects, source acknowledgement and snapshot replay. IRQ2 immediate
+cases check the automatic status save with the default MMASK and with
+PEYEN retained. Delayed RTI with a saved status frame remains unqualified.
 Classic Type 5a transfers read FADDR and DADDR into data registers in
 linear code and qualified slots of a direct Classic delayed JUMP.
 Installed fixtures check the two ordinary stage distances, Fetch1 into
