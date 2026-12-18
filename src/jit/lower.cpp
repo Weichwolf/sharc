@@ -9267,6 +9267,13 @@ void validate_nested_loop(const InstructionMap &code,
     reject(op, identity, FaultReason::invalid_encoding, "nested DO crosses or shares its endpoint");
   }
   const auto gap = remaining - child.length;
+  if (op.instruction_set == InstructionSet::visa && child.short_body() &&
+      (!outer.counted() || outer.short_body() || !child.counted() ||
+       op.bits != full_instruction_bits || gap <= loop_fetch_distance + 1)) {
+    // A short child's final Fetch1 can name the fifth instruction after its
+    // endpoint. Keep its refill separate from the enclosing endpoint.
+    reject(op, identity, FaultReason::unsupported_instruction, "short nested VISA DO");
+  }
   if (outer.arithmetic() && gap < loop_decode_distance) {
     reject(op, identity, FaultReason::invalid_encoding, "arithmetic DO endpoints are too close");
   }
@@ -9357,14 +9364,10 @@ void measure_visa_loop(const InstructionMap &code,
 void validate_visa_loop_word(const Instruction &body,
                              const LoopShape &shape,
                              unsigned remaining,
-                             const LoopPlan &plan,
                              std::string_view identity) {
   if (remaining < loop_fetch_distance && body.bits != full_instruction_bits) {
     reject(
         body, identity, FaultReason::invalid_encoding, "compressed instruction in a VISA DO tail");
-  }
-  if (loop_setup(body) && planned_loop_shape(body, plan.shapes).short_body()) {
-    reject(body, identity, FaultReason::unsupported_instruction, "short nested VISA DO");
   }
   if (!branch(body)) { return; }
   const auto slots = delayed(body) ? delay_slot_count : 0U;
@@ -9391,7 +9394,7 @@ void validate_loop_body(const InstructionMap &code,
     pc = next_pc(op);
     const auto remaining = shape.length - offset;
     if (setup.instruction_set == InstructionSet::visa) {
-      validate_visa_loop_word(op, shape, remaining, plan, identity);
+      validate_visa_loop_word(op, shape, remaining, identity);
     }
     validate_loop_counter_sample(op, shape, remaining, identity);
     if (!shape.short_body() && jump_instruction(op) &&

@@ -99,7 +99,13 @@ counts decoded instructions, samples at the actual fifth-to-last instruction
 and follows parcel widths at the loop-head refill. Installed fixtures check
 early counter samples, the parent counter while the child drains, short-word
 Fetch1 and Decode addresses, both loop stacks, and exact-bound and snapshot
-replay. The mixed-width call fixture checks an early compact indirect CALL
+replay. A full-width counted short VISA child can use a separate loop buffer
+inside a long counted parent when the child refill stays clear of the parent
+endpoint fetch. The two-word TCOUNT fixture checks both loop stacks and
+Fetch1/Decode across 16-, 32- and 48-bit successors. It also checks the later
+parent sample and cycle and snapshot equivalence against Tables 4-23 and 4-24.
+Overlapping short VISA tails remain unqualified.
+The mixed-width call fixture checks an early compact indirect CALL
 with an ordinary RTS and a full-width conditional endpoint CALL with RTS (LR),
 including an untaken endpoint, a loop backedge and a final fallthrough.
 An early full-width, non-delayed VISA JUMP (LA) checks a target outside the
