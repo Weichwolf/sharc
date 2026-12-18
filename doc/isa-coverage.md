@@ -116,6 +116,14 @@ An early full-width, non-delayed VISA JUMP (LA) checks a target outside the
 loop in parcel units. Installed Classic-to-VISA fixtures cover full-width and
 compact predecessors, taken and untaken branches, snapshot replay and refusal
 without a live loop in both arithmetic modes.
+Early counted VISA loops admit direct Type 8a and indirect Type 9a/9b
+JUMP (LA) before the loop endpoint's Fetch1 interval. The installed
+FLAG1_IN fixtures check each polarity, one loop pop, Type 9a compute in
+SISD and SIMD, and a precise refusal of an indirect target inside the
+loop. Delayed VISA forms use a compact first slot and a full-width
+second slot before redirect. The fixtures change the pin after issue and
+verify both slots, refill timing and snapshot replay. Immediate Classic
+Type 8a and Type 9a use the same sampled FLAG predicate.
 
 Uncompressed VISA direct ordinary flow, absolute memory, immediate register
 moves, system bit operations and NOP reuse the classic lowering. Type 5b
@@ -838,8 +846,8 @@ versus the output latch, status frame ownership, the original continuation,
 and snapshot replay in both numeric modes. Delayed P6 fixtures restore the
 interrupted instruction set after both slots and verify mixed VISA slot
 widths, the refill clock and replay from the second slot. Pin-predicated RTS
-with loop reentry or parallel compute, loop-abort jumps and hardware DO/UNTIL
-remain open.
+with loop reentry or parallel compute, other loop-abort shapes and hardware
+DO/UNTIL remain open.
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.

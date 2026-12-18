@@ -1053,9 +1053,8 @@ unsigned branch_modifier(const Instruction &op) {
 
 void validate_condition(const Instruction &instruction, std::string_view identity) {
   const auto type = instruction.type;
-  const bool flag_transfer = (type == direct_branch_type || type == computed_branch_type ||
-                              type == conditional_loop_type || type == return_branch_type) &&
-                             !loop_abort(instruction);
+  const bool flag_transfer = type == direct_branch_type || type == computed_branch_type ||
+                             type == conditional_loop_type || type == return_branch_type;
   if (flag_condition(branch_condition(instruction)) && type != conditional_compute_type &&
       type != register_move_type && type != register_modify_type && type != immediate_shift_type &&
       !conditional_memory(instruction) && !flag_transfer) {
@@ -1447,8 +1446,7 @@ bool visa_classic_lowering(const Instruction &op) {
   const bool forward_alu = (term & condition_without_complement) <= alu_carry &&
                            displacement >= word_parcels && displacement <= maximum_pc / 2;
   return (op.type == conditional_loop_type && (flag_condition(term) || forward_alu)) ||
-         (op.type == direct_branch_type && (!loop_abort(op) || !delayed(op))) ||
-         (op.type == computed_branch_type && (call_branch_instruction(op) || !loop_abort(op))) ||
+         op.type == direct_branch_type || op.type == computed_branch_type ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_move_type || op.type == register_modify_type ||
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
@@ -9370,8 +9368,7 @@ void validate_visa_loop_word(const Instruction &body,
   const auto slots = delayed(body) ? delay_slot_count : 0U;
   const bool before_fetch = remaining > loop_fetch_distance + slots;
   const bool endpoint_call = !shape.short_body() && remaining == 0 && !delayed(body);
-  const bool early_abort = body.type == direct_branch_type && loop_abort(body) && !delayed(body) &&
-                           before_fetch && !shape.short_body();
+  const bool early_abort = loop_abort(body) && before_fetch && !shape.short_body();
   if (!early_abort && (!call_branch_instruction(body) || (!before_fetch && !endpoint_call))) {
     reject(
         body, identity, FaultReason::unsupported_instruction, "branch near the VISA DO endpoint");
