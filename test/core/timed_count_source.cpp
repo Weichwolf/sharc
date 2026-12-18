@@ -7,6 +7,7 @@
 #include <exception>
 #include <iostream>
 #include <sharc/core.hpp>
+#include <stdexcept>
 #include <string_view>
 
 namespace {
@@ -160,14 +161,148 @@ void run(Fixture input, sharc::ExecutionMode mode, bool prepare_only) {
   }
 }
 
+constexpr std::uint32_t nested_setup = 0x120d00;
+
+fixture::Program nested_visa_program(bool overlapping) {
+  constexpr std::uint64_t do_two = 0x0c0002000000;
+  constexpr std::uint64_t do_tcount = 0x0d6f00000006;
+  constexpr unsigned separated_end = 31;
+  constexpr unsigned overlapping_end = 24;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
+  constexpr unsigned post_loop_words = 7;
+  sharc::CodeSpan visa;
+  fixture::append(visa, do_two | (overlapping ? overlapping_end : separated_end));
+  fixture::append(visa, do_tcount);
+  fixture::append(visa, fixture::add(0, 0, 1));
+  fixture::append(visa, fixture::add(2, 2, 0));
+  if (overlapping) {
+    for (unsigned i = 0; i < visa_units; ++i) { fixture::append(visa, std::uint64_t{}); }
+  } else {
+    fixture::append(visa, compact_nop, fixture::Width::short_word);
+    fixture::append(visa, compact_immediate, fixture::Width::wide_word);
+    fixture::append(visa, compact_nop, fixture::Width::short_word);
+  }
+  fixture::append(visa, fixture::add(3, 3, 1));
+  for (unsigned i = 0; i < post_loop_words; ++i) { fixture::append(visa, std::uint64_t{}); }
+  fixture::Program program(std::array{std::uint64_t{}});
+  fixture::add_visa_code(program, nested_setup, visa.parcels);
+  program.code.variants.front().entries = {nested_setup};
+  return program;
+}
+
+void refuse_overlapping_visa_loops(sharc::ExecutionMode mode) {
+  const auto program = nested_visa_program(true);
+  try {
+    static_cast<void>(sharc::Core::lower(program.code, {.mode = mode, .callbacks = {}}));
+  } catch (const sharc::PreparationError &error) {
+    const auto &fault = error.fault();
+    check(fault.reason == sharc::FaultReason::unsupported_instruction &&
+              fault.address == nested_setup + visa_units &&
+              fault.detail.contains("short nested VISA DO"),
+          "Overlapping VISA loop tails lost their precise preparation fault");
+    return;
+  }
+  throw std::runtime_error("Overlapping VISA loop tails were accepted");
+}
+
+void check_nested_visa(sharc::Core &core, unsigned child_count) {
+  constexpr auto child_setup = nested_setup + 3;
+  constexpr auto child_head = nested_setup + 6;
+  constexpr auto child_end = nested_setup + 9;
+  constexpr auto child_successor = nested_setup + 12;
+  constexpr unsigned fetch_delta = 19;
+  constexpr auto successor_fetch = nested_setup + fetch_delta;
+  constexpr auto successor_decode = nested_setup + 15;
+  constexpr unsigned after_sample_delta = 22;
+  constexpr unsigned after_parent_delta = 34;
+  constexpr auto after_parent_sample = nested_setup + after_sample_delta;
+  constexpr auto after_parent = nested_setup + after_parent_delta;
+  constexpr unsigned parent_turns = 2;
+  constexpr unsigned child_words = 2;
+  constexpr unsigned parent_tail_words = 9;
+  const auto child_body_issues = child_words * child_count;
+  constexpr unsigned parent_sample_issues = 5;
+  // Table 4-23 charges one startup bubble on a two-turn child. Table 4-24
+  // charges three bubbles for the single-turn child, reaching the same clock.
+  constexpr unsigned child_finish_clock = 7;
+  constexpr unsigned parent_sample_clock = child_finish_clock + parent_sample_issues;
+  const auto issues_at_parent_sample = 2 + child_body_issues + parent_sample_issues;
+  const auto issues_per_turn = 1 + child_body_issues + parent_tail_words;
+  const auto total_issues = 1 + (issues_per_turn * parent_turns);
+  constexpr unsigned total_clocks = 31;
+  const auto additions = child_count * parent_turns;
+  const auto child_sum = additions * (additions + 1) / 2;
+  constexpr std::uint32_t child_frame = 0x8f000000 | child_end;
+
+  const auto start = core.save();
+  check(completed(core.run_until(2), 2, 2) && core.registers().pc == child_head &&
+            core.registers().loop_address_depth == 2 && core.registers().loop_counter_depth == 2 &&
+            core.registers().loop_counter_stack[0] == parent_turns &&
+            core.registers().loop_counter_stack[1] == child_count &&
+            core.registers().loop_address_stack[1] == child_frame &&
+            core.registers().pc_stack[0] == child_setup &&
+            core.registers().pc_stack[1] == child_head && core.registers().faddr == child_end &&
+            core.registers().daddr == child_end,
+        "The short VISA child did not preserve its enclosing frame");
+  const auto inside = core.save();
+  check(completed(core.run_until(child_finish_clock), child_body_issues, child_finish_clock - 2) &&
+            core.registers().pc == child_successor && core.registers().loop_address_depth == 1 &&
+            core.registers().loop_counter_depth == 1 &&
+            core.registers().loop_counter_stack[0] == parent_turns &&
+            core.registers().faddr == successor_fetch && core.registers().daddr == successor_decode,
+        "The short child disturbed the parent counter or its mixed-width successors");
+  check(
+      completed(core.run_until(parent_sample_clock), parent_sample_issues, parent_sample_issues) &&
+          core.registers().pc == after_parent_sample &&
+          core.registers().loop_counter_stack[0] == 1 && core.registers().faddr == child_setup,
+      "The parent did not sample its endpoint after the short buffer drained");
+  check(completed(core.run_until(total_clocks),
+                  total_issues - issues_at_parent_sample,
+                  total_clocks - parent_sample_clock) &&
+            core.registers().pc == after_parent && core.registers().loop_address_depth == 0 &&
+            core.registers().loop_counter_depth == 0 && core.registers().pc_stack_pointer == 0 &&
+            core.registers().pe[0].data[0][0] == additions * raw_one &&
+            core.registers().pe[0].data[0][2] == child_sum * raw_one &&
+            core.registers().pe[0].data[0][3] == parent_turns * raw_one,
+        "Nested VISA loop order, total timing or output differed");
+  const auto complete = core.state();
+  core.restore(inside);
+  check(completed(core.run_until(total_clocks), total_issues - 2, total_clocks - 2) &&
+            core.state() == complete,
+        "The nested short VISA loop was not restored inside its buffered child");
+  core.restore(start);
+  check(completed(core.run(total_issues), total_issues, total_clocks) && core.state() == complete,
+        "The nested short VISA loop changed under a grouped instruction grant");
+}
+
+void nested_visa(sharc::ExecutionMode mode, bool prepare_only) {
+  auto program = nested_visa_program(false);
+  const auto image = fixture::compile(program.code, mode);
+  refuse_overlapping_visa_loops(mode);
+  if (prepare_only) { return; }
+  for (const unsigned count : {1U, 2U}) {
+    sharc::Core core(program.memory(), mode);
+    core.reset(nested_setup, sharc::InstructionSet::visa);
+    (void)core.install(image, fixture::Program::variant_id);
+    auto registers = core.registers();
+    registers.tcount = count;
+    registers.pe[0].data[0][1] = raw_one;
+    core.set_registers(registers);
+    check_nested_visa(core, count);
+  }
+}
+
 }
 
 int main(int argc, char **argv) try {
   const bool prepare_only = argc == 2 && std::string_view{argv[1]} == "--prepare-only";
   for (auto mode : fixture::numeric_modes) {
     for (const auto &one : cases) { run(one, mode, prepare_only); }
+    nested_visa(mode, prepare_only);
   }
-  std::cout << "Type 12a loop count sources " << (prepare_only ? "prepared" : "verified") << '\n';
+  std::cout << "Type 12a count sources and separated VISA loops "
+            << (prepare_only ? "prepared" : "verified") << '\n';
 } catch (const std::exception &error) {
 
   std::cerr << error.what() << '\n';
