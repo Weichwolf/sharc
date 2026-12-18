@@ -362,6 +362,11 @@ struct PipelineEffects {
   llvm::Value *stall{}, *tag{};
 };
 
+struct DelayedPipelineRead {
+  std::uint64_t pending;
+  std::uint32_t value;
+};
+
 struct InstructionCompletion {
   PipelineEffects pipeline;
   llvm::Value *old_status{}, *prior_stalls{};
@@ -2441,6 +2446,8 @@ private:
   llvm::Value *pending_mode_write(const Values &values);
   llvm::Value *control_effect_deadline(const Values &values, llvm::Value *stall);
   llvm::Value *read_register(const Values &values, const Instruction &op, unsigned reg);
+  std::optional<DelayedPipelineRead> delayed_pipeline_read(const Instruction &op,
+                                                           unsigned reg) const;
   void guard_pipeline_address(const Values &values, const Instruction &op, bool partial);
   llvm::Value *read_stack_register(const Values &values, unsigned reg);
   llvm::Value *pc_stack_depth(const Values &values);
@@ -3206,6 +3213,32 @@ llvm::Value *Lowering::read_stack_register(const Values &values, unsigned reg) {
                    builder_.getInt32(std::numeric_limits<std::uint32_t>::max()));
 }
 
+std::optional<DelayedPipelineRead> Lowering::delayed_pipeline_read(const Instruction &op,
+                                                                   unsigned reg) const {
+  if (op.instruction_set != InstructionSet::isa ||
+      (!single_memory_transfer(op) && !conditional_memory(op))) {
+    return {};
+  }
+  const auto first = delay_starts_.find(op.address);
+  const auto second = delay_ends_.find(op.address);
+  const bool first_slot = first != delay_starts_.end();
+  if (first_slot == (second != delay_ends_.end()) || (first_slot && reg == daddr_register)) {
+    return {};
+  }
+  const auto &jump = *(first_slot ? first->second : second->second);
+  if (jump.type != direct_branch_type || !jump_instruction(jump) || loop_abort(jump)) { return {}; }
+  const auto target = branch_target(jump);
+  const auto destination = addresses_.find(target);
+  if (destination == addresses_.end() ||
+      instructions_[destination->second].instruction_set != InstructionSet::isa) {
+    return {};
+  }
+  const auto phase = first_slot ? before_first_delay_slot : before_second_delay_slot;
+  const auto fetch = (target + (first_slot ? 1U : 2U)) & maximum_pc;
+  return DelayedPipelineRead{.pending = target | phase,
+                             .value = reg == faddr_register ? fetch : target};
+}
+
 llvm::Value *Lowering::read_register(const Values &values, const Instruction &op, unsigned reg) {
   if (dag_register(reg)) {
     auto *word = values[index_value + dag_number(reg)];
@@ -3227,7 +3260,14 @@ llvm::Value *Lowering::read_register(const Values &values, const Instruction &op
   if (pipeline_address_register(reg)) {
     const auto distance = reg == faddr_register ? loop_fetch_distance : loop_decode_distance;
     const auto address = (op.address + distance) & maximum_pc;
-    return vector(64, std::uint64_t{address} << raw_extension_bits);
+    auto *linear = vector(64, std::uint64_t{address} << raw_extension_bits);
+    if (const auto redirected = delayed_pipeline_read(op, reg)) {
+      auto *pending = load(64, delayed_target_slot);
+      auto *matches = builder_.CreateICmpEQ(pending, builder_.getInt64(redirected->pending));
+      auto *sample = vector(64, std::uint64_t{redirected->value} << raw_extension_bits);
+      return builder_.CreateSelect(matches, sample, linear);
+    }
+    return linear;
   }
   if (stack_register(reg)) {
     auto *word = read_stack_register(values, reg);
@@ -6684,9 +6724,15 @@ bool Lowering::sequencer_boundary(std::uint32_t pc) const {
 }
 
 void Lowering::guard_pipeline_address(const Values &values, const Instruction &op, bool partial) {
-  auto *occupied = builder_.CreateIsNotNull(load(8, loop_address_depth_slot));
-  for (auto *pending : {load(64, delayed_target_slot),
-                        load(64, loop_refill_slot),
+  auto *pending = load(64, delayed_target_slot);
+  auto *redirect = builder_.CreateIsNotNull(pending);
+  if (const auto supported = delayed_pipeline_read(op, data_source_register(op))) {
+    redirect = builder_.CreateAnd(
+        redirect, builder_.CreateICmpNE(pending, builder_.getInt64(supported->pending)));
+  }
+  auto *occupied =
+      builder_.CreateOr(redirect, builder_.CreateIsNotNull(load(8, loop_address_depth_slot)));
+  for (auto *pending : {load(64, loop_refill_slot),
                         load(64, return_loop_tail_slot),
                         load(64, short_counted_tail_slot),
                         load(64, short_parent_tail_slot),
