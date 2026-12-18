@@ -3,6 +3,7 @@
 #include "../support/isa.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <sharc/core.hpp>
 #include <span>
@@ -30,6 +31,14 @@ constexpr unsigned full_instruction_bits = 48;
 constexpr std::array linear{read_fetch, read_decode, nop, nop, nop};
 constexpr std::array delay{delayed_jump, read_decode, nop, nop, nop, nop};
 constexpr std::array loop{count_twice, read_fetch, nop, nop, nop, nop, nop};
+constexpr std::uint32_t dm_base = 0x90000, dm_id = 11;
+constexpr unsigned dm_cells = 6;
+constexpr std::uint32_t untouched_word = 0xa5a5a5a5;
+constexpr std::uint64_t store_fetch = 0x116000090000;  // DM(0x90000) = FADDR.
+constexpr std::uint64_t store_decode = 0x52c0b0800000; // IF EQ DM(I1,M3) = DADDR.
+constexpr std::uint64_t program_store = 0x136000090000;
+constexpr std::uint64_t load_fetch = 0x106000090000;
+constexpr std::uint64_t long_store = 0x52c0f0800000;
 
 void check_read_only(const sharc::CompileOptions &options) {
   const fixture::Program program(std::array{write_fetch});
@@ -113,10 +122,117 @@ void verify_held(sharc::Core &core, std::uint64_t instruction, bool delayed) {
   }
 }
 
+static_assert(std::endian::native == std::endian::little);
+using DmWords = std::array<std::uint32_t, dm_cells>;
+
+void verify_dm_linear(sharc::Core &core, DmWords &ram, LinearCase input) {
+  const auto [mode, predicates] = input;
+  core.reset(start);
+  auto before = core.registers();
+  before.mode1 = mode;
+  before.dag[0][1].index = dm_base + 2;
+  before.dag[0][3].modifier = 2;
+  before.pe[0].astat = predicates & 1U;
+  before.pe[1].astat = predicates >> 1U;
+  core.set_registers(before);
+  ram.fill(untouched_word);
+  const auto seed = ram;
+  const auto beginning = core.save();
+  auto expected = seed;
+  const bool both_lanes = mode == simd;
+  const auto selected = predicates & (both_lanes ? 3U : 1U);
+  expected[0] = start + 4;
+  if (both_lanes) { expected[1] = start + 4; }
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    if ((selected & (1U << lane)) != 0) { expected[2 + lane] = start + 3; }
+  }
+  for (const bool grouped : {false, true}) {
+    core.restore(beginning);
+    ram = seed;
+    if (grouped) {
+      check(fixture::completed(core.run(2), 2, 2), "A grouped DM sample changed retirement");
+    } else {
+      check(fixture::completed(core.run(1), 1, 1) && fixture::completed(core.run(1), 1, 1),
+            "A bounded DM sample changed retirement");
+    }
+    const auto &after = core.registers();
+    check(ram == expected && after.pc == start + 2 &&
+              after.dag[0][1].index == dm_base + (selected != 0 ? 4U : 2U) &&
+              after.pe[0].astat == before.pe[0].astat && after.pe[1].astat == before.pe[1].astat,
+          "A DM pipeline sample changed its address, selected memory lane or postmodify");
+  }
+}
+
+void verify_dm_held(sharc::Core &core, DmWords &ram, bool delayed) {
+  core.reset(start);
+  auto state = core.registers();
+  state.pe[0].astat = zero;
+  state.dag[0][1].index = dm_base;
+  state.dag[0][3].modifier = 2;
+  core.set_registers(state);
+  ram.fill(untouched_word);
+  const auto seed = ram;
+  const auto exit = core.run(32);
+  check(exit.has_fault && exit.fault.reason == sharc::FaultReason::unsupported_feature &&
+            exit.fault.address == start + 1 &&
+            exit.fault.instruction == (delayed ? store_decode : store_fetch) &&
+            exit.fault.instruction_bits == full_instruction_bits &&
+            exit.progress.instructions == 1 && ram == seed &&
+            core.registers().dag[0][1].index == dm_base,
+        "A DM pipeline sample with a pending redirect reached memory");
+  if (delayed) {
+    core.reset(start);
+    state.pe[0].astat = 0;
+    core.set_registers(state);
+    check(fixture::completed(core.run(2), 2, 2) && ram == seed &&
+              core.registers().dag[0][1].index == dm_base,
+          "A false delayed store predicate wrote a DM word or modified its index");
+  }
+}
+
+void verify_dm_programs(const sharc::CompileOptions &options,
+                        bool prepare_only,
+                        bool install_only) {
+  for (const auto word : {program_store, load_fetch, long_store}) {
+    const fixture::Program program(std::array{word});
+    const auto fault = fixture::refusal(program.code, "Accepted an unqualified pipeline transfer");
+    check(fault.address == start && fault.instruction == word &&
+              fault.instruction_bits == full_instruction_bits,
+          "A rejected pipeline transfer lost its raw instruction or issuing PC");
+  }
+  for (const auto first : {store_fetch, delayed_jump, count_twice}) {
+    const std::array words{
+        first, first == count_twice ? store_fetch : store_decode, nop, nop, nop, nop, nop};
+    fixture::Program program(words);
+    program.code.variants.front().layout.regions.push_back(
+        fixture::normal_region(dm_base, dm_cells, dm_id));
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    core.reset(start);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    if (first != store_fetch) {
+      verify_dm_held(core, ram, first == delayed_jump);
+      continue;
+    }
+    for (const auto mode : {0U, simd}) {
+      for (unsigned predicates = 0; predicates < 4; ++predicates) {
+        verify_dm_linear(core, ram, {.mode = mode, .predicates = predicates});
+      }
+    }
+  }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
+  verify_dm_programs(options, prepare_only, install_only);
   const std::array<std::span<const std::uint64_t>, 3> programs{linear, delay, loop};
   for (const auto words : programs) {
     fixture::Program program(words);

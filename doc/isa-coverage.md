@@ -1284,7 +1284,12 @@ linear code. Installed fixtures check the two stage distances, both
 numerical modes, SISD and SIMD predicates, bounded retirement and
 snapshot replay. Selected reads in active loop or delayed-transfer
 contexts stop at the issuing instruction, including under a longer
-native grant. Buffered, delayed, VISA and memory forms remain open.
+native grant. Absolute and post-modified Classic DM stores also sample both
+registers in 32-bit normal word views. Installed fixtures cover the distinct
+stage values, SISD and SIMD lanes, predicates, the exact postmodify and
+refusal before a store in an occupied loop or delayed context. Buffered,
+delayed, VISA and PM forms remain open. The simulator probes give separately
+qualified expectations for the program-fetch cache conflict.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

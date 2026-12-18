@@ -649,6 +649,7 @@ bool selects_packed_view(const MemoryMove &move) {
 }
 
 bool supported_memory_view(const MemoryMove &move, MemoryView view) {
+  if (pipeline_address_register(move.reg)) { return view == MemoryView::normal_word; }
   if (view == MemoryView::packed_48) { return selects_packed_view(move); }
   return move.reg != px_register || view == MemoryView::long_word ||
          view == MemoryView::short_word || (view == MemoryView::normal_word && move.force_long);
@@ -1228,6 +1229,12 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
 
 void validate_memory_register(const Instruction &instruction, std::string_view identity) {
   const auto move = memory_move(instruction);
+  const bool pipeline_store = pipeline_address_register(move.reg) && move.write &&
+                              move.space == MemorySpace::data && !move.force_long &&
+                              instruction.instruction_set == InstructionSet::isa &&
+                              instruction.compute.kind == ComputeKind::none &&
+                              move.addressing != MemoryAddressing::indexed_offset;
+  if (pipeline_store) { return; }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,
            identity,
@@ -5078,7 +5085,7 @@ llvm::Value *Lowering::store_word(const Values &values,
         short_word, cell, builder_.CreateSelect(packed_word, packed, normal));
   }
   auto *element = builder_.getInt32(lane);
-  const bool unpaired = unpaired_control_register(move.reg);
+  const bool unpaired = unpaired_control_register(move.reg) || pipeline_address_register(move.reg);
   const auto wide_peer = unpaired ? move.reg : move.reg ^ 1;
   auto *raw = move.immediate.has_value()
                   ? builder_.getInt64(std::uint64_t{*move.immediate} << raw_extension_bits)
@@ -6691,7 +6698,10 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
     auto *tail = builder_.CreateIsNotNull(load(64, counted_tail_slot + index));
     occupied = builder_.CreateOr(occupied, tail);
   }
-  auto *selected = builder_.CreateOrReduce(condition(values, op));
+  llvm::Value *selected = builder_.getTrue();
+  if (op.type != absolute_memory_type) {
+    selected = builder_.CreateOrReduce(condition(values, op));
+  }
   auto *allowed = builder_.CreateNot(builder_.CreateAnd(occupied, selected));
   instruction_guard(values, op, allowed, partial, NativeExit::unsupported_pipeline_address);
 }
@@ -6721,7 +6731,7 @@ void Lowering::plan_hardware_loops(const LoopMap &shapes) {
   for (const auto &op : instructions_) {
     if (loop_setup(op)) { loop_setups_.insert(op.address); }
     if (reads_emuclk(op)) { clock_reads_.insert(op.address); }
-    if (op.type == register_move_type && pipeline_address_register(register_move(op).source)) {
+    if (pipeline_address_register(data_source_register(op))) {
       pipeline_address_reads_.insert(op.address);
     }
     if (op.instruction_set == InstructionSet::isa && loop_address_writes_ && not_lce_.empty() &&
