@@ -1459,9 +1459,34 @@ void fill_fractional_reduction_memory(const fixture::Mapping &dm,
   }
 }
 
+void check_fractional_tail_shadow(sharc::Core &core,
+                                  const sharc::Snapshot &setup,
+                                  sharc::InterruptRequest irq) {
+  constexpr unsigned expiry = 10;
+  constexpr unsigned eligible = 13;
+  core.restore(setup);
+  check(fixture::completed(core.run_until(expiry), expiry - 1, expiry) &&
+            core.registers().loop_counter_depth == 0 && !core.interrupt_ready(irq),
+        "Fetch1 must pop the counted loop and defer interrupt entry");
+  const auto popped = core.save();
+  check(fixture::completed(core.run_until(eligible - 1), 2, 2) && !core.interrupt_ready(irq),
+        "The buffered packets must honor the expiry shadow");
+  check(fixture::completed(core.run_until(eligible), 1, 1) && core.interrupt_ready(irq),
+        "IRQ2 did not become eligible at the exact expiry deadline");
+  const auto ready = core.state();
+  core.restore(popped);
+  check(fixture::completed(core.run_until(eligible), 3, 3) && core.state() == ready,
+        "Resuming the expiry snapshot changed guest state or interrupt timing");
+}
+
 void counted_fractional_reduction(bool overflow) {
   constexpr unsigned raw_shift = 8;
   constexpr unsigned circular_mode = 1U << 24;
+  constexpr unsigned interrupt_enable = 1U << 12;
+  constexpr unsigned mode = circular_mode | interrupt_enable;
+  constexpr sharc::InterruptRequest irq{.source = 8, .vector = fixture::code_address + 0x20};
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  constexpr std::array handler{rti};
   constexpr std::uint64_t counted_do = 0x0c000c000001;
   constexpr std::uint64_t parallel_mac = 0x2480921bc004;
   constexpr std::array<std::uint64_t, 3> words{counted_do, parallel_mac, 0};
@@ -1469,7 +1494,10 @@ void counted_fractional_reduction(bool overflow) {
   constexpr unsigned dm_id = 11;
   constexpr unsigned pm_id = 12;
   fixture::Program program(words);
-  auto &layout = program.code.variants.front().layout;
+  program.add_span(irq.vector, handler);
+  auto &variant = program.code.variants.front();
+  variant.interrupt_vectors.push_back(irq);
+  auto &layout = variant.layout;
   layout.ordinary_regions = true;
   layout.regions.push_back(fixture::normal_region(0, fixture::word_count, dm_id));
   auto pm_region = fixture::normal_region(0, fixture::word_count, pm_id);
@@ -1482,12 +1510,12 @@ void counted_fractional_reduction(bool overflow) {
   pm.protect(0, fixture::word_space_bytes, PROT_READ);
   auto memory = program.memory(dm_id, dm.bytes());
   memory.regions.push_back({.storage_id = pm_id, .bytes = pm.bytes(), .generation = 1});
-  const auto image =
-      sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = circular_mode});
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = mode});
   sharc::Core core(memory);
   sharc::Registers initial;
   initial.pc = fixture::code_address;
-  initial.mode1 = circular_mode;
+  initial.mode1 = mode;
+  initial.imask = 1U << irq.source;
   initial.dag[0][2] = {.index = reduction_dm_first + reduction_turns - 1,
                        .modifier = std::numeric_limits<std::uint32_t>::max()};
   initial.dag[0][10] = {.index = reduction_pm_first, .modifier = 1};
@@ -1531,6 +1559,7 @@ void counted_fractional_reduction(bool overflow) {
     }
   }
   check(core.state() == end, "MAC reduction differs from the exact scalar exit");
+  check_fractional_tail_shadow(core, before, irq);
 }
 
 void counted_terminal_fetch_prefix() {

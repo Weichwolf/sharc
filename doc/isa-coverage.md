@@ -1124,6 +1124,12 @@ pass within the remaining instruction and cycle budgets. The exact sequencer
 handles the Fetch1 count sample, frame pop and remaining words. The fixture
 checks full snapshots immediately before and after Fetch1 against scalar issue.
 
+An eligible noncompact one-word counted loop can issue its buffered tail
+within a single grant. The first packet still expires the count and sets the
+interrupt shadow. The final continuation preserves all admitted words and
+clocks. The MAC fixture also checks IRQ2 eligibility on the expiry boundary
+and through snapshot restore.
+
 `test/isa/fixed.cpp` obtains 116 paired-lane expectations from the independent
 Python reference and executes them under both numerical identities, both register
 halves, four physical bank selections and SISD/SIMD. It compares complete visible
