@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
@@ -29,9 +30,10 @@ constexpr unsigned word_bytes = sizeof(std::uint32_t);
 constexpr unsigned raw_shift = 8;
 constexpr std::uint32_t input_address = 0x90000;
 constexpr std::uint32_t output_address = 0x100000;
-constexpr std::uint32_t coefficient_address = 0xd0000;
+constexpr std::uint32_t coefficient_address = 0xe0000;
 constexpr std::uint32_t dm_id = 11;
 constexpr std::uint32_t pm_id = 12;
+constexpr unsigned output_split = (samples / 2) + 5;
 constexpr std::uint32_t circular_enable = 1U << 24;
 constexpr std::uint32_t irq2_enable = 1U << 8;
 constexpr std::uint32_t interrupt_enable = 1U << 12;
@@ -257,7 +259,42 @@ void validate_progress(const sharc::Core &core, const bench::SampleRun &run, Sch
             std::to_string(result.progress.base_cycles));
 }
 
-void run(sharc::ExecutionMode mode, bench::Options options, bool matched) {
+sharc::Memory finite_sram(fixture::Program &program,
+                          const bench::WordSpace &dm,
+                          const bench::WordSpace &pm,
+                          const bench::WordSpace &tail) {
+  constexpr std::uint32_t output_id = 13;
+  constexpr std::uint32_t next_output_id = 14;
+  constexpr std::uint32_t io_id = 15;
+  constexpr std::uint32_t io_port = 0x2100;
+  auto &regions = program.code.variants[0].layout.regions;
+  std::erase_if(regions,
+                [](const auto &region) { return region.view != sharc::MemoryView::instruction; });
+  auto memory = program.memory();
+  const auto bank = [&](std::uint32_t first,
+                        unsigned words,
+                        unsigned storage,
+                        const bench::WordSpace &space,
+                        bool writable) {
+    auto region = fixture::normal_region(first, words, storage);
+    region.writable = writable;
+    regions.push_back(region);
+    region.space = sharc::MemorySpace::program;
+    regions.push_back(region);
+    memory.regions.push_back({.storage_id = storage,
+                              .bytes = space.at(first, std::size_t{words} * word_bytes),
+                              .generation = 1});
+  };
+  bank(input_address, samples + history, dm_id, dm, true);
+  bank(output_address, output_split, output_id, dm, true);
+  bank(output_address + output_split, samples - output_split, next_output_id, tail, true);
+  bank(coefficient_address, bench::fir_taps, pm_id, pm, false);
+  // Leave an IOP aperture present throughout the run.
+  regions.push_back({.first = io_port, .count = 8, .storage_id = io_id, .byte_stride = word_bytes});
+  return memory;
+}
+
+void run(sharc::ExecutionMode mode, bench::Options options, bool matched, bool finite) {
   const auto input = bench::filter_signal(history);
   std::vector<std::uint32_t> expected(samples);
   bench::fir(input, coefficients, expected);
@@ -270,8 +307,12 @@ void run(sharc::ExecutionMode mode, bench::Options options, bool matched) {
   pm.write_words(coefficient_address, coefficients);
   pm.protect_read_only();
   auto program = kernel();
-  auto memory = program.memory(dm_id, dm.all());
-  memory.regions.push_back({.storage_id = pm_id, .bytes = pm.all(), .generation = 1});
+  std::optional<bench::WordSpace> tail;
+  if (finite) { tail.emplace(); }
+  auto memory = tail ? finite_sram(program, dm, pm, *tail) : program.memory(dm_id, dm.all());
+  if (!finite) {
+    memory.regions.push_back({.storage_id = pm_id, .bytes = pm.all(), .generation = 1});
+  }
   const auto registers = initial_registers();
   const auto native = matched ? sharc::Core::compile(program.code,
                                                      {.mode = mode,
@@ -283,7 +324,13 @@ void run(sharc::ExecutionMode mode, bench::Options options, bool matched) {
   fixture::install(core, native, registers);
   const auto initial = core.save();
   const auto clear_output = [&] {
-    std::ranges::fill(dm.at(output_address - 1, std::size_t{samples + 2} * word_bytes), guard);
+    const auto first_count = tail ? output_split : samples;
+    std::ranges::fill(dm.at(output_address - 1, std::size_t{first_count + 2} * word_bytes), guard);
+    if (tail) {
+      std::ranges::fill(tail->at(output_address + output_split - 1,
+                                 std::size_t{samples - output_split + 2} * word_bytes),
+                        guard);
+    }
   };
   const auto reset = [&] {
     core.restore(initial);
@@ -320,11 +367,21 @@ void run(sharc::ExecutionMode mode, bench::Options options, bool matched) {
         reset,
         [&](const bench::SampleRun &result) {
           validate_progress(core, result, schedule);
-          dm.check_words(
-              output_address, expected, "Guest FIR differs from the complete Q1.31 output");
+          const auto first_count = tail ? output_split : samples;
+          const std::span<const std::uint32_t> output(expected);
+          dm.check_words(output_address, output.first(first_count), "Guest FIR output differs");
+          if (tail) {
+            tail->check_words(output_address + output_split,
+                              output.subspan(output_split),
+                              "Guest FIR output differs after the bank boundary");
+            tail->check_guards(output_address + output_split - 1,
+                               output_address + samples,
+                               guard,
+                               "Guest FIR changed a guard in the second output bank");
+          }
           dm.check_words(input_address, input, "Guest FIR changed input history or samples");
           dm.check_guards(output_address - 1,
-                          output_address + samples,
+                          output_address + first_count,
                           guard,
                           "Guest FIR changed an output guard");
           pm.check_words(coefficient_address, coefficients, "Guest FIR changed its coefficients");
@@ -337,10 +394,12 @@ void run(sharc::ExecutionMode mode, bench::Options options, bool matched) {
 } // namespace
 
 int main(int argc, char **argv) {
-  const bool matched = argc > 1 && std::string_view(argv[argc - 1]) == "--matched-k6";
-  return bench::run_modes(argc - static_cast<int>(matched),
+  const auto last = argc > 1 ? std::string_view(argv[argc - 1]) : std::string_view{};
+  const bool matched = last == "--matched-k6";
+  const bool finite = last == "--finite-sram";
+  return bench::run_modes(argc - static_cast<int>(matched || finite),
                           argv,
-                          [matched](sharc::ExecutionMode mode, bench::Options options) {
-                            run(mode, options, matched);
+                          [matched, finite](sharc::ExecutionMode mode, bench::Options options) {
+                            run(mode, options, matched, finite);
                           });
 }

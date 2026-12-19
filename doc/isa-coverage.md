@@ -1519,6 +1519,18 @@ Remaining system UREG transfers, DAG addressing variants and silicon
 confirmation of contended register writeback are tracked in #26. Remaining
 compound control forms and system-register effects are tracked in #27.
 
+## Finite SRAM grants for short fixed-point MAC loops
+
+The grouped short MAC path proves the sample and coefficient windows against
+initialized, contiguous, native normal-word regions. It caps the turn count at
+both the input and output bank boundaries. Coefficients and output must use
+distinct canonical storage because the grant loads the coefficients once.
+Other regions may use callbacks. A requested access that cannot be proved
+native resumes exact issue. The finite K1 fixture uses separate physical output
+banks, Harvard aliases and an unused IOP aperture. It independently checks
+every output sample and guest instruction and clock counts under continuous,
+bounded and interrupt schedules in both numerical modes.
+
 ## Bounded unconditional branch repetition
 
 Prepared classic and VISA unconditional nondelayed self-branches can account
