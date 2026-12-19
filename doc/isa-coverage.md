@@ -250,11 +250,14 @@ lane predicates, postmodification and the next compact instruction in both
 numerical modes.
 
 MODE1 bit operations can update interrupt controls, rounding, truncation, ALU
-saturation, circular buffer control, register banks, multiplier register selection,
-PEy enable, indexed broadcast and short-word sign extension. An ALUSAT-only change can
-precede a literal register write or an absolute memory transfer. Installed
-ISA and VISA fixtures check raw absolute loads and stores, the Decode hold,
-positive and negative SIMD overflow, and snapshot replay.
+saturation, circular buffer control, register banks, multiplier register
+selection, PEy enable, indexed broadcast and short-word sign extension. A
+Classic fixture checks TRUNC set, clear and toggle, the Decode hold and FIX
+after a NOP. A TRUNC change directly before FIX remains unsupported.
+An ALUSAT-only change can precede a literal register write or an absolute
+memory transfer. Installed ISA and VISA fixtures check raw absolute loads and
+stores, the Decode hold, positive and negative SIMD overflow, and snapshot
+replay.
 Bit writes limited to ALUSAT and PEYEN can also run before the end fetch of an
 owned, single long counted loop when the successor is independent of the changed
 bits. An unconditional absolute DAG load has the same word selection with

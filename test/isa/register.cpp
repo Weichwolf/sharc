@@ -9,6 +9,7 @@
 #include <optional>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1665,14 +1666,22 @@ void mode1_bit_writes() {
   using enum UserBitAction;
   constexpr std::uint32_t truncate = 1U << 15;
   constexpr std::uint32_t saturate = 1U << 13;
-  const std::array operations{
-      std::pair{set, truncate},      std::pair{set, saturate}, std::pair{clear, truncate},
-      std::pair{toggle, truncate | saturate}, std::pair{set, truncate | saturate},
-      std::pair{clear, saturate}};
+  constexpr std::uint64_t fix_r1_f2 = 0x013e000c9120;
+  constexpr std::uint64_t negative_one_and_quarter = 0xbfa0000000;
+  constexpr std::uint64_t negative_two = 0xfffffffe00;
+  constexpr std::array operations{std::pair{set, truncate},
+                                  std::pair{set, saturate},
+                                  std::pair{clear, truncate},
+                                  std::pair{toggle, truncate | saturate},
+                                  std::pair{set, truncate | saturate},
+                                  std::pair{clear, saturate}};
   std::vector<std::uint64_t> words;
-  for (const auto &[action, mask] : operations) { words.push_back(bit_word(action, mode1_code, mask)); }
-  const auto writes = words.size();
+  words.reserve(operations.size() + 3);
+  for (const auto &[action, mask] : operations) {
+    words.push_back(bit_word(action, mode1_code, mask));
+  }
   words.push_back(0);
+  words.push_back(fix_r1_f2);
   words.push_back(0);
   fixture::Program program(words);
   for (const auto mode : fixture::numeric_modes) {
@@ -1680,10 +1689,11 @@ void mode1_bit_writes() {
     sharc::Core core(program.memory(), mode);
     (void)core.install(native, fixture::Program::variant_id);
     auto expected = initial(0);
+    expected.pe[0].data[0][2] = negative_one_and_quarter;
     core.set_registers(expected);
     const auto beginning = core.save();
     auto mode1 = expected.mode1;
-    for (unsigned count = 1; count <= writes; ++count) {
+    for (unsigned count = 1; count <= operations.size(); ++count) {
       const auto &[action, mask] = operations[count - 1];
       switch (action) {
         case set: mode1 |= mask; break;
@@ -1693,11 +1703,16 @@ void mode1_bit_writes() {
       }
       expected.mode1 = mode1;
       // A mode write stalls its successor once for the control-context change.
-      fixture::boundary(expected, {.pc = expected.pc + 1, .clock = expected.emuclk + (count == 1 ? 1U : 2U)});
+      fixture::boundary(expected,
+                        {.pc = expected.pc + 1, .clock = expected.emuclk + (count == 1 ? 1U : 2U)});
       core.restore(beginning);
-      check(fixture::completed(core.run(count), count, 2 * count - 1) && core.registers() == expected,
+      check(fixture::completed(core.run(count), count, (2 * count) - 1) &&
+                core.registers() == expected,
             "MODE1 bit write changed the wrong mode bits or architectural state");
     }
+    check(fixture::completed(core.run(2), 2, 3) &&
+              core.registers().pe[0].data[0][1] == negative_two,
+          "FIX did not use the TRUNC mode after the MODE1 Decode hold");
   }
 }
 
