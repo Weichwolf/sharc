@@ -129,6 +129,14 @@ endpoint fetch. The two-word TCOUNT fixture checks both loop stacks and
 Fetch1/Decode across 16-, 32- and 48-bit successors. It also checks the later
 parent sample and cycle and snapshot equivalence against Tables 4-23 and 4-24.
 Overlapping short VISA tails remain unqualified.
+
+An eligible owner interrupt can enter during the linear part of one long
+counted VISA loop whose body is entirely full-width register instructions.
+The current Execute and Fetch1 positions must precede the loop endpoint.
+The installed IRQ2 fixture checks the four entry clocks, the Classic
+handler and RTI, restored VISA progression, exact final count and snapshot
+replay. Buffered tails and a loop endpoint already in Fetch1 still require
+separate qualification.
 The mixed-width call fixture checks an early compact indirect CALL
 with an ordinary RTS and a full-width conditional endpoint CALL with RTS (LR),
 including an untaken endpoint, a loop backedge and a final fallthrough.

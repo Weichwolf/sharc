@@ -298,13 +298,111 @@ void nested_visa(sharc::ExecutionMode mode, bool prepare_only) {
   }
 }
 
+void interrupt_linear_visa_loop(sharc::ExecutionMode mode, bool prepare_only) {
+  constexpr unsigned length = 10;
+  constexpr unsigned turns = 3;
+  constexpr unsigned before_irq = 2;
+  constexpr auto head = visa_entry + visa_units;
+  constexpr auto endpoint = visa_entry + (length * visa_units);
+  constexpr auto interrupted_pc = head + (before_irq * visa_units);
+  constexpr auto successor = endpoint + visa_units;
+  constexpr std::uint64_t do_counted = 0x0c0000000000;
+  constexpr unsigned count_shift = 24;
+  constexpr auto rti = std::uint64_t{0x0b3e00000000};
+  constexpr auto irq_enable = 1U << 12;
+  constexpr auto irq_frame = 1U << 25;
+  constexpr auto negative_one = std::uint64_t{0xffffffff00};
+  constexpr auto negative_two = std::uint64_t{0xfffffffe00};
+  constexpr unsigned vector_clocks = 4;
+  constexpr unsigned handler_clocks = 5;
+  constexpr sharc::InterruptRequest irq{.source = 8, .vector = isa_entry};
+  fixture::Program program(std::array{fixture::add(5, 4, 4), rti});
+  auto &variant = program.code.variants.front();
+  variant.interrupt_vectors = {irq};
+  variant.entries = {visa_entry};
+  sharc::CodeSpan visa;
+  fixture::append(visa,
+                  do_counted | (std::uint64_t{turns} << count_shift) |
+                      (std::uint64_t{length} * visa_units));
+  for (unsigned index = 0; index < length; ++index) {
+    fixture::append(visa, fixture::add(0, 0, 1));
+  }
+  fixture::append(visa, 0);
+  fixture::add_visa_code(program, visa_entry, visa.parcels);
+  const auto image = fixture::compile(program.code, mode);
+  if (prepare_only) { return; }
+
+  sharc::Core core(program.memory(), mode);
+  core.reset(visa_entry, sharc::InstructionSet::visa);
+  (void)core.install(image, fixture::Program::variant_id);
+  auto registers = core.registers();
+  registers.mode1 = irq_enable;
+  registers.imask |= 1U << irq.source;
+  registers.pe[0].data[0][1] = raw_one;
+  registers.pe[0].data[0][4] = negative_one;
+  core.set_registers(registers);
+  const auto initial = core.save();
+  constexpr auto elapsed = before_irq + 1;
+  check(completed(core.run(elapsed), elapsed, elapsed) && core.registers().pc == interrupted_pc,
+        "The VISA loop missed the early interrupt boundary");
+  const auto unbroken = core.registers();
+  core.latch_interrupt(irq.source);
+  check(core.interrupt_latched(irq.source) && core.interrupt_ready(irq),
+        "The linear counted VISA loop refused an early interrupt");
+  core.interrupt(irq);
+  check(core.state().progress.base_cycles == elapsed + vector_clocks,
+        "The boundary-owned IRQ lost its four vector-refill clocks");
+  check(core.state().instruction_set == sharc::InstructionSet::isa &&
+            core.registers().pc == irq.vector && core.registers().pc_stack_pointer == 2 &&
+            core.registers().pc_stack[1] == (interrupted_pc | irq_frame),
+        "The IRQ did not enter its Classic vector with the VISA continuation");
+  const auto handler = core.save();
+  constexpr unsigned remaining = (length * turns) - before_irq;
+  constexpr auto expected_sum = std::uint64_t{length} * turns * raw_one;
+  const auto finish = [&] {
+    check(completed(core.run(2), 2, handler_clocks), "The Classic handler or RTI lost its clocks");
+    const auto &resumed = core.registers();
+    check(core.state().instruction_set == sharc::InstructionSet::visa &&
+              resumed.pc == interrupted_pc && resumed.faddr == interrupted_pc + (4 * visa_units) &&
+              resumed.daddr == interrupted_pc + (2 * visa_units) &&
+              resumed.loop_address_stack == unbroken.loop_address_stack &&
+              resumed.loop_counter_stack == unbroken.loop_counter_stack &&
+              resumed.pc_stack_pointer == 1 && resumed.status_depth == 0 &&
+              resumed.pe[0].data[0][5] == negative_two &&
+              resumed.pe[0].astat == unbroken.pe[0].astat,
+          "RTI failed to restore the early VISA loop and its saved condition state");
+    check(completed(core.run(remaining), remaining, remaining) &&
+              core.registers().pc == successor && core.registers().pc_stack_pointer == 0 &&
+              core.registers().loop_address_depth == 0 &&
+              core.registers().loop_counter_depth == 0 &&
+              core.registers().pe[0].data[0][0] == expected_sum,
+          "The resumed VISA loop executed a different number of body packets");
+  };
+  finish();
+  const auto complete = core.state();
+  core.restore(handler);
+  finish();
+  check(core.state() == complete, "Restoring inside the Classic handler changed the VISA loop");
+
+  core.restore(initial);
+  check(completed(core.run(length), length, length) && core.registers().pc == endpoint,
+        "The VISA loop missed its final packet on the first turn");
+  core.latch_interrupt(irq.source);
+  check(core.interrupt_latched(irq.source) && !core.interrupt_ready(irq),
+        "The near-endpoint VISA loop admitted an unqualified interrupt boundary");
+}
+
 }
 
 int main(int argc, char **argv) try {
   const bool prepare_only = argc == 2 && std::string_view{argv[1]} == "--prepare-only";
+  const bool interrupt_only = argc == 2 && std::string_view{argv[1]} == "--interrupt-only";
   for (auto mode : fixture::numeric_modes) {
-    for (const auto &one : cases) { run(one, mode, prepare_only); }
-    nested_visa(mode, prepare_only);
+    if (!interrupt_only) {
+      for (const auto &one : cases) { run(one, mode, prepare_only); }
+      nested_visa(mode, prepare_only);
+    }
+    interrupt_linear_visa_loop(mode, prepare_only);
   }
   std::cout << "Type 12a and 13a count sources and separated VISA loops "
             << (prepare_only ? "prepared" : "verified") << '\n';
