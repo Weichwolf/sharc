@@ -1446,11 +1446,13 @@ bool visa_classic_lowering(const Instruction &op) {
   const auto term = branch_condition(op);
   constexpr unsigned int condition_without_complement = 15;
   constexpr unsigned int alu_carry = 3;
+  constexpr unsigned int shifter_zero = 8;
   constexpr std::uint64_t word_parcels = full_instruction_bits / short_instruction_bits;
+  const auto base_condition = term & condition_without_complement;
   const auto displacement = op.word & maximum_pc;
-  const bool forward_alu = (term & condition_without_complement) <= alu_carry &&
-                           displacement >= word_parcels && displacement <= maximum_pc / 2;
-  return (op.type == conditional_loop_type && (flag_condition(term) || forward_alu)) ||
+  const bool forward_status = (base_condition <= alu_carry || base_condition == shifter_zero) &&
+                              displacement >= word_parcels && displacement <= maximum_pc / 2;
+  return (op.type == conditional_loop_type && (flag_condition(term) || forward_status)) ||
          op.type == direct_branch_type || op.type == computed_branch_type ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_move_type || op.type == register_modify_type ||

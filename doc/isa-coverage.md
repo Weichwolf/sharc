@@ -97,6 +97,11 @@ Forward VISA DO also accepts AC and NOT AC. The four- and six-instruction
 fixtures wrap a 32-bit ADD on different turns for the two predicates. The
 next ADD produces the opposite carry. The checks compare both carry samples,
 the full-width loop tail, mixed-width refill and exact snapshot replay.
+Forward VISA DO also accepts SZ and NOT SZ. Four- and six-instruction
+fixtures give the sampled LSHIFT and the following LSHIFT opposite SZ
+values. Both numerical modes check the preceding flag sample, loop-stack
+pop, Fetch1 redirection to the compact continuation and two exit clocks,
+with an exact grouped grant and snapshot replay.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
