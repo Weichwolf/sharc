@@ -105,7 +105,10 @@ Forward VISA DO also accepts SZ and NOT SZ. Four- and six-instruction
 fixtures give the sampled LSHIFT and the following LSHIFT opposite SZ
 values. Both numerical modes check the preceding flag sample, loop-stack
 pop, Fetch1 redirection to the compact continuation and two exit clocks,
-with an exact grouped grant and snapshot replay.
+with an exact grouped grant and snapshot replay. Forward DO accepts SV and
+NOT SV with the same tail. LEFTZ on zero and one supplies opposing SV
+samples immediately before and on the sampling instruction. The installed
+cases check both flag polarities, exact refill and snapshot continuation.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
