@@ -399,6 +399,10 @@ constexpr std::uint64_t always = std::uint64_t{31} << 33;
 constexpr auto fetch_add = read_fetch | (fixture::add(2, 0, 3) & compute_field);
 constexpr auto decode_add = read_decode | (fixture::add(1, 1, 3) & compute_field);
 constexpr auto decode_slot_add = decode_add | always;
+// R2 = LSHIFT R0 BY R3 (FADDR destination is also the shifter input).
+constexpr auto fetch_shift = read_fetch | 0x200203;
+// IF EQ R1 = LSHIFT R1 BY R3 (DADDR and the shifter both write R1).
+constexpr auto decode_shift = read_decode | 0x200113;
 
 void seed_parallel(sharc::Core &core, LinearCase input) {
   core.reset(start);
@@ -501,11 +505,74 @@ void verify_pipeline_compute_programs(const sharc::CompileOptions &options,
   }
 }
 
+void verify_pipeline_shift(sharc::Core &core, bool fetch, std::uint32_t mode, unsigned mask) {
+  seed_parallel(core, {.mode = mode, .predicates = mask});
+  constexpr std::array<std::uint32_t, 2> operands{0x40000000, 0x80000000};
+  constexpr std::array<std::uint32_t, 2> counts{2, 0xfffffffe};
+  constexpr std::array<std::uint32_t, 2> answers{0, 0x20000000};
+  constexpr auto shift_zero_overflow = 0x1800U;
+  constexpr auto old_shift_sign = 0x2000U;
+  auto before = core.registers();
+  for (unsigned lane = 0; lane < before.pe.size(); ++lane) {
+    before.pe[lane].astat |= old_shift_sign;
+    before.pe[lane].data[0][0] = before.pe[lane].data[0][1] = operands[lane] * one;
+    before.pe[lane].data[0][3] = counts[lane] * one;
+  }
+  core.set_registers(before);
+  const auto saved = core.save();
+  check(fixture::completed(core.run(1), 1, 1), "Pipeline read with LSHIFT changed retirement");
+  const auto after = core.registers();
+  for (unsigned lane = 0; lane < after.pe.size(); ++lane) {
+    const bool active = lane == 0 || mode == simd;
+    const bool selected = active && (fetch || (mask & (1U << lane)) != 0);
+    const auto &prior = before.pe[lane];
+    const auto &actual = after.pe[lane];
+    auto expected = prior.data;
+    if (selected) {
+      if (fetch) { expected[0][2] = answers[lane] * one; }
+      expected[0][fetch ? 0 : 1] = (start + (fetch ? 4 : 2)) * one;
+    }
+    const auto status =
+        selected ? (prior.astat & ~old_shift_sign) | (lane == 0 ? shift_zero_overflow : 0U)
+                 : prior.astat;
+    check(actual.data == expected && actual.astat == status && actual.stky == prior.stky,
+          "Pipeline read and LSHIFT lost old input, raw data priority or selected shifter flags");
+  }
+  check(after.pc == start + 1 && fixture::completed(core.run(1), 1, 1),
+        "Pipeline read with LSHIFT changed its continuation");
+  const auto exact = core.state();
+  core.restore(saved);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == exact,
+        "Pipeline read with LSHIFT changed grouped replay");
+}
+
+void verify_pipeline_shift_programs(const sharc::CompileOptions &options,
+                                    bool prepare_only,
+                                    bool install_only) {
+  for (const auto op : {fetch_shift, decode_shift}) {
+    fixture::Program program(std::array{op, nop, nop, nop, nop});
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto image = sharc::Core::compile(program.code, options);
+    sharc::Core core(program.memory(), options.mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const auto mode : {0U, simd}) {
+      for (unsigned mask = 0; mask < 4; ++mask) {
+        verify_pipeline_shift(core, op == fetch_shift, mode, mask);
+      }
+    }
+  }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
+  verify_pipeline_shift_programs(options, prepare_only, install_only);
   verify_dm_programs(options, prepare_only, install_only);
   verify_dm_delayed_programs(options, prepare_only, install_only);
   verify_register_delay_programs(options, prepare_only, install_only);

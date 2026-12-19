@@ -1178,7 +1178,9 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   const auto &compute = instruction.compute;
   const bool pipeline_compute =
       compute.kind == ComputeKind::none ||
-      (compute.kind == ComputeKind::alu && std::ranges::contains(fixed_operations, compute.opcode));
+      (compute.kind == ComputeKind::alu &&
+       std::ranges::contains(fixed_operations, compute.opcode)) ||
+      (compute.kind == ComputeKind::shifter && compute.opcode == shift::logical);
   const bool pipeline_read = pipeline_address_register(move.source) &&
                              instruction.instruction_set == InstructionSet::isa &&
                              data_register(move.destination) && !move.swap && pipeline_compute;
