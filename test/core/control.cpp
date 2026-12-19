@@ -1533,6 +1533,60 @@ void counted_fractional_reduction(bool overflow) {
   check(core.state() == end, "MAC reduction differs from the exact scalar exit");
 }
 
+void counted_terminal_fetch_prefix() {
+  constexpr unsigned visits = 3;
+  constexpr unsigned body_words = 8;
+  constexpr unsigned fetch_offset = 4;
+  constexpr unsigned before_fetch = ((visits - 1) * body_words) + fetch_offset;
+  constexpr unsigned total = 1 + (visits * body_words) + 1;
+  constexpr std::uint64_t counted_do = 0x0c0003000008;
+  constexpr std::uint64_t advance = 0x160000000001;
+  constexpr std::uint64_t read = 0xa00000000000;
+  constexpr std::array<std::uint64_t, body_words + 2> words{
+      counted_do, advance, read, 0, 0, 0, 0, 0, 0, 0};
+  constexpr unsigned dm_id = 11;
+  constexpr std::uint32_t start = 0x90000;
+  constexpr std::uint32_t final_word = 0x13579bdf;
+  constexpr unsigned raw_shift = 8;
+  fixture::Program program(words);
+  auto &layout = program.code.variants.front().layout;
+  layout.ordinary_regions = true;
+  layout.regions.push_back(fixture::normal_region(0, fixture::word_count, dm_id));
+  const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+  fixture::put_word(dm.bytes().data() + (std::size_t{start + visits} * word_bytes), final_word);
+  const auto image = fixture::compile(program.code, sharc::ExecutionMode::strict);
+  sharc::Core core(program.memory(dm_id, dm.bytes()));
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.dag[0][0].index = start;
+  fixture::install(core, image, initial);
+  const auto begin = core.save();
+  check(fixture::completed(core.run_until(before_fetch), before_fetch, before_fetch),
+        "Terminal prefix missed the deadline before Fetch1");
+  const auto prefix = core.state();
+  check(prefix.registers.loop_counter_depth == 1 &&
+            prefix.registers.pc == fixture::code_address + fetch_offset &&
+            prefix.registers.dag[0][0].index == start + visits &&
+            prefix.registers.pe[0].data[0][0] == (std::uint64_t{final_word} << raw_shift),
+        "The terminal prefix must leave its remaining loop frame and loaded word visible");
+  check(fixture::completed(core.run(1), 1, 1), "The Fetch1 sample must issue in one clock");
+  const auto after_fetch = core.state();
+  check(after_fetch.registers.loop_counter_depth == 0 &&
+            after_fetch.registers.pc == fixture::code_address + fetch_offset + 1,
+        "The exact Fetch1 sample must pop the final frame");
+  constexpr auto tail = total - before_fetch - 1;
+  check(fixture::completed(core.run(tail), tail, tail), "The original terminal words must retire");
+  const auto end = core.state();
+  core.restore(begin);
+  for (unsigned index = 1; index <= total; ++index) {
+    check(fixture::completed(core.run(1), 1, 1), "The scalar counted loop must issue at unit cost");
+    if (index == before_fetch) { check(core.state() == prefix, "Pre-Fetch1 state differs"); }
+    if (index == before_fetch + 1) { check(core.state() == after_fetch, "Fetch1 state differs"); }
+  }
+  check(core.state() == end, "The terminal prefix leaves a different end state");
+}
+
 void additional_sequencer_cases() {
   cache_invalidation();
   cache_rejects_program_follower();
@@ -1542,6 +1596,7 @@ void additional_sequencer_cases() {
   counted_turn_index_updates();
   counted_fractional_reduction(false);
   counted_fractional_reduction(true);
+  counted_terminal_fetch_prefix();
 }
 
 constexpr auto parallel_return_entry = fixture::code_address;
@@ -7591,6 +7646,8 @@ int main(int argc, char **argv) {
     const std::string_view option(argv[1]);
     if (option == "--counted-index-updates") {
       counted_turn_index_updates();
+    } else if (option == "--counted-terminal-prefix") {
+      counted_terminal_fetch_prefix();
     } else if (option == "--mac-reduction") {
       counted_fractional_reduction(false);
       counted_fractional_reduction(true);

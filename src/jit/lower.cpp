@@ -2297,6 +2297,7 @@ private:
                             llvm::Value *count,
                             const LoopShape &shape,
                             llvm::Value *turns);
+  void finish_counted_prefix(Values &values, const LoopShape &shape, llvm::Value *count);
   void emit_hardware_turns(const Node &body,
                            const LoopFrame &frame,
                            llvm::Value *count,
@@ -8644,8 +8645,11 @@ void Lowering::finish_counted_turns(Values &values,
                                     const LoopShape &shape,
                                     llvm::Value *turns) {
   auto *retired = builder_.CreateMul(turns, builder_.getInt64(shape.length));
-  if (count != nullptr) {
-    auto *updated = builder_.CreateSub(count, builder_.CreateTrunc(turns, builder_.getInt32Ty()));
+  auto *updated =
+      count == nullptr
+          ? nullptr
+          : builder_.CreateSub(count, builder_.CreateTrunc(turns, builder_.getInt32Ty()));
+  if (updated != nullptr) {
     builder_.CreateStore(updated, loop_cell(loop_counter_slot, frame.index));
   }
   if (shape.short_body() && shape.counted()) {
@@ -8653,7 +8657,49 @@ void Lowering::finish_counted_turns(Values &values,
     write_short(short_remaining, builder_.CreateSub(short_word(short_remaining), retired));
   }
   credit(values, retired, retired, false);
-  jump(partial_[addresses_.at(shape.start)], values);
+  finish_counted_prefix(values, shape, updated);
+}
+
+void Lowering::finish_counted_prefix(Values &values, const LoopShape &shape, llvm::Value *count) {
+  const auto start = addresses_.at(shape.start);
+  if (count == nullptr || shape.short_body() || shape.fetch_sample || runtime_io_ ||
+      loop_address_writes_ || hardware_ends_.size() != 1 || !variant_.layout.ordinary_regions ||
+      memory_mode_ != CompileOptions::MemoryMode::exact) {
+    jump(partial_[start], values);
+    return;
+  }
+  const auto length = shape.length - loop_fetch_distance - 1;
+  const auto prefix = std::span(instructions_).subspan(start, length);
+  if (prefix.empty() || std::ranges::any_of(prefix.subspan(1), [&](const Instruction &op) {
+        return sequencer_boundary(op.address);
+      })) {
+    jump(partial_[start], values);
+    return;
+  }
+  // The final count is still live until Fetch1 samples the endpoint.
+  // Issue its fixed-cost prefix under both remaining limits, then hand
+  // the fetch, pop and tail to the exact sequencer.
+  auto *retired = builder_.getInt64(length);
+  auto *budget =
+      builder_.CreateAnd(builder_.CreateICmpUGE(values[instruction_remaining_value], retired),
+                         builder_.CreateICmpUGE(values[cycle_remaining_value], retired));
+  auto *admitted = builder_.CreateAnd(budget, builder_.CreateICmpEQ(count, builder_.getInt32(1)));
+  if (owner_events_possible()) {
+    admitted = builder_.CreateAnd(admitted, builder_.CreateNot(owner_stop_pending()));
+  }
+  auto *terminal =
+      llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.terminal", function_);
+  partial_[start].incoming(values, builder_.GetInsertBlock());
+  builder_.CreateCondBr(admitted, terminal, partial_[start].block);
+  builder_.SetInsertPoint(terminal);
+  values[dag_history_value] = builder_.getInt32(0);
+  for (const auto &op : prefix) {
+    builder_.SetCurrentDebugLocation(
+        llvm::DILocation::get(module_.getContext(), op.address + 1, 0, function_->getSubprogram()));
+    instruction(values, op, false, builder_.getInt64(0));
+  }
+  credit(values, retired, retired, false);
+  jump(partial_[start + length], values);
 }
 
 void Lowering::finish_instruction(Values values,
