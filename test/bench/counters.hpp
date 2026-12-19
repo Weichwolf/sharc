@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <cstdint>
+#if defined(__linux__)
 #include <array>
 #include <cerrno>
-#include <cstdint>
 #include <linux/perf_event.h>
 #include <stdexcept>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <system_error>
 #include <unistd.h>
+#endif
 
 namespace bench {
 struct Counts {
   std::uint64_t instructions{}, cycles{}, enabled{}, running{};
 };
 
+#if defined(__linux__)
 class Counters {
 public:
   Counters() {
@@ -97,4 +100,12 @@ private:
   std::array<int, 2> fds_{-1, -1};
   Group baseline_;
 };
+#else
+class Counters {
+public:
+  void start() {}
+
+  Counts stop() { return {}; }
+};
+#endif
 } // namespace bench

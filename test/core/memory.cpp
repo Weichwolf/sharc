@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../support/check.hpp"
 #include "../support/isa.hpp"
+#include "../support/words.hpp"
 
 #include <algorithm>
 #include <array>

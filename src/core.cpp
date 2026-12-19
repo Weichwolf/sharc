@@ -238,7 +238,7 @@ void validate_fault_map(const detail::PreparedImage &image,
     auto covered = site.address;
     for (const auto &range : ranges) {
       if (range.address > covered) { break; }
-      const auto next = range.address + range.size;
+      const auto next = range.address + static_cast<std::uintptr_t>(range.size);
       covered = std::max(covered, next);
       if (covered >= end) { break; }
     }

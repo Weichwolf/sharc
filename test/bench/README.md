@@ -1,7 +1,9 @@
 # Common benchmarks
 
 K1 through K6 have checked Linux x86-64 results in Strict and FastFP32 with
-Exact and Direct memory. macOS ARM64 and protected-page peripheral I/O remain open.
+Exact and Direct memory. On macOS ARM64 use Exact and omit `taskset` and
+`--direct` in the measurement commands. CPU affinity and hardware counts are
+unavailable there and appear as null. Protected-page peripheral I/O remains open.
 
 ## Current Linux results
 
@@ -85,7 +87,7 @@ python3 test/bench/summarize.py build/local/common-kernels/*.jsonl \
 Choose CPU 2 when available or substitute the same allowed CPU in both commands.
 The summary checks that the recordings agree on CPU and compiler identity and
 that the kernel, schedule, precision and memory mode select a unique result.
-Measurements require a fully scheduled, unscaled per-thread Linux hardware
+Linux measurements require a fully scheduled, unscaled per-thread hardware
 counter group for user instructions and cycles. Stop other work owned by the
 measurement session before recording results.
 

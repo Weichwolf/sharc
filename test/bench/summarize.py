@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Summarize checked, unscaled hardware runs without estimating missing counts."""
+"""Summarize checked kernel timings and available unscaled hardware counts."""
 
 import argparse
 import json
@@ -8,7 +8,10 @@ import statistics
 
 
 def summary(records):
+    if not records:
+        raise ValueError("no benchmark records")
     result = []
+    hardware_counters = records[0]["platform"] == "Linux"
     for record in records[1:]:
         guest = record["guest_instructions"]
         runs = record["runs"]
@@ -19,12 +22,16 @@ def summary(records):
             "guest_instructions_per_second", "guest_to_reference_time", "nanoseconds_per_guest"
         )}
         for run in runs:
-            if (run["enabled"] <= 0 or run["enabled"] != run["running"] or
-                    not run["host_instructions"] or not run["host_cycles"] or
-                    run["nanoseconds"] <= 0 or run["reference_nanoseconds"] <= 0):
-                raise ValueError("missing, scaled or invalid measurement")
-            metrics["host_instructions_per_guest"].append(run["host_instructions"] / guest)
-            metrics["host_cycles_per_guest"].append(run["host_cycles"] / guest)
+            if run["nanoseconds"] <= 0 or run["reference_nanoseconds"] <= 0:
+                raise ValueError("invalid elapsed time")
+            if hardware_counters:
+                if (run["enabled"] <= 0 or run["enabled"] != run["running"] or
+                        not run["host_instructions"] or not run["host_cycles"]):
+                    raise ValueError("missing, scaled or invalid hardware counts")
+                metrics["host_instructions_per_guest"].append(run["host_instructions"] / guest)
+                metrics["host_cycles_per_guest"].append(run["host_cycles"] / guest)
+            elif any(run[name] is not None for name in ("host_instructions", "host_cycles")):
+                raise ValueError("unexpected hardware counts")
             metrics["guest_instructions_per_second"].append(guest * 1e9 / run["nanoseconds"])
             metrics["guest_to_reference_time"].append(run["nanoseconds"] / run["reference_nanoseconds"])
             metrics["nanoseconds_per_guest"].append(run["nanoseconds"] / guest)
@@ -33,7 +40,8 @@ def summary(records):
             "memory_mode": record.get("memory_mode", "exact"),
             "guest_instructions": guest, "guest_base_cycles": record["guest_base_cycles"],
             "preparation_seconds": record["preparation_seconds"], "native_bytes": record["native_bytes"],
-            "metrics": {name: {"min": min(values), "median": statistics.median(values), "max": max(values)}
+            "metrics": {name: ({"min": min(values), "median": statistics.median(values), "max": max(values)}
+                               if values else None)
                         for name, values in metrics.items()},
         }
         if "prepared_instructions" in record:
