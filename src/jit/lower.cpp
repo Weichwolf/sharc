@@ -1176,11 +1176,13 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved register-swap bits");
   }
   const auto &compute = instruction.compute;
-  const bool pipeline_compute =
-      compute.kind == ComputeKind::none ||
-      (compute.kind == ComputeKind::alu &&
-       std::ranges::contains(fixed_operations, compute.opcode)) ||
-      (compute.kind == ComputeKind::shifter && compute.opcode == shift::logical);
+  constexpr std::array pipeline_shifts{
+      shift::logical, shift::arithmetic, shift::rotate, shift::logical_or, shift::arithmetic_or};
+  const bool pipeline_compute = compute.kind == ComputeKind::none ||
+                                (compute.kind == ComputeKind::alu &&
+                                 std::ranges::contains(fixed_operations, compute.opcode)) ||
+                                (compute.kind == ComputeKind::shifter &&
+                                 std::ranges::contains(pipeline_shifts, compute.opcode));
   const bool pipeline_read = pipeline_address_register(move.source) &&
                              instruction.instruction_set == InstructionSet::isa &&
                              data_register(move.destination) && !move.swap && pipeline_compute;

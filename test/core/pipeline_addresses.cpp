@@ -505,63 +505,86 @@ void verify_pipeline_compute_programs(const sharc::CompileOptions &options,
   }
 }
 
-void verify_pipeline_shift(sharc::Core &core, bool fetch, std::uint32_t mode, unsigned mask) {
-  seed_parallel(core, {.mode = mode, .predicates = mask});
+struct PipelineShift {
+  std::uint64_t opcode;
+  std::array<std::uint32_t, 2> answers;
+  std::uint32_t left_flags;
+};
+
+// PRM 2.4 pp. 11-59 through 11-63. The right shift can sign-extend,
+// the left rotation wraps into bit zero, and OR consumes the old destination.
+constexpr auto shift_overflow = 0x800U;
+constexpr auto shift_zero_overflow = 0x1800U;
+constexpr std::uint32_t old_destination = 0x00550055;
+constexpr std::array pipeline_shifts{
+    PipelineShift{.opcode = 0x0000, .answers = {0, 0x20000000}, .left_flags = shift_zero_overflow},
+    PipelineShift{.opcode = 0x4000, .answers = {0, 0xe0000000}, .left_flags = shift_zero_overflow},
+    PipelineShift{.opcode = 0x8000, .answers = {1, 0x20000000}, .left_flags = 0},
+    PipelineShift{
+        .opcode = 0x20000, .answers = {0x00550055, 0x20550055}, .left_flags = shift_overflow},
+    PipelineShift{
+        .opcode = 0x24000, .answers = {0x00550055, 0xe0550055}, .left_flags = shift_overflow},
+};
+
+void verify_pipeline_shift(sharc::Core &core, PipelineShift shift, bool fetch, LinearCase input) {
+  seed_parallel(core, input);
   constexpr std::array<std::uint32_t, 2> operands{0x40000000, 0x80000000};
   constexpr std::array<std::uint32_t, 2> counts{2, 0xfffffffe};
-  constexpr std::array<std::uint32_t, 2> answers{0, 0x20000000};
-  constexpr auto shift_zero_overflow = 0x1800U;
   constexpr auto old_shift_sign = 0x2000U;
   auto before = core.registers();
   for (unsigned lane = 0; lane < before.pe.size(); ++lane) {
     before.pe[lane].astat |= old_shift_sign;
     before.pe[lane].data[0][0] = before.pe[lane].data[0][1] = operands[lane] * one;
+    before.pe[lane].data[0][2] = (old_destination * one) | initial;
     before.pe[lane].data[0][3] = counts[lane] * one;
   }
   core.set_registers(before);
   const auto saved = core.save();
-  check(fixture::completed(core.run(1), 1, 1), "Pipeline read with LSHIFT changed retirement");
+  check(fixture::completed(core.run(1), 1, 1), "Parallel pipeline shift changed retirement");
   const auto after = core.registers();
   for (unsigned lane = 0; lane < after.pe.size(); ++lane) {
-    const bool active = lane == 0 || mode == simd;
-    const bool selected = active && (fetch || (mask & (1U << lane)) != 0);
+    const bool active = lane == 0 || input.mode == simd;
+    const bool selected = active && (fetch || (input.predicates & (1U << lane)) != 0);
     const auto &prior = before.pe[lane];
     const auto &actual = after.pe[lane];
     auto expected = prior.data;
     if (selected) {
-      if (fetch) { expected[0][2] = answers[lane] * one; }
+      if (fetch) { expected[0][2] = shift.answers[lane] * one; }
       expected[0][fetch ? 0 : 1] = (start + (fetch ? 4 : 2)) * one;
     }
-    const auto status =
-        selected ? (prior.astat & ~old_shift_sign) | (lane == 0 ? shift_zero_overflow : 0U)
-                 : prior.astat;
+    const auto status = selected
+                            ? (prior.astat & ~old_shift_sign) | (lane == 0 ? shift.left_flags : 0U)
+                            : prior.astat;
     check(actual.data == expected && actual.astat == status && actual.stky == prior.stky,
-          "Pipeline read and LSHIFT lost old input, raw data priority or selected shifter flags");
+          "Parallel pipeline shift lost old input, raw data priority or selected flags");
   }
   check(after.pc == start + 1 && fixture::completed(core.run(1), 1, 1),
-        "Pipeline read with LSHIFT changed its continuation");
+        "Parallel pipeline shift changed its continuation");
   const auto exact = core.state();
   core.restore(saved);
   check(fixture::completed(core.run(2), 2, 2) && core.state() == exact,
-        "Pipeline read with LSHIFT changed grouped replay");
+        "Parallel pipeline shift changed grouped replay");
 }
 
 void verify_pipeline_shift_programs(const sharc::CompileOptions &options,
                                     bool prepare_only,
                                     bool install_only) {
-  for (const auto op : {fetch_shift, decode_shift}) {
-    fixture::Program program(std::array{op, nop, nop, nop, nop});
-    if (prepare_only) {
-      static_cast<void>(sharc::Core::lower(program.code, options));
-      continue;
-    }
-    const auto image = sharc::Core::compile(program.code, options);
-    sharc::Core core(program.memory(), options.mode);
-    static_cast<void>(core.install(image, fixture::Program::variant_id));
-    if (install_only) { continue; }
-    for (const auto mode : {0U, simd}) {
-      for (unsigned mask = 0; mask < 4; ++mask) {
-        verify_pipeline_shift(core, op == fetch_shift, mode, mask);
+  for (const auto shift : pipeline_shifts) {
+    for (const auto move : {fetch_shift, decode_shift}) {
+      fixture::Program program(std::array{move | shift.opcode, nop, nop, nop, nop});
+      if (prepare_only) {
+        static_cast<void>(sharc::Core::lower(program.code, options));
+        continue;
+      }
+      const auto image = sharc::Core::compile(program.code, options);
+      sharc::Core core(program.memory(), options.mode);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      if (install_only) { continue; }
+      for (const auto mode : {0U, simd}) {
+        for (unsigned mask = 0; mask < 4; ++mask) {
+          verify_pipeline_shift(
+              core, shift, move == fetch_shift, {.mode = mode, .predicates = mask});
+        }
       }
     }
   }

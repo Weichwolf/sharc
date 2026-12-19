@@ -1330,10 +1330,12 @@ Classic Type 5a also permits the qualified reads alongside a fixed ALU
 operation. Installed fixtures compare original register operands, transfer
 write priority on an aliased destination, arithmetic flags, SISD and SIMD,
 and the redirected stage samples in bounded execution.
-Classic Type 5a also admits qualified FADDR and DADDR reads with a parallel
-register-count LSHIFT. The installed tests check positive and negative
-counts, write priority on the aliased destination, the old source value,
-selected shifter flags and snapshot replay in both numerical modes.
+Classic Type 5a also admits qualified FADDR and DADDR reads with parallel
+register-count LSHIFT, ASHIFT, ROT, OR LSHIFT and OR ASHIFT. The installed
+tests check directional counts, signed fill, rotate wrap and transfer
+priority on the aliased destination. The OR cases preserve the old
+combined destination and derive SZ from the combined result. Both
+numerical modes check exact retirement and snapshot replay.
 Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and
