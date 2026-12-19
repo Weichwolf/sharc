@@ -52,6 +52,7 @@ private:
   void *data_;
 };
 
+#if defined(__linux__)
 class Backing {
 public:
   explicit Backing(std::size_t size) : fd_(memfd_create("sharc-test", MFD_CLOEXEC)) {
@@ -71,5 +72,6 @@ public:
 private:
   int fd_;
 };
+#endif
 
 } // namespace fixture

@@ -13,13 +13,15 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
-#include <sched.h>
 #include <sharc/core.hpp>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace bench {
 using Clock = std::chrono::steady_clock;
@@ -66,6 +68,7 @@ private:
   fixture::Mapping mapping_{fixture::word_space_bytes, PROT_READ | PROT_WRITE};
 };
 
+#if defined(__linux__)
 inline int pin_cpu() {
   cpu_set_t allowed;
   CPU_ZERO(&allowed);
@@ -80,6 +83,7 @@ inline int pin_cpu() {
                  "cannot pin benchmark thread");
   return current;
 }
+#endif
 
 inline std::uint64_t nanoseconds(Clock::time_point start, Clock::time_point end) {
   return static_cast<std::uint64_t>(
@@ -99,8 +103,12 @@ inline Options start(int argc, char **argv) {
   fixture::check(argc != 3 || std::string_view(argv[2]) == "--direct",
                  "expected --direct as the second argument");
   std::cout << std::setprecision(10);
-  std::cout << R"({"platform":"Linux","cpu":)" << pin_cpu()
-            << ",\"compiler\":" << std::quoted(__clang_version__)
+#if defined(__linux__)
+  std::cout << R"({"platform":"Linux","cpu":)" << pin_cpu();
+#else
+  std::cout << R"({"platform":"Darwin","cpu":null)";
+#endif
+  std::cout << ",\"compiler\":" << std::quoted(__clang_version__)
             << ",\"compiler_identity\":" << std::quoted(sharc::Core::compiler_identity()) << "}\n";
   return {.measure = argc >= 2 && std::string_view(argv[1]) == "--measure",
           .memory_mode = argc == 3 ? sharc::CompileOptions::MemoryMode::direct
@@ -177,9 +185,9 @@ void sample_execution(Kernel kernel,
     check(result);
     if (repeat != 0) { std::cout << ','; }
     std::cout << "{\"nanoseconds\":" << nanoseconds(start, end)
-              << ",\"reference_nanoseconds\":" << native_time
-              << ",\"host_instructions\":" << counter_value(measure, counts.instructions)
-              << ",\"host_cycles\":" << counter_value(measure, counts.cycles)
+              << ",\"reference_nanoseconds\":" << native_time << ",\"host_instructions\":"
+              << counter_value(counts.running != 0, counts.instructions)
+              << ",\"host_cycles\":" << counter_value(counts.running != 0, counts.cycles)
               << ",\"enabled\":" << counts.enabled << ",\"running\":" << counts.running;
     if (!schedule.empty()) {
       const auto &owner = result.owner;
