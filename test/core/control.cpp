@@ -1580,8 +1580,11 @@ void counted_fractional_reduction(ReductionCase scenario) {
   check_fractional_tail_shadow(core, before, irq);
 }
 
-void counted_terminal_fetch_prefix() {
+void counted_terminal_fetch_prefix(bool wraps) {
   constexpr unsigned visits = 3;
+  constexpr unsigned short_buffer_words = 2;
+  constexpr unsigned long_buffer_words = 8;
+  constexpr std::uint32_t circular_mode = 1U << 24;
   constexpr unsigned body_words = 8;
   constexpr unsigned fetch_offset = 4;
   constexpr unsigned before_fetch = ((visits - 1) * body_words) + fetch_offset;
@@ -1595,18 +1598,22 @@ void counted_terminal_fetch_prefix() {
   constexpr std::uint32_t start = 0x90000;
   constexpr std::uint32_t final_word = 0x13579bdf;
   constexpr unsigned raw_shift = 8;
+  const auto length = wraps ? short_buffer_words : long_buffer_words;
+  const auto final_index = start + (visits % length);
   fixture::Program program(words);
   auto &layout = program.code.variants.front().layout;
   layout.ordinary_regions = true;
   layout.regions.push_back(fixture::normal_region(0, fixture::word_count, dm_id));
   const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
   constexpr auto word_bytes = sizeof(std::uint32_t);
-  fixture::put_word(dm.bytes().data() + (std::size_t{start + visits} * word_bytes), final_word);
-  const auto image = fixture::compile(program.code, sharc::ExecutionMode::strict);
+  fixture::put_word(dm.bytes().data() + (std::size_t{final_index} * word_bytes), final_word);
+  const auto image =
+      sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = circular_mode});
   sharc::Core core(program.memory(dm_id, dm.bytes()));
   sharc::Registers initial;
   initial.pc = fixture::code_address;
-  initial.dag[0][0].index = start;
+  initial.mode1 = circular_mode;
+  initial.dag[0][0] = {.index = start, .length = length, .base = start};
   fixture::install(core, image, initial);
   const auto begin = core.save();
   check(fixture::completed(core.run_until(before_fetch), before_fetch, before_fetch),
@@ -1614,7 +1621,7 @@ void counted_terminal_fetch_prefix() {
   const auto prefix = core.state();
   check(prefix.registers.loop_counter_depth == 1 &&
             prefix.registers.pc == fixture::code_address + fetch_offset &&
-            prefix.registers.dag[0][0].index == start + visits &&
+            prefix.registers.dag[0][0].index == final_index &&
             prefix.registers.pe[0].data[0][0] == (std::uint64_t{final_word} << raw_shift),
         "The terminal prefix must leave its remaining loop frame and loaded word visible");
   check(fixture::completed(core.run(1), 1, 1), "The Fetch1 sample must issue in one clock");
@@ -1632,6 +1639,9 @@ void counted_terminal_fetch_prefix() {
     if (index == before_fetch + 1) { check(core.state() == after_fetch, "Fetch1 state differs"); }
   }
   check(core.state() == end, "The terminal prefix leaves a different end state");
+  core.restore(begin);
+  check(fixture::completed(core.run(total), total, total) && core.state() == end,
+        "Admitted counted turns must preserve the exact circular update");
 }
 
 void additional_sequencer_cases() {
@@ -1644,7 +1654,8 @@ void additional_sequencer_cases() {
   counted_fractional_reduction(ReductionCase::narrow);
   counted_fractional_reduction(ReductionCase::initial_overflow);
   counted_fractional_reduction(ReductionCase::buffered_overflow);
-  counted_terminal_fetch_prefix();
+  counted_terminal_fetch_prefix(false);
+  counted_terminal_fetch_prefix(true);
 }
 
 constexpr auto parallel_return_entry = fixture::code_address;
@@ -7695,7 +7706,8 @@ int main(int argc, char **argv) {
     if (option == "--counted-index-updates") {
       counted_turn_index_updates();
     } else if (option == "--counted-terminal-prefix") {
-      counted_terminal_fetch_prefix();
+      counted_terminal_fetch_prefix(false);
+      counted_terminal_fetch_prefix(true);
     } else if (option == "--mac-reduction") {
       counted_fractional_reduction(ReductionCase::narrow);
       counted_fractional_reduction(ReductionCase::initial_overflow);
