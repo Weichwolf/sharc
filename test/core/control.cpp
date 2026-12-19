@@ -1580,11 +1580,12 @@ void counted_fractional_reduction(ReductionCase scenario) {
   check_fractional_tail_shadow(core, before, irq);
 }
 
-void counted_terminal_fetch_prefix(bool wraps) {
+void counted_terminal_fetch_prefix(unsigned length) {
   constexpr unsigned visits = 3;
-  constexpr unsigned short_buffer_words = 2;
-  constexpr unsigned long_buffer_words = 8;
   constexpr std::uint32_t circular_mode = 1U << 24;
+  constexpr unsigned interrupt_enable = 1U << 12;
+  constexpr unsigned mode = circular_mode | interrupt_enable;
+  constexpr sharc::InterruptRequest irq{.source = 8, .vector = fixture::code_address + 0x20};
   constexpr unsigned body_words = 8;
   constexpr unsigned fetch_offset = 4;
   constexpr unsigned before_fetch = ((visits - 1) * body_words) + fetch_offset;
@@ -1592,27 +1593,42 @@ void counted_terminal_fetch_prefix(bool wraps) {
   constexpr std::uint64_t counted_do = 0x0c0003000008;
   constexpr std::uint64_t advance = 0x160000000001;
   constexpr std::uint64_t read = 0xa00000000000;
+  constexpr std::uint64_t program_read = 0xb40400000000; // R4 = PM(0,I10).
+  constexpr std::uint64_t rti = 0x0b3e00000000;
   constexpr std::array<std::uint64_t, body_words + 2> words{
-      counted_do, advance, read, 0, 0, 0, 0, 0, 0, 0};
+      counted_do, advance, read, program_read, 0, 0, 0, 0, 0, 0};
   constexpr unsigned dm_id = 11;
+  constexpr unsigned pm_id = 12;
   constexpr std::uint32_t start = 0x90000;
   constexpr std::uint32_t final_word = 0x13579bdf;
   constexpr unsigned raw_shift = 8;
-  const auto length = wraps ? short_buffer_words : long_buffer_words;
+  constexpr std::uint32_t coefficient = 0x12345678;
   const auto final_index = start + (visits % length);
   fixture::Program program(words);
-  auto &layout = program.code.variants.front().layout;
+  program.add_span(irq.vector, std::array{rti});
+  auto &variant = program.code.variants.front();
+  variant.interrupt_vectors.push_back(irq);
+  auto &layout = variant.layout;
   layout.ordinary_regions = true;
   layout.regions.push_back(fixture::normal_region(0, fixture::word_count, dm_id));
+  auto pm_region = fixture::normal_region(0, fixture::word_count, pm_id);
+  pm_region.space = sharc::MemorySpace::program;
+  pm_region.writable = false;
+  layout.regions.push_back(pm_region);
+  const fixture::Mapping pm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  fixture::put_word(pm.bytes().data(), coefficient);
+  pm.protect(0, fixture::word_space_bytes, PROT_READ);
   const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
   constexpr auto word_bytes = sizeof(std::uint32_t);
   fixture::put_word(dm.bytes().data() + (std::size_t{final_index} * word_bytes), final_word);
-  const auto image =
-      sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = circular_mode});
-  sharc::Core core(program.memory(dm_id, dm.bytes()));
+  const auto image = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = mode});
+  auto memory = program.memory(dm_id, dm.bytes());
+  memory.regions.push_back({.storage_id = pm_id, .bytes = pm.bytes(), .generation = 1});
+  sharc::Core core(memory);
   sharc::Registers initial;
   initial.pc = fixture::code_address;
-  initial.mode1 = circular_mode;
+  initial.mode1 = mode;
+  initial.imask = 1U << irq.source;
   initial.dag[0][0] = {.index = start, .length = length, .base = start};
   fixture::install(core, image, initial);
   const auto begin = core.save();
@@ -1632,6 +1648,11 @@ void counted_terminal_fetch_prefix(bool wraps) {
   constexpr auto tail = total - before_fetch - 1;
   check(fixture::completed(core.run(tail), tail, tail), "The original terminal words must retire");
   const auto end = core.state();
+  const auto cache = core.instruction_cache();
+  const bool ready = core.interrupt_ready(irq);
+  check(!cache.known_empty &&
+            end.registers.pe[0].data[0][4] == (std::uint64_t{coefficient} << raw_shift),
+        "The final program read must publish its value and possible cache fill");
   core.restore(begin);
   for (unsigned index = 1; index <= total; ++index) {
     check(fixture::completed(core.run(1), 1, 1), "The scalar counted loop must issue at unit cost");
@@ -1640,8 +1661,9 @@ void counted_terminal_fetch_prefix(bool wraps) {
   }
   check(core.state() == end, "The terminal prefix leaves a different end state");
   core.restore(begin);
-  check(fixture::completed(core.run(total), total, total) && core.state() == end,
-        "Admitted counted turns must preserve the exact circular update");
+  check(fixture::completed(core.run(total), total, total) && core.state() == end &&
+            core.instruction_cache() == cache && core.interrupt_ready(irq) == ready,
+        "The complete grant must preserve circular state, cache observation and IRQ eligibility");
 }
 
 void additional_sequencer_cases() {
@@ -1654,8 +1676,7 @@ void additional_sequencer_cases() {
   counted_fractional_reduction(ReductionCase::narrow);
   counted_fractional_reduction(ReductionCase::initial_overflow);
   counted_fractional_reduction(ReductionCase::buffered_overflow);
-  counted_terminal_fetch_prefix(false);
-  counted_terminal_fetch_prefix(true);
+  for (const auto length : {2U, 3U, 8U}) { counted_terminal_fetch_prefix(length); }
 }
 
 constexpr auto parallel_return_entry = fixture::code_address;
@@ -7706,8 +7727,7 @@ int main(int argc, char **argv) {
     if (option == "--counted-index-updates") {
       counted_turn_index_updates();
     } else if (option == "--counted-terminal-prefix") {
-      counted_terminal_fetch_prefix(false);
-      counted_terminal_fetch_prefix(true);
+      for (const auto length : {2U, 3U, 8U}) { counted_terminal_fetch_prefix(length); }
     } else if (option == "--mac-reduction") {
       counted_fractional_reduction(ReductionCase::narrow);
       counted_fractional_reduction(ReductionCase::initial_overflow);
