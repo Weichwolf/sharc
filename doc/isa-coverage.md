@@ -1111,6 +1111,14 @@ index trajectories before executing the grant. Short prefixes, positive and
 negative modifiers, wrapping, cache modes and final multiplier flags are
 checked against independent operands and scalar snapshots.
 
+A whole-turn grant can reduce a scalar, signed fractional MAC into a 64-bit
+sum. The two ordinary streams consume consecutive words in opposite
+directions. A bound from the starting accumulator and the right operands proves
+that every prefix fits in signed 64 bits. Unproven grants retain the 80-bit
+multiplier path. The counted-loop fixture checks exact deadline and final
+states, the last loaded words, the inactive processing element and sticky
+overflow after cancellation.
+
 `test/isa/fixed.cpp` obtains 116 paired-lane expectations from the independent
 Python reference and executes them under both numerical identities, both register
 halves, four physical bank selections and SISD/SIMD. It compares complete visible

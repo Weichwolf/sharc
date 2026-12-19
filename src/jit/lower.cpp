@@ -2284,6 +2284,19 @@ private:
   [[nodiscard]] bool groups_program_cache_access(const LoopShape &shape) const;
   [[nodiscard]] bool can_admit_linear_dag(const LoopShape &shape) const;
   llvm::Value *linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
+  [[nodiscard]] bool can_admit_narrow_mac(const LoopShape &shape) const;
+  llvm::Value *narrow_mac_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
+  llvm::Value *mac_reduction(Values &values, const Instruction &op, llvm::Value *words);
+  void emit_mac_reduction(Values values,
+                          const LoopFrame &frame,
+                          llvm::Value *count,
+                          const LoopShape &shape,
+                          llvm::Value *turns);
+  void finish_counted_turns(Values &values,
+                            const LoopFrame &frame,
+                            llvm::Value *count,
+                            const LoopShape &shape,
+                            llvm::Value *turns);
   void emit_hardware_turns(const Node &body,
                            const LoopFrame &frame,
                            llvm::Value *count,
@@ -8288,6 +8301,178 @@ Lowering::linear_dag_turns(const Values &values, const LoopShape &shape, llvm::V
   return linear;
 }
 
+bool Lowering::can_admit_narrow_mac(const LoopShape &shape) const {
+  if ((context_ & (simd_mode | broadcast1_mode | broadcast9_mode)) != 0) { return false; }
+  const auto &op = instructions_[addresses_.at(shape.start)];
+  const auto [data, program] = memory_moves(op).transfers;
+  constexpr auto signed_accumulate =
+      mac_opcode | product_signed_x | product_signed_y | fractional_product | destination_mr;
+  return fixed_multiplier(op.compute) &&
+         (op.compute.opcode & ~background_mr) == signed_accumulate && data.reg != program.reg &&
+         op.compute.inputs[0] == data.reg && op.compute.inputs[1] == program.reg &&
+         (context_ & (reverse_mode(data.index) | reverse_mode(program.index))) == 0 &&
+         memory_plan_.at({op.address, data.space}).stride == sizeof(std::uint32_t) &&
+         memory_plan_.at({op.address, program.space}).stride == sizeof(std::uint32_t);
+}
+
+llvm::Value *
+Lowering::narrow_mac_turns(const Values &values, const LoopShape &shape, llvm::Value *turns) {
+  const auto &op = instructions_[addresses_.at(shape.start)];
+  const auto [data, move] = memory_moves(op).transfers;
+  const auto &plan = memory_plan_.at({op.address, move.space});
+  constexpr std::uint64_t maximum_probe_turns = 256;
+  constexpr unsigned narrow_bits = 64;
+  const auto bank = unsigned{(op.compute.opcode & background_mr) != 0};
+  auto *accumulator =
+      builder_.CreateExtractElement(values[accumulator_value + bank], builder_.getInt32(0));
+  auto *low = builder_.CreateTrunc(accumulator, builder_.getInt64Ty());
+  auto *fits = builder_.CreateICmpEQ(accumulator, builder_.CreateSExt(low, accumulator->getType()));
+  const auto stride = [&](const MemoryMove &transfer) {
+    return transfer.modifier ? values[modifier_value + *transfer.modifier]
+                             : builder_.getInt32(transfer.address_operand);
+  };
+  auto *initial = values[index_value + move.index];
+  auto *last = builder_.CreateAdd(builder_.CreateZExt(initial, builder_.getInt64Ty()),
+                                  builder_.CreateSub(turns, builder_.getInt64(1)));
+  auto *in_address_space =
+      builder_.CreateICmpULE(last, builder_.getInt64(std::numeric_limits<std::uint32_t>::max()));
+  auto *ready = builder_.CreateAnd(fits, builder_.CreateICmpEQ(stride(move), builder_.getInt32(1)));
+  ready = builder_.CreateAnd(ready, builder_.CreateICmpEQ(stride(data), builder_.getInt32(-1U)));
+  auto *distance_to_zero =
+      builder_.CreateZExt(values[index_value + data.index], builder_.getInt64Ty());
+  ready = builder_.CreateAnd(
+      ready,
+      builder_.CreateICmpUGE(distance_to_zero, builder_.CreateSub(turns, builder_.getInt64(1))));
+  ready = builder_.CreateAnd(ready, builder_.CreateICmpUGE(turns, builder_.getInt64(2)));
+  ready = builder_.CreateAnd(
+      ready,
+      builder_.CreateAnd(in_address_space,
+                         builder_.CreateICmpULE(turns, builder_.getInt64(maximum_probe_turns))));
+  auto &context = module_.getContext();
+  auto *entry = builder_.GetInsertBlock();
+  auto *bounded = llvm::BasicBlock::Create(context, "hardware.mac.probe", function_);
+  auto *scan = llvm::BasicBlock::Create(context, "hardware.mac.scan", function_);
+  auto *done = llvm::BasicBlock::Create(context, "hardware.mac.bound", function_);
+  builder_.CreateCondBr(ready, bounded, done);
+  builder_.SetInsertPoint(bounded);
+  // A signed 32-bit input scaled for the fractional product has magnitude at most 2^32.
+  auto *distance =
+      builder_.CreateXor(low, builder_.getInt64(std::uint64_t{1} << (narrow_bits - 1)));
+  auto *headroom =
+      builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, distance, builder_.CreateNot(distance));
+  auto *threshold = builder_.CreateUDiv(headroom, builder_.CreateShl(turns, mr_limb_bits));
+  const auto within = [&](llvm::Value *raw) {
+    auto *word = builder_.CreateSExt(raw, builder_.getInt64Ty());
+    auto *negative = builder_.CreateICmpSLT(word, builder_.getInt64(0));
+    auto *magnitude = builder_.CreateSelect(negative, builder_.CreateNeg(word), word);
+    return builder_.CreateICmpULE(magnitude, threshold);
+  };
+  auto *register_word =
+      builder_.CreateExtractElement(fixed_word(values[move.reg]), builder_.getInt32(0));
+  auto *first_fits = within(register_word);
+  builder_.CreateBr(scan);
+  builder_.SetInsertPoint(scan);
+  auto *offset = builder_.CreatePHI(builder_.getInt64Ty(), 2);
+  auto *prefix_fits = builder_.CreatePHI(builder_.getInt1Ty(), 2);
+  offset->addIncoming(builder_.getInt64(0), bounded);
+  prefix_fits->addIncoming(first_fits, bounded);
+  auto *address = builder_.CreateAdd(initial, builder_.CreateTrunc(offset, builder_.getInt32Ty()));
+  const MemoryWord word{.address = address,
+                        .host = planned_pointer(plan, address, 0),
+                        .view = view_tag(MemoryView::normal_word)};
+  auto *loaded = builder_.CreateTrunc(direct_word(move, word, nullptr), builder_.getInt32Ty());
+  auto *fits_now = builder_.CreateAnd(prefix_fits, within(loaded));
+  auto *next = builder_.CreateAdd(offset, builder_.getInt64(1));
+  offset->addIncoming(next, scan);
+  prefix_fits->addIncoming(fits_now, scan);
+  builder_.CreateCondBr(builder_.CreateICmpULT(next, turns), scan, done);
+  builder_.SetInsertPoint(done);
+  auto *result = builder_.CreatePHI(builder_.getInt1Ty(), 2);
+  result->addIncoming(builder_.getFalse(), entry);
+  result->addIncoming(fits_now, scan);
+  return result;
+}
+
+llvm::Value *Lowering::mac_reduction(Values &values, const Instruction &op, llvm::Value *words) {
+  const auto [data, program] = memory_moves(op).transfers;
+  const auto bank = unsigned{(op.compute.opcode & background_mr) != 0};
+  auto *low = builder_.CreateTrunc(
+      builder_.CreateExtractElement(values[accumulator_value + bank], builder_.getInt32(0)),
+      builder_.getInt64Ty());
+  auto *first = builder_.CreateTrunc(
+      builder_.CreateExtractElement(product(values, op.compute), builder_.getInt32(0)),
+      builder_.getInt64Ty());
+  auto *initial = builder_.CreateAdd(low, first);
+  auto *data_index = builder_.CreateZExt(values[index_value + data.index], builder_.getInt64Ty());
+  auto *program_index =
+      builder_.CreateZExt(values[index_value + program.index], builder_.getInt64Ty());
+  auto *entry = builder_.GetInsertBlock();
+  auto &context = module_.getContext();
+  auto *loop = llvm::BasicBlock::Create(context, "hardware.mac.dot", function_);
+  auto *finish = llvm::BasicBlock::Create(context, "hardware.mac.done", function_);
+  builder_.CreateBr(loop);
+  builder_.SetInsertPoint(loop);
+  auto *offset = builder_.CreatePHI(builder_.getInt64Ty(), 2);
+  auto *accumulated = builder_.CreatePHI(builder_.getInt64Ty(), 2);
+  offset->addIncoming(builder_.getInt64(0), entry);
+  accumulated->addIncoming(builder_.getInt64(0), entry);
+  const auto load_operand = [&](const MemoryMove &move, llvm::Value *address) {
+    const auto &plan = memory_plan_.at({op.address, move.space});
+    auto *word = builder_.CreateGEP(builder_.getInt32Ty(), plan.pointers[0], address);
+    auto *raw = builder_.CreateAlignedLoad(builder_.getInt32Ty(), word, llvm::Align(1));
+    return builder_.CreateSExt(raw, builder_.getInt64Ty());
+  };
+  auto *x = load_operand(data, builder_.CreateSub(data_index, offset));
+  auto *y = load_operand(program, builder_.CreateAdd(program_index, offset));
+  auto *sum = builder_.CreateAdd(accumulated, builder_.CreateMul(x, y));
+  auto *next = builder_.CreateAdd(offset, builder_.getInt64(1));
+  offset->addIncoming(next, loop);
+  accumulated->addIncoming(sum, loop);
+  builder_.CreateCondBr(builder_.CreateICmpULT(next, words), loop, finish);
+  builder_.SetInsertPoint(finish);
+  values[index_value + data.index] =
+      builder_.CreateTrunc(builder_.CreateSub(data_index, words), builder_.getInt32Ty());
+  values[index_value + program.index] =
+      builder_.CreateTrunc(builder_.CreateAdd(program_index, words), builder_.getInt32Ty());
+  return builder_.CreateAdd(initial, builder_.CreateShl(sum, 1));
+}
+
+void Lowering::emit_mac_reduction(Values values,
+                                  const LoopFrame &frame,
+                                  llvm::Value *count,
+                                  const LoopShape &shape,
+                                  llvm::Value *turns) {
+  const auto &op = instructions_[addresses_.at(shape.start)];
+  const auto [data, program] = memory_moves(op).transfers;
+  auto *sum = mac_reduction(values, op, builder_.CreateSub(turns, builder_.getInt64(1)));
+  const auto data_operands = memory_operands(values, op, data, false);
+  const auto program_operands = memory_operands(values, op, program, false);
+  const auto data_read = memory_transfer(values, op, data, data_operands);
+  const auto program_read = memory_transfer(values, op, program, program_operands);
+  const auto bank = unsigned{(op.compute.opcode & background_mr) != 0};
+  auto *selected = condition(values, true_condition);
+  auto *updated =
+      builder_.CreateInsertElement(values[accumulator_value + bank],
+                                   builder_.CreateSExt(sum, builder_.getIntNTy(accumulator_bits)),
+                                   builder_.getInt32(0));
+  const auto result =
+      multiplier_result(values, updated, {.fractional = true, .signed_result = true});
+  write_accumulator(values, bank, updated, selected);
+  values[status_value] = builder_.CreateSelect(selected, result.status, values[status_value]);
+  values[sticky_value] = builder_.CreateSelect(selected, result.sticky, values[sticky_value]);
+  memory_writeback(values, program, program_operands, program_read);
+  memory_writeback(values, data, data_operands, data_read);
+  postmodify_memory(values, data, builder_.getTrue(), true);
+  postmodify_memory(values, program, builder_.getTrue(), true);
+  values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
+  values[astat_written_value] = builder_.getFalse();
+  values[dag_history_value] = builder_.getInt32(0);
+  values[extra_cycles_value] = builder_.getInt64(0);
+  values[loop_remaining_value] = builder_.getInt64(0);
+  observe_program_cache_access();
+  finish_counted_turns(values, frame, count, shape, turns);
+}
+
 void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape) {
   const auto frame = active_loop(values, shape);
   auto *length = builder_.getInt64(shape.length);
@@ -8342,9 +8527,23 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
     builder_.SetInsertPoint(select);
     auto *linear = linear_dag_turns(values, shape, turns);
     const auto linear_body = node("hardware.loop.linear");
-    linear_body.incoming(initial, builder_.GetInsertBlock());
     body.incoming(initial, builder_.GetInsertBlock());
-    builder_.CreateCondBr(linear, linear_body.block, body.block);
+    if (can_admit_narrow_mac(shape)) {
+      auto *width =
+          llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.width", function_);
+      builder_.CreateCondBr(linear, width, body.block);
+      builder_.SetInsertPoint(width);
+      auto *narrow = narrow_mac_turns(values, shape, turns);
+      auto *reduce =
+          llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.reduce", function_);
+      linear_body.incoming(initial, builder_.GetInsertBlock());
+      builder_.CreateCondBr(narrow, reduce, linear_body.block);
+      builder_.SetInsertPoint(reduce);
+      emit_mac_reduction(initial, frame, count, shape, turns);
+    } else {
+      linear_body.incoming(initial, builder_.GetInsertBlock());
+      builder_.CreateCondBr(linear, linear_body.block, body.block);
+    }
     emit_hardware_turns(
         linear_body, frame, count, shape, {.cache_admitted = true, .linear_dag = true});
   } else {
@@ -8396,20 +8595,11 @@ void Lowering::emit_hardware_turns(const Node &body,
   // latch. Publish its idempotent cache effect once for the admitted turns.
   if (plan.cache_admitted) { observe_program_cache_access(); }
   auto *turns = builder_.CreateSub(values[loop_grant_value], left);
-  auto *retired = builder_.CreateMul(turns, builder_.getInt64(shape.length));
-  if (count != nullptr) {
-    auto *updated = builder_.CreateSub(count, builder_.CreateTrunc(turns, builder_.getInt32Ty()));
-    builder_.CreateStore(updated, loop_cell(loop_counter_slot, frame.index));
-  }
-  if (shape.short_body() && shape.counted()) {
-    // At a steady header, a whole turn leaves FADDR and DADDR at the same body addresses.
-    write_short(short_remaining, builder_.CreateSub(short_word(short_remaining), retired));
-  }
   if (!shape.arithmetic()) {
-    credit(values, retired, retired, false);
-    jump(partial_[start], values);
+    finish_counted_turns(values, frame, count, shape, turns);
     return;
   }
+  auto *retired = builder_.CreateMul(turns, builder_.getInt64(shape.length));
   auto *finished =
       llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.finished", function_);
   auto *prefix = llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.prefix", function_);
@@ -8446,6 +8636,24 @@ void Lowering::emit_hardware_turns(const Node &body,
   overlapping_loop_fetches(values, shape.end, refill, RefillSample::instruction, refill_clocks);
   credit(values, retired, refill_clocks, false);
   readmit(values, (shape.end + 1) & maximum_pc);
+}
+
+void Lowering::finish_counted_turns(Values &values,
+                                    const LoopFrame &frame,
+                                    llvm::Value *count,
+                                    const LoopShape &shape,
+                                    llvm::Value *turns) {
+  auto *retired = builder_.CreateMul(turns, builder_.getInt64(shape.length));
+  if (count != nullptr) {
+    auto *updated = builder_.CreateSub(count, builder_.CreateTrunc(turns, builder_.getInt32Ty()));
+    builder_.CreateStore(updated, loop_cell(loop_counter_slot, frame.index));
+  }
+  if (shape.short_body() && shape.counted()) {
+    // At a steady header, a whole turn leaves FADDR and DADDR at the same body addresses.
+    write_short(short_remaining, builder_.CreateSub(short_word(short_remaining), retired));
+  }
+  credit(values, retired, retired, false);
+  jump(partial_[addresses_.at(shape.start)], values);
 }
 
 void Lowering::finish_instruction(Values values,
