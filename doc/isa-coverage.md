@@ -1139,6 +1139,12 @@ possible cache fill once. The fixture checks a final wrap and an earlier
 wrap, final PM data and cache state, and IRQ eligibility against split
 execution.
 
+If every changed index covers exactly one complete circular buffer and
+only its final update wraps, the admitted grant writes the original
+index at that update. The ordinary grant remains available for other
+in-range trajectories. The same terminal fixture covers both admissions
+and falls back to exact issue when an earlier update wraps.
+
 An eligible noncompact one-word counted loop can issue its buffered tail
 within a single grant. The first packet still expires the count and sets the
 interrupt shadow. The final continuation preserves all admitted words and

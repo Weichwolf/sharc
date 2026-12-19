@@ -1659,6 +1659,18 @@ struct MemoryPlan {
   std::uint64_t stride{};
 };
 
+struct CountedDagRing {
+  llvm::Value *admitted{};
+  std::array<const Instruction *, 16> last_updates{};
+};
+
+struct CountedDagUpdates {
+  llvm::Value *forward{};
+  std::array<llvm::Value *, 16> distances{};
+  std::array<llvm::Value *, 16> final_steps{};
+  std::array<const Instruction *, 16> last_updates{};
+};
+
 struct HardwareTurnPlan {
   bool cache_admitted{};
   bool linear_dag{};
@@ -2283,15 +2295,20 @@ private:
   void plan_hardware_grants(const LoopMap &shapes);
   [[nodiscard]] const LoopShape *complete_long_counted_shape(const Instruction &setup) const;
   void admit_complete_long_counted(const Values &values, const Instruction &setup);
+  CountedDagUpdates counted_dag_updates(const Values &values, const LoopShape &shape);
+  CountedDagRing
+  counted_dag_ring(const Values &values, const CountedDagUpdates &updates, unsigned count);
   void emit_complete_long_counted(Values values,
                                   const Instruction &setup,
                                   const LoopShape &shape,
-                                  unsigned count);
+                                  unsigned count,
+                                  const CountedDagRing *ring);
   void admit_hardware_turns(const Values &values, const LoopShape &shape);
   [[nodiscard]] bool groups_program_cache_access(const LoopShape &shape) const;
   [[nodiscard]] bool can_admit_linear_dag(const LoopShape &shape) const;
   [[nodiscard]] bool can_admit_monotone_dag(const LoopShape &shape) const;
-  llvm::Value *monotone_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
+  llvm::Value *
+  monotone_dag_turns(const Values &values, const CountedDagUpdates &updates, llvm::Value *turns);
   llvm::Value *linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
   [[nodiscard]] bool can_admit_narrow_mac(const LoopShape &shape) const;
   llvm::Value *narrow_mac_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
@@ -8366,35 +8383,16 @@ bool Lowering::can_admit_monotone_dag(const LoopShape &shape) const {
   return moves_index;
 }
 
-llvm::Value *
-Lowering::monotone_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns) {
-  std::array<llvm::Value *, 16> distances{};
-  llvm::Value *monotone = builder_.getTrue();
-  const auto add = [&](unsigned index, llvm::Value *raw) {
-    auto *delta = builder_.CreateZExt(raw, builder_.getInt64Ty());
-    monotone = builder_.CreateAnd(monotone, builder_.CreateICmpSGE(raw, builder_.getInt32(0)));
-    auto *&distance = distances[index];
-    distance = distance == nullptr ? delta : builder_.CreateAdd(distance, delta);
-  };
-  const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
-  for (const auto &op : words) {
-    if (op.type == index_modify_type) {
-      add(index_modify(op).source, builder_.getInt32(static_cast<std::uint32_t>(op.word)));
-    }
-    for (const auto &move : memory_moves(op)) {
-      if (move.addressing == MemoryAddressing::postmodified) {
-        add(move.index,
-            move.modifier ? values[modifier_value + *move.modifier]
-                          : builder_.getInt32(move.address_operand));
-      }
-    }
-  }
+llvm::Value *Lowering::monotone_dag_turns(const Values &values,
+                                          const CountedDagUpdates &updates,
+                                          llvm::Value *turns) {
+  auto *monotone = updates.forward;
   const auto wide = [&](llvm::Value *raw) {
     return builder_.CreateZExt(raw, builder_.getInt64Ty());
   };
   auto *last_word = builder_.getInt64(std::numeric_limits<std::uint32_t>::max());
-  for (std::size_t index = 0; index < distances.size(); ++index) {
-    auto *distance = distances[index];
+  for (std::size_t index = 0; index < updates.distances.size(); ++index) {
+    auto *distance = updates.distances[index];
     if (distance == nullptr) { continue; }
     auto *initial = wide(values[index_value + index]);
     auto *base = wide(values[base_value + index]);
@@ -8710,8 +8708,10 @@ const LoopShape *Lowering::complete_long_counted_shape(const Instruction &setup)
 void Lowering::emit_complete_long_counted(Values values,
                                           const Instruction &setup,
                                           const LoopShape &shape,
-                                          unsigned count) {
+                                          unsigned count,
+                                          const CountedDagRing *ring) {
   const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  const auto initial = values;
   instruction(values, setup, false, builder_.getInt64(0));
   const auto frame = active_loop(values, shape);
   bool reads_program = false;
@@ -8723,9 +8723,17 @@ void Lowering::emit_complete_long_counted(Values values,
                   word,
                   false,
                   builder_.getInt64(0),
-                  {.cache_admitted = true, .linear_dag = turn + 1 < count});
+                  {.cache_admitted = true, .linear_dag = ring != nullptr || turn + 1 < count});
       reads_program |= program_data_access(word);
-      if (turn + 1 == count && word.address == shape.fetch_pc()) {
+      if (turn + 1 != count) { continue; }
+      if (ring != nullptr) {
+        for (std::size_t index = 0; index < ring->last_updates.size(); ++index) {
+          if (ring->last_updates[index] == &word) {
+            values[index_value + index] = initial[index_value + index];
+          }
+        }
+      }
+      if (word.address == shape.fetch_pc()) {
         builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_counter_slot, frame.index));
         loop_pop(values, frame);
       }
@@ -8735,6 +8743,65 @@ void Lowering::emit_complete_long_counted(Values values,
   auto *retired = builder_.getInt64(1 + (count * shape.length));
   credit(values, retired, retired, false);
   readmit(values, (shape.end + 1) & maximum_pc);
+}
+
+CountedDagUpdates Lowering::counted_dag_updates(const Values &values, const LoopShape &shape) {
+  CountedDagUpdates updates{.forward = builder_.getTrue()};
+  const auto wide = [&](llvm::Value *word) {
+    return builder_.CreateZExt(word, builder_.getInt64Ty());
+  };
+  const auto append = [&](const Instruction &op, unsigned index, llvm::Value *raw) {
+    auto *step = wide(raw);
+    updates.forward =
+        builder_.CreateAnd(updates.forward, builder_.CreateICmpSGE(raw, builder_.getInt32(0)));
+    auto *&distance = updates.distances[index];
+    distance = distance == nullptr ? step : builder_.CreateAdd(distance, step);
+    updates.final_steps[index] = step;
+    updates.last_updates[index] = &op;
+  };
+  const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  for (const auto &op : words) {
+    if (op.type == index_modify_type) {
+      append(op, index_modify(op).source, builder_.getInt32(static_cast<std::uint32_t>(op.word)));
+    }
+    for (const auto &move : memory_moves(op)) {
+      if (move.addressing == MemoryAddressing::postmodified) {
+        append(op,
+               move.index,
+               move.modifier ? values[modifier_value + *move.modifier]
+                             : builder_.getInt32(move.address_operand));
+      }
+    }
+  }
+  return updates;
+}
+
+CountedDagRing
+Lowering::counted_dag_ring(const Values &values, const CountedDagUpdates &updates, unsigned count) {
+  CountedDagRing ring{.admitted = updates.forward, .last_updates = updates.last_updates};
+  const auto wide = [&](llvm::Value *word) {
+    return builder_.CreateZExt(word, builder_.getInt64Ty());
+  };
+  auto *last_word = builder_.getInt64(std::numeric_limits<std::uint32_t>::max());
+  for (std::size_t index = 0; index < updates.distances.size(); ++index) {
+    auto *distance = updates.distances[index];
+    if (distance == nullptr) { continue; }
+    auto *initial = wide(values[index_value + index]);
+    auto *base = wide(values[base_value + index]);
+    auto *length = wide(values[length_value + index]);
+    auto *total = builder_.CreateMul(distance, builder_.getInt64(count));
+    auto *prior =
+        builder_.CreateAdd(initial, builder_.CreateSub(total, updates.final_steps[index]));
+    // The final step is the sole wrap. Every earlier index is between the
+    // initial and pre-terminal indices. One full length returns to the start.
+    auto *bounded = builder_.CreateAnd(
+        builder_.CreateICmpULT(builder_.CreateSub(initial, base), length),
+        builder_.CreateAnd(builder_.CreateICmpULE(prior, last_word),
+                           builder_.CreateICmpULT(builder_.CreateSub(prior, base), length)));
+    ring.admitted = builder_.CreateAnd(
+        ring.admitted, builder_.CreateAnd(builder_.CreateICmpEQ(total, length), bounded));
+  }
+  return ring;
 }
 
 void Lowering::admit_complete_long_counted(const Values &values, const Instruction &setup) {
@@ -8772,10 +8839,18 @@ void Lowering::admit_complete_long_counted(const Values &values, const Instructi
   admitted = builder_.CreateAnd(admitted, builder_.CreateIsNull(load(8, cache_follower_slot)));
   builder_.CreateCondBr(admitted, trajectory, fallback);
   builder_.SetInsertPoint(trajectory);
-  auto *linear = monotone_dag_turns(values, *shape, builder_.getInt64(count - 1));
-  builder_.CreateCondBr(linear, body, fallback);
+  const auto updates = counted_dag_updates(values, *shape);
+  const auto ring = counted_dag_ring(values, updates, count);
+  auto *rewind = llvm::BasicBlock::Create(context, "hardware.loop.complete.rewind", function_);
+  auto *linear = llvm::BasicBlock::Create(context, "hardware.loop.complete.linear", function_);
+  builder_.CreateCondBr(ring.admitted, rewind, linear);
+  builder_.SetInsertPoint(rewind);
+  emit_complete_long_counted(values, setup, *shape, count, &ring);
+  builder_.SetInsertPoint(linear);
+  auto *in_range = monotone_dag_turns(values, updates, builder_.getInt64(count - 1));
+  builder_.CreateCondBr(in_range, body, fallback);
   builder_.SetInsertPoint(body);
-  emit_complete_long_counted(values, setup, *shape, count);
+  emit_complete_long_counted(values, setup, *shape, count, nullptr);
   builder_.SetInsertPoint(fallback);
 }
 
@@ -8864,7 +8939,8 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
         llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.monotone", function_);
     builder_.CreateCondBr(admitted, select, fallback);
     builder_.SetInsertPoint(select);
-    auto *linear = monotone_dag_turns(values, shape, turns);
+    const auto updates = counted_dag_updates(values, shape);
+    auto *linear = monotone_dag_turns(values, updates, turns);
     const auto linear_body = node("hardware.loop.linear");
     linear_body.incoming(initial, builder_.GetInsertBlock());
     body.incoming(initial, builder_.GetInsertBlock());
