@@ -67,7 +67,7 @@ nice -n 10 cmake --build build --target sharc_k1_bench sharc_k2_bench sharc_k3_b
 CTest runs the correctness checks without hardware counters.
 
 ```sh
-nice -n 10 ctest --test-dir build --output-on-failure -R '^bench_k[1-5](_direct)?$'
+nice -n 10 ctest --test-dir build --output-on-failure -R '^bench_(k[1-5](_direct)?|k6_matched)$'
 ```
 
 The measurement batch also verifies each run against the reference output.
@@ -109,6 +109,17 @@ numerical and memory mode. K6 timing includes owner bounds, eligibility checks,
 steps taken during interrupt deferral and vector entry. The JSON reports calls,
 horizons, requests, accepted interrupts and the maximum and sum of acceptance
 delays in base cycles. Portable reference timing covers the same FIR arithmetic.
+
+Use `--matched-k6` as the last argument to run K6 with the same output-bound
+and IRQ density as the DSP56300 comparison. The owner bounds execution every
+four outputs and requests IRQ2 at every sixteenth bound before the end.
+The driver checks all 65,536 bounds, all 4,095 accepted requests, zero
+guest-cycle IRQ delay and the complete reference output. This schedule prepares
+the live MODE1 context and reports `"schedule":"matched"`.
+
+```sh
+taskset -c 2 nice -n 10 build/sharc_k1_bench --measure --matched-k6
+```
 
 | Kernel | Assembly | Unique guest instructions | Instructions retired | Base cycles | Output SHA-256 |
 |---|---|---:|---:|---:|---|

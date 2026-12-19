@@ -13,6 +13,7 @@
 #include <limits>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -66,10 +67,23 @@ constexpr std::uint64_t irq_service_cycles = 4 + 1 + 4; // Entry, INC, RTI.
 constexpr std::uint64_t expected_irqs =
     (guest_cycles - irq_service_cycles - 1) / (irq_period - irq_service_cycles);
 
-enum class Schedule : std::uint8_t { continuous, bounded, interrupts };
+constexpr std::uint64_t outputs_per_bound = 4;
+constexpr std::uint64_t bounds_per_irq = 16;
+constexpr auto matched_horizons = samples / outputs_per_bound;
+constexpr auto matched_irqs = (matched_horizons - 1) / bounds_per_irq;
+
+enum class Schedule : std::uint8_t { continuous, bounded, interrupts, matched };
+
+constexpr std::uint64_t interrupt_count(Schedule schedule) {
+  switch (schedule) {
+    case Schedule::interrupts: return expected_irqs;
+    case Schedule::matched: return matched_irqs;
+    default: return 0;
+  }
+}
 
 constexpr sharc::Progress expected_progress(Schedule schedule) {
-  const auto interrupts = schedule == Schedule::interrupts ? expected_irqs : 0;
+  const auto interrupts = interrupt_count(schedule);
   return {.instructions = guest_instructions + (handler_sites * interrupts),
           .base_cycles = guest_cycles + (irq_service_cycles * interrupts)};
 }
@@ -138,7 +152,46 @@ sharc::RunResult step_to_ready(sharc::Core &core, bench::OwnerStats &stats) {
   return {};
 }
 
+bench::SampleRun execute_matched(sharc::Core &core, bool observe) {
+  bench::OwnerStats stats;
+  sharc::RunResult result;
+  for (std::uint64_t horizon = 1; horizon <= matched_horizons; ++horizon) {
+    const auto output = horizon * outputs_per_bound;
+    const auto prefix =
+        1 + ((bench::fir_taps + sample_overhead) * output) + (block_overhead * (output / frames));
+    const auto target = prefix + (handler_sites * stats.accepted) + (output == samples ? 1 : 0);
+    const auto retired = core.state().progress.instructions;
+    check(retired < target, "Matched IRQ entry escaped the next output boundary");
+    result = core.run(target - retired);
+    ++stats.calls;
+    ++stats.horizons;
+    check(!result.has_fault && core.state().progress.instructions == target,
+          "Matched FIR run missed an exact retirement horizon");
+    if (observe) {
+      check(core.registers().dag[0][1].index == output_address + output,
+            "Matched FIR horizon reached the wrong output sample");
+    }
+    if (horizon == matched_horizons || horizon % bounds_per_irq != 0) { continue; }
+    ++stats.requested;
+    const auto request_clock = core.state().progress.base_cycles;
+    const auto ready = step_to_ready(core, stats);
+    check(!ended(ready), "Matched FIR IRQ eligibility failed");
+    if (observe) {
+      check(core.registers().dag[0][1].index == output_address + output,
+            "Matched FIR interrupt crossed the next output sample");
+    }
+    const auto delay = core.state().progress.base_cycles - request_clock;
+    stats.max_delay = std::max(stats.max_delay, delay);
+    stats.total_delay += delay;
+    core.interrupt(irq);
+    ++stats.accepted;
+  }
+  result.progress = core.state().progress;
+  return {.result = std::move(result), .owner = stats};
+}
+
 bench::SampleRun execute(sharc::Core &core, Schedule schedule) {
+  if (schedule == Schedule::matched) { return execute_matched(core, false); }
   if (schedule == Schedule::continuous) {
     return {.result = core.run(guest_instructions), .owner = bench::OwnerStats{.calls = 1}};
   }
@@ -175,10 +228,14 @@ void validate_progress(const sharc::Core &core, const bench::SampleRun &run, Sch
   const auto &result = run.result;
   const auto &owner = run.owner;
   const auto progress = expected_progress(schedule);
-  const auto interrupts = schedule == Schedule::interrupts ? expected_irqs : 0;
-  const auto horizons = schedule == Schedule::continuous
-                            ? 0
-                            : (progress.base_cycles + horizon_cycles - 1) / horizon_cycles;
+  const auto interrupts = interrupt_count(schedule);
+  auto horizons = std::uint64_t{0};
+  if (schedule == Schedule::matched) {
+    horizons = matched_horizons;
+    check(owner.max_delay == 0 && owner.total_delay == 0, "Matched FIR IRQ crossed its boundary");
+  } else if (schedule != Schedule::continuous) {
+    horizons = (progress.base_cycles + horizon_cycles - 1) / horizon_cycles;
+  }
   check(!result.has_fault, result.fault.detail);
   check(owner.requested == interrupts && owner.accepted == interrupts &&
             owner.horizons == horizons && owner.calls >= owner.horizons &&
@@ -200,7 +257,7 @@ void validate_progress(const sharc::Core &core, const bench::SampleRun &run, Sch
             std::to_string(result.progress.base_cycles));
 }
 
-void run(sharc::ExecutionMode mode, bench::Options options) {
+void run(sharc::ExecutionMode mode, bench::Options options, bool matched) {
   const auto input = bench::filter_signal(history);
   std::vector<std::uint32_t> expected(samples);
   bench::fir(input, coefficients, expected);
@@ -215,9 +272,15 @@ void run(sharc::ExecutionMode mode, bench::Options options) {
   auto program = kernel();
   auto memory = program.memory(dm_id, dm.all());
   memory.regions.push_back({.storage_id = pm_id, .bytes = pm.all(), .generation = 1});
-  const auto native = fixture::compile(program.code, mode, options.memory_mode);
+  const auto registers = initial_registers();
+  const auto native = matched ? sharc::Core::compile(program.code,
+                                                     {.mode = mode,
+                                                      .memory_mode = options.memory_mode,
+                                                      .callbacks = {},
+                                                      .mode1_context = registers.mode1})
+                              : fixture::compile(program.code, mode, options.memory_mode);
   sharc::Core core(memory, mode);
-  fixture::install(core, native, initial_registers());
+  fixture::install(core, native, registers);
   const auto initial = core.save();
   const auto clear_output = [&] {
     std::ranges::fill(dm.at(output_address - 1, std::size_t{samples + 2} * word_bytes), guard);
@@ -234,11 +297,20 @@ void run(sharc::ExecutionMode mode, bench::Options options) {
     check(portable == expected, "FIR timed C++ output differs");
     return bench::nanoseconds(start, end);
   };
-  for (const auto schedule : {Schedule::continuous, Schedule::bounded, Schedule::interrupts}) {
-    constexpr std::array<std::string_view, 3> schedule_names{"continuous", "bounded", "interrupts"};
+  if (matched) {
+    reset();
+    validate_progress(core, execute_matched(core, true), Schedule::matched);
+  }
+  constexpr std::array nominal{Schedule::continuous, Schedule::bounded, Schedule::interrupts};
+  constexpr std::array matched_only{Schedule::matched};
+  constexpr std::array<std::string_view, 4> schedule_names{
+      "continuous", "bounded", "interrupts", "matched"};
+  const auto schedules =
+      matched ? std::span<const Schedule>(matched_only) : std::span<const Schedule>(nominal);
+  for (const auto schedule : schedules) {
     reset();
     bench::sample_execution(
-        {.name = schedule == Schedule::interrupts ? "K6" : "K1",
+        {.name = interrupt_count(schedule) != 0 ? "K6" : "K1",
          .mode = mode,
          .memory_mode = options.memory_mode,
          .progress = expected_progress(schedule),
@@ -265,5 +337,10 @@ void run(sharc::ExecutionMode mode, bench::Options options) {
 } // namespace
 
 int main(int argc, char **argv) {
-  return bench::run_modes(argc, argv, run);
+  const bool matched = argc > 1 && std::string_view(argv[argc - 1]) == "--matched-k6";
+  return bench::run_modes(argc - static_cast<int>(matched),
+                          argv,
+                          [matched](sharc::ExecutionMode mode, bench::Options options) {
+                            run(mode, options, matched);
+                          });
 }
