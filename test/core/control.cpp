@@ -1427,6 +1427,112 @@ void cache_observes_grouped_parallel_reads(bool multiply = false) {
   }
 }
 
+constexpr unsigned reduction_turns = 12;
+constexpr std::uint32_t reduction_dm_first = 0x90000;
+constexpr std::uint32_t reduction_pm_first = 0xd0000;
+constexpr std::uint32_t reduction_dm_tail = 0x13579bdf;
+constexpr std::uint32_t reduction_pm_tail = 0x2468ace0;
+constexpr std::uint32_t reduction_input = 0x10000000;
+constexpr std::uint32_t reduction_coefficient = 0x01000000;
+constexpr std::uint32_t reduction_minimum = 0x80000000;
+
+void fill_fractional_reduction_memory(const fixture::Mapping &dm,
+                                      const fixture::Mapping &pm,
+                                      bool overflow) {
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+  constexpr std::uint32_t half = 0x40000000;
+  for (unsigned turn = 0; turn < reduction_turns; ++turn) {
+    auto x = turn % 2 == 0 ? 0U - reduction_input : reduction_input;
+    auto y = reduction_coefficient;
+    if (overflow) {
+      const bool cancels_initial_product = turn < 2;
+      x = cancels_initial_product ? reduction_minimum : 0U;
+      y = cancels_initial_product ? half : 0U;
+    }
+    const bool final_load = turn == reduction_turns - 1;
+    const auto dm_word = std::size_t{reduction_dm_first + reduction_turns - 1 - turn};
+    const auto pm_word = std::size_t{reduction_pm_first + turn};
+    fixture::put_word(dm.bytes().data() + (dm_word * word_bytes),
+                      final_load ? reduction_dm_tail : x);
+    fixture::put_word(pm.bytes().data() + (pm_word * word_bytes),
+                      final_load ? reduction_pm_tail : y);
+  }
+}
+
+void counted_fractional_reduction(bool overflow) {
+  constexpr unsigned raw_shift = 8;
+  constexpr unsigned circular_mode = 1U << 24;
+  constexpr std::uint64_t counted_do = 0x0c000c000001;
+  constexpr std::uint64_t parallel_mac = 0x2480921bc004;
+  constexpr std::array<std::uint64_t, 3> words{counted_do, parallel_mac, 0};
+  constexpr std::uint32_t sticky_overflow = 1U << 6;
+  constexpr unsigned dm_id = 11;
+  constexpr unsigned pm_id = 12;
+  fixture::Program program(words);
+  auto &layout = program.code.variants.front().layout;
+  layout.ordinary_regions = true;
+  layout.regions.push_back(fixture::normal_region(0, fixture::word_count, dm_id));
+  auto pm_region = fixture::normal_region(0, fixture::word_count, pm_id);
+  pm_region.space = sharc::MemorySpace::program;
+  pm_region.writable = false;
+  layout.regions.push_back(pm_region);
+  const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  const fixture::Mapping pm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  fill_fractional_reduction_memory(dm, pm, overflow);
+  pm.protect(0, fixture::word_space_bytes, PROT_READ);
+  auto memory = program.memory(dm_id, dm.bytes());
+  memory.regions.push_back({.storage_id = pm_id, .bytes = pm.bytes(), .generation = 1});
+  const auto image =
+      sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = circular_mode});
+  sharc::Core core(memory);
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.mode1 = circular_mode;
+  initial.dag[0][2] = {.index = reduction_dm_first + reduction_turns - 1,
+                       .modifier = std::numeric_limits<std::uint32_t>::max()};
+  initial.dag[0][10] = {.index = reduction_pm_first, .modifier = 1};
+  initial.pe[0].data[0][0] = std::uint64_t{overflow ? reduction_minimum : reduction_input}
+                             << raw_shift;
+  initial.pe[0].data[0][4] = std::uint64_t{overflow ? reduction_minimum : reduction_coefficient}
+                             << raw_shift;
+  constexpr sharc::Accumulator seed{.middle = 0x20000000};
+  if (!overflow) { initial.pe[0].multiplier[0] = seed; }
+  constexpr sharc::Accumulator inactive_accumulator{
+      .low = 0x10203040, .middle = 0x50607080, .high = 0xabcd};
+  constexpr std::uint64_t inactive_operand = 0xfedcba9876;
+  initial.pe[1].multiplier[0] = inactive_accumulator;
+  initial.pe[1].data[0][4] = inactive_operand;
+  fixture::install(core, image, initial);
+  const auto before = core.save();
+  constexpr unsigned prefix = 7;
+  constexpr unsigned total = reduction_turns + 2;
+  check(fixture::completed(core.run_until(prefix + 1), prefix, prefix + 1),
+        "The reduction or wide fallback missed the startup deadline");
+  const auto prefix_state = core.state();
+  check(fixture::completed(core.run(total - prefix), total - prefix, total - prefix),
+        "The reduction or wide fallback changed the remaining clocks");
+  const auto end = core.state();
+  const auto &pe = end.registers.pe[0];
+  // The narrow products cancel. In the wide case two negative half-scale
+  // products cancel the initial +2^63 but retain multiplier sticky overflow.
+  check(pe.multiplier[0] == (overflow ? sharc::Accumulator{} : seed) &&
+            (pe.stky & sticky_overflow) == (overflow ? sticky_overflow : 0) &&
+            pe.data[0][0] == (std::uint64_t{reduction_dm_tail} << raw_shift) &&
+            pe.data[0][4] == (std::uint64_t{reduction_pm_tail} << raw_shift) &&
+            end.registers.pe[1] == initial.pe[1] &&
+            end.registers.dag[0][2].index == reduction_dm_first - 1 &&
+            end.registers.dag[0][10].index == reduction_pm_first + reduction_turns,
+        "The final MAC, loaded words or inactive processing element differ");
+  core.restore(before);
+  for (unsigned retired = 1; retired <= total; ++retired) {
+    check(fixture::completed(core.run(1), 1, retired == 2 ? 2 : 1), "Scalar MAC clock changed");
+    if (retired == prefix) {
+      check(core.state() == prefix_state, "MAC deadline differs from scalar issue");
+    }
+  }
+  check(core.state() == end, "MAC reduction differs from the exact scalar exit");
+}
+
 void additional_sequencer_cases() {
   cache_invalidation();
   cache_rejects_program_follower();
@@ -1434,6 +1540,8 @@ void additional_sequencer_cases() {
   cache_observes_grouped_parallel_reads(true);
   linear_dag_parallel_loop_grants();
   counted_turn_index_updates();
+  counted_fractional_reduction(false);
+  counted_fractional_reduction(true);
 }
 
 constexpr auto parallel_return_entry = fixture::code_address;
@@ -7483,6 +7591,9 @@ int main(int argc, char **argv) {
     const std::string_view option(argv[1]);
     if (option == "--counted-index-updates") {
       counted_turn_index_updates();
+    } else if (option == "--mac-reduction") {
+      counted_fractional_reduction(false);
+      counted_fractional_reduction(true);
     } else if (option == "--program-cache-grant") {
       cache_observes_grouped_parallel_reads();
       cache_observes_grouped_parallel_reads(true);
