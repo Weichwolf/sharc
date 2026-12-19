@@ -1113,11 +1113,13 @@ checked against independent operands and scalar snapshots.
 
 A whole-turn grant can reduce a scalar, signed fractional MAC into a 64-bit
 sum. The two ordinary streams consume consecutive words in opposite
-directions. A bound from the starting accumulator and the right operands proves
-that every prefix fits in signed 64 bits. Unproven grants retain the 80-bit
-multiplier path. The counted-loop fixture checks exact deadline and final
-states, the last loaded words, the inactive processing element and sticky
-overflow after cancellation.
+directions. One pass computes the integer sum and the maximum unsigned
+magnitude of the right operands. The maximum and starting accumulator bound
+every partial sum to signed 64 bits before publishing the result. Unproven
+grants retain the 80-bit multiplier path. The fixture checks both register and
+memory operands at the signed minimum, exact deadline and final states, the
+last loads, the inactive processing element and sticky overflow after
+cancellation.
 
 An eligible long counted loop can issue the fixed-cost prefix of its terminal
 pass within the remaining instruction and cycle budgets. The exact sequencer

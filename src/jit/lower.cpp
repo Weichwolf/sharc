@@ -2286,8 +2286,10 @@ private:
   llvm::Value *linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
   [[nodiscard]] bool can_admit_narrow_mac(const LoopShape &shape) const;
   llvm::Value *narrow_mac_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
-  llvm::Value *mac_reduction(Values &values, const Instruction &op, llvm::Value *words);
-  void emit_mac_reduction(Values values,
+  std::pair<llvm::Value *, llvm::Value *>
+  mac_reduction(const Values &values, const Instruction &op, llvm::Value *turns);
+  void emit_mac_reduction(llvm::Value *sum,
+                          Values values,
                           const LoopFrame &frame,
                           llvm::Value *count,
                           const LoopShape &shape,
@@ -8324,91 +8326,55 @@ bool Lowering::can_admit_narrow_mac(const LoopShape &shape) const {
 llvm::Value *
 Lowering::narrow_mac_turns(const Values &values, const LoopShape &shape, llvm::Value *turns) {
   const auto &op = instructions_[addresses_.at(shape.start)];
-  const auto [data, move] = memory_moves(op).transfers;
-  const auto &plan = memory_plan_.at({op.address, move.space});
+  const auto [data, program] = memory_moves(op).transfers;
   constexpr std::uint64_t maximum_probe_turns = 256;
-  constexpr unsigned narrow_bits = 64;
-  const auto bank = unsigned{(op.compute.opcode & background_mr) != 0};
-  auto *accumulator =
-      builder_.CreateExtractElement(values[accumulator_value + bank], builder_.getInt32(0));
-  auto *low = builder_.CreateTrunc(accumulator, builder_.getInt64Ty());
-  auto *fits = builder_.CreateICmpEQ(accumulator, builder_.CreateSExt(low, accumulator->getType()));
   const auto stride = [&](const MemoryMove &transfer) {
     return transfer.modifier ? values[modifier_value + *transfer.modifier]
                              : builder_.getInt32(transfer.address_operand);
   };
-  auto *initial = values[index_value + move.index];
-  auto *last = builder_.CreateAdd(builder_.CreateZExt(initial, builder_.getInt64Ty()),
-                                  builder_.CreateSub(turns, builder_.getInt64(1)));
+  auto *steps = builder_.CreateSub(turns, builder_.getInt64(1));
+  auto *forward = builder_.CreateZExt(values[index_value + program.index], builder_.getInt64Ty());
+  auto *reverse = builder_.CreateZExt(values[index_value + data.index], builder_.getInt64Ty());
+  auto *last = builder_.CreateAdd(forward, steps);
   auto *in_address_space =
       builder_.CreateICmpULE(last, builder_.getInt64(std::numeric_limits<std::uint32_t>::max()));
-  auto *ready = builder_.CreateAnd(fits, builder_.CreateICmpEQ(stride(move), builder_.getInt32(1)));
-  ready = builder_.CreateAnd(ready, builder_.CreateICmpEQ(stride(data), builder_.getInt32(-1U)));
-  auto *distance_to_zero =
-      builder_.CreateZExt(values[index_value + data.index], builder_.getInt64Ty());
-  ready = builder_.CreateAnd(
-      ready,
-      builder_.CreateICmpUGE(distance_to_zero, builder_.CreateSub(turns, builder_.getInt64(1))));
+  auto *ready = builder_.CreateAnd(builder_.CreateICmpEQ(stride(program), builder_.getInt32(1)),
+                                   builder_.CreateICmpEQ(stride(data), builder_.getInt32(-1U)));
+  ready = builder_.CreateAnd(ready, builder_.CreateICmpUGE(reverse, steps));
   ready = builder_.CreateAnd(ready, builder_.CreateICmpUGE(turns, builder_.getInt64(2)));
-  ready = builder_.CreateAnd(
+  return builder_.CreateAnd(
       ready,
       builder_.CreateAnd(in_address_space,
                          builder_.CreateICmpULE(turns, builder_.getInt64(maximum_probe_turns))));
-  auto &context = module_.getContext();
-  auto *entry = builder_.GetInsertBlock();
-  auto *bounded = llvm::BasicBlock::Create(context, "hardware.mac.probe", function_);
-  auto *scan = llvm::BasicBlock::Create(context, "hardware.mac.scan", function_);
-  auto *done = llvm::BasicBlock::Create(context, "hardware.mac.bound", function_);
-  builder_.CreateCondBr(ready, bounded, done);
-  builder_.SetInsertPoint(bounded);
-  // A signed 32-bit input scaled for the fractional product has magnitude at most 2^32.
+}
+
+std::pair<llvm::Value *, llvm::Value *>
+Lowering::mac_reduction(const Values &values, const Instruction &op, llvm::Value *turns) {
+  const auto [data, program] = memory_moves(op).transfers;
+  const auto bank = unsigned{(op.compute.opcode & background_mr) != 0};
+  constexpr unsigned narrow_bits = 64;
+  auto *accumulator =
+      builder_.CreateExtractElement(values[accumulator_value + bank], builder_.getInt32(0));
+  auto *low = builder_.CreateTrunc(accumulator, builder_.getInt64Ty());
+  auto *fits = builder_.CreateICmpEQ(accumulator, builder_.CreateSExt(low, accumulator->getType()));
+  // The scaled signed 32-bit left operand has magnitude at most 2^32.
+  // Bound every product by a share of the smaller distance to the two signed
+  // rails. This proves every partial sum fits and cannot set sticky overflow.
   auto *distance =
       builder_.CreateXor(low, builder_.getInt64(std::uint64_t{1} << (narrow_bits - 1)));
   auto *headroom =
       builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, distance, builder_.CreateNot(distance));
-  auto *threshold = builder_.CreateUDiv(headroom, builder_.CreateShl(turns, mr_limb_bits));
-  const auto within = [&](llvm::Value *raw) {
-    auto *word = builder_.CreateSExt(raw, builder_.getInt64Ty());
-    auto *negative = builder_.CreateICmpSLT(word, builder_.getInt64(0));
-    auto *magnitude = builder_.CreateSelect(negative, builder_.CreateNeg(word), word);
-    return builder_.CreateICmpULE(magnitude, threshold);
+  const auto magnitude = [&](llvm::Value *raw) {
+    return builder_.CreateBinaryIntrinsic(llvm::Intrinsic::abs, raw, builder_.getFalse());
   };
   auto *register_word =
-      builder_.CreateExtractElement(fixed_word(values[move.reg]), builder_.getInt32(0));
-  auto *first_fits = within(register_word);
-  builder_.CreateBr(scan);
-  builder_.SetInsertPoint(scan);
-  auto *offset = builder_.CreatePHI(builder_.getInt64Ty(), 2);
-  auto *prefix_fits = builder_.CreatePHI(builder_.getInt1Ty(), 2);
-  offset->addIncoming(builder_.getInt64(0), bounded);
-  prefix_fits->addIncoming(first_fits, bounded);
-  auto *address = builder_.CreateAdd(initial, builder_.CreateTrunc(offset, builder_.getInt32Ty()));
-  const MemoryWord word{.address = address,
-                        .host = planned_pointer(plan, address, 0),
-                        .view = view_tag(MemoryView::normal_word)};
-  auto *loaded = builder_.CreateTrunc(direct_word(move, word, nullptr), builder_.getInt32Ty());
-  auto *fits_now = builder_.CreateAnd(prefix_fits, within(loaded));
-  auto *next = builder_.CreateAdd(offset, builder_.getInt64(1));
-  offset->addIncoming(next, scan);
-  prefix_fits->addIncoming(fits_now, scan);
-  builder_.CreateCondBr(builder_.CreateICmpULT(next, turns), scan, done);
-  builder_.SetInsertPoint(done);
-  auto *result = builder_.CreatePHI(builder_.getInt1Ty(), 2);
-  result->addIncoming(builder_.getFalse(), entry);
-  result->addIncoming(fits_now, scan);
-  return result;
-}
-
-llvm::Value *Lowering::mac_reduction(Values &values, const Instruction &op, llvm::Value *words) {
-  const auto [data, program] = memory_moves(op).transfers;
-  const auto bank = unsigned{(op.compute.opcode & background_mr) != 0};
-  auto *low = builder_.CreateTrunc(
-      builder_.CreateExtractElement(values[accumulator_value + bank], builder_.getInt32(0)),
-      builder_.getInt64Ty());
+      builder_.CreateExtractElement(fixed_word(values[program.reg]), builder_.getInt32(0));
+  auto *initial_magnitude = magnitude(register_word);
   auto *first = builder_.CreateTrunc(
       builder_.CreateExtractElement(product(values, op.compute), builder_.getInt32(0)),
       builder_.getInt64Ty());
   auto *initial = builder_.CreateAdd(low, first);
+  auto *words = builder_.CreateSub(turns, builder_.getInt64(1));
   auto *data_index = builder_.CreateZExt(values[index_value + data.index], builder_.getInt64Ty());
   auto *program_index =
       builder_.CreateZExt(values[index_value + program.index], builder_.getInt64Ty());
@@ -8420,37 +8386,50 @@ llvm::Value *Lowering::mac_reduction(Values &values, const Instruction &op, llvm
   builder_.SetInsertPoint(loop);
   auto *offset = builder_.CreatePHI(builder_.getInt64Ty(), 2);
   auto *accumulated = builder_.CreatePHI(builder_.getInt64Ty(), 2);
+  auto *maximum = builder_.CreatePHI(builder_.getInt32Ty(), 2);
   offset->addIncoming(builder_.getInt64(0), entry);
   accumulated->addIncoming(builder_.getInt64(0), entry);
+  maximum->addIncoming(initial_magnitude, entry);
   const auto load_operand = [&](const MemoryMove &move, llvm::Value *address) {
     const auto &plan = memory_plan_.at({op.address, move.space});
     auto *word = builder_.CreateGEP(builder_.getInt32Ty(), plan.pointers[0], address);
-    auto *raw = builder_.CreateAlignedLoad(builder_.getInt32Ty(), word, llvm::Align(1));
-    return builder_.CreateSExt(raw, builder_.getInt64Ty());
+    return builder_.CreateAlignedLoad(builder_.getInt32Ty(), word, llvm::Align(1));
   };
   auto *x = load_operand(data, builder_.CreateSub(data_index, offset));
   auto *y = load_operand(program, builder_.CreateAdd(program_index, offset));
-  auto *sum = builder_.CreateAdd(accumulated, builder_.CreateMul(x, y));
+  auto *x_wide = builder_.CreateSExt(x, builder_.getInt64Ty());
+  auto *y_wide = builder_.CreateSExt(y, builder_.getInt64Ty());
+  auto *sum = builder_.CreateAdd(accumulated, builder_.CreateMul(x_wide, y_wide));
+  auto *maximum_now = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umax, maximum, magnitude(y));
   auto *next = builder_.CreateAdd(offset, builder_.getInt64(1));
   offset->addIncoming(next, loop);
   accumulated->addIncoming(sum, loop);
+  maximum->addIncoming(maximum_now, loop);
   builder_.CreateCondBr(builder_.CreateICmpULT(next, words), loop, finish);
   builder_.SetInsertPoint(finish);
-  values[index_value + data.index] =
-      builder_.CreateTrunc(builder_.CreateSub(data_index, words), builder_.getInt32Ty());
-  values[index_value + program.index] =
-      builder_.CreateTrunc(builder_.CreateAdd(program_index, words), builder_.getInt32Ty());
-  return builder_.CreateAdd(initial, builder_.CreateShl(sum, 1));
+  // The magnitude is unsigned so INT32_MIN remains 2^31. Multiplying it
+  // by the admitted count fits in 64 bits. Compare in units of 2^32 so
+  // a product outside the signed accumulator range cannot wrap the bound.
+  auto *worst_case =
+      builder_.CreateMul(builder_.CreateZExt(maximum_now, builder_.getInt64Ty()), turns);
+  auto *enough = builder_.CreateICmpULE(worst_case, builder_.CreateLShr(headroom, mr_limb_bits));
+  return {builder_.CreateAnd(fits, enough),
+          builder_.CreateAdd(initial, builder_.CreateShl(sum, 1))};
 }
 
-void Lowering::emit_mac_reduction(Values values,
+void Lowering::emit_mac_reduction(llvm::Value *sum,
+                                  Values values,
                                   const LoopFrame &frame,
                                   llvm::Value *count,
                                   const LoopShape &shape,
                                   llvm::Value *turns) {
   const auto &op = instructions_[addresses_.at(shape.start)];
   const auto [data, program] = memory_moves(op).transfers;
-  auto *sum = mac_reduction(values, op, builder_.CreateSub(turns, builder_.getInt64(1)));
+  auto *steps =
+      builder_.CreateTrunc(builder_.CreateSub(turns, builder_.getInt64(1)), builder_.getInt32Ty());
+  values[index_value + data.index] = builder_.CreateSub(values[index_value + data.index], steps);
+  values[index_value + program.index] =
+      builder_.CreateAdd(values[index_value + program.index], steps);
   const auto data_operands = memory_operands(values, op, data, false);
   const auto program_operands = memory_operands(values, op, program, false);
   const auto data_read = memory_transfer(values, op, data, data_operands);
@@ -8539,13 +8518,20 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
           llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.width", function_);
       builder_.CreateCondBr(linear, width, body.block);
       builder_.SetInsertPoint(width);
-      auto *narrow = narrow_mac_turns(values, shape, turns);
+      auto *inspect =
+          llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.inspect", function_);
+      auto *ready = narrow_mac_turns(values, shape, turns);
+      linear_body.incoming(initial, builder_.GetInsertBlock());
+      builder_.CreateCondBr(ready, inspect, linear_body.block);
+      builder_.SetInsertPoint(inspect);
+      const auto &op = instructions_[addresses_.at(shape.start)];
+      const auto [holds, sum] = mac_reduction(values, op, turns);
       auto *reduce =
           llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.reduce", function_);
       linear_body.incoming(initial, builder_.GetInsertBlock());
-      builder_.CreateCondBr(narrow, reduce, linear_body.block);
+      builder_.CreateCondBr(holds, reduce, linear_body.block);
       builder_.SetInsertPoint(reduce);
-      emit_mac_reduction(initial, frame, count, shape, turns);
+      emit_mac_reduction(sum, initial, frame, count, shape, turns);
     } else {
       linear_body.incoming(initial, builder_.GetInsertBlock());
       builder_.CreateCondBr(linear, linear_body.block, body.block);
