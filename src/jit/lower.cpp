@@ -1657,6 +1657,20 @@ struct ShifterResult {
 struct MemoryPlan {
   std::array<llvm::Value *, 2> pointers{};
   std::uint64_t stride{};
+  llvm::Value *first{};
+};
+
+struct MacWindow {
+  llvm::Value *pointer{}, *turns{}, *storage{};
+};
+
+struct OuterMacAdmission {
+  llvm::Value *turns{}, *ready{};
+  MemoryPlan store{};
+};
+
+struct OuterMacMemory {
+  llvm::Value *input{}, *input_first{}, *coefficients{};
 };
 
 struct OuterCountedLoop {
@@ -1666,6 +1680,7 @@ struct OuterCountedLoop {
   bool program_invariant{};
   const Instruction *short_preload{};
   unsigned input_index{}, input_step{};
+  const Instruction *bounded_store{};
 };
 
 struct CountedDagRing {
@@ -2337,17 +2352,20 @@ private:
                                   unsigned count,
                                   const CountedDagRing *ring);
   void admit_hardware_turns(const Values &values, const LoopShape &shape);
-  [[nodiscard]] bool groups_program_cache_access(const LoopShape &shape) const;
+  [[nodiscard]] bool groups_program_cache_access(const LoopShape &shape,
+                                                 bool bounded = false) const;
   [[nodiscard]] bool can_admit_linear_dag(const LoopShape &shape) const;
   [[nodiscard]] bool can_admit_monotone_dag(const LoopShape &shape) const;
   llvm::Value *
   monotone_dag_turns(const Values &values, const CountedDagUpdates &updates, llvm::Value *turns);
   llvm::Value *linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
+  [[nodiscard]] bool narrow_mac_shape(const LoopShape &shape) const;
   [[nodiscard]] bool can_admit_narrow_mac(const LoopShape &shape) const;
   llvm::Value *narrow_mac_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
   std::pair<llvm::Value *, llvm::Value *>
   mac_reduction(const Values &values, const Instruction &op, llvm::Value *turns);
-  [[nodiscard]] const LoopShape *complete_short_mac_shape(const Instruction &setup) const;
+  [[nodiscard]] const LoopShape *complete_short_mac_shape(const Instruction &setup,
+                                                          bool bounded = false) const;
   void admit_complete_short_mac(const Values &values, const Instruction &setup);
   void finish_complete_short_mac(Values values,
                                  const Instruction &setup,
@@ -2365,7 +2383,8 @@ private:
                           llvm::Value *count,
                           const LoopShape &shape,
                           llvm::Value *turns);
-  [[nodiscard]] bool can_group_short_counted_tail(const LoopShape &shape) const;
+  [[nodiscard]] bool can_group_short_counted_tail(const LoopShape &shape,
+                                                  bool bounded = false) const;
   void finish_short_counted_tail(Values values,
                                  const LoopShape &shape,
                                  llvm::Value *count,
@@ -2681,6 +2700,15 @@ private:
   [[nodiscard]] bool outer_short_mac_tail(std::span<const Instruction> tail,
                                           const Instruction &packet,
                                           unsigned input_index) const;
+  [[nodiscard]] const Instruction *bounded_mac_store(std::span<const Instruction> tail,
+                                                     const Instruction &packet,
+                                                     unsigned input_index) const;
+  [[nodiscard]] bool native_mac_bank(const MemoryMove &move, std::size_t region) const;
+  MacWindow
+  mac_window(const MemoryMove &move, llvm::Value *first, llvm::Value *width_end, unsigned step);
+  OuterMacMemory outer_mac_memory(const Values &values,
+                                  const OuterCountedLoop &outer,
+                                  OuterMacAdmission &admission);
   void admit_outer_short_mac(const Values &values,
                              const Instruction &start,
                              const OuterCountedLoop &outer);
@@ -2689,8 +2717,9 @@ private:
                             const OuterCountedLoop &outer,
                             BlockCost cost,
                             unsigned count,
-                            llvm::Value *coefficients);
-  llvm::Value *complete_counted_ready(const Values &values);
+                            llvm::Value *coefficients,
+                            const OuterMacMemory &memory);
+  llvm::Value *complete_counted_ready(const Values &values, bool bounded = false);
   void admit_outer_counted(const Values &values,
                            const Instruction &start,
                            const OuterCountedLoop &outer);
@@ -4748,8 +4777,9 @@ void Lowering::latch_memory_event(Values &values,
 llvm::Value *
 Lowering::planned_pointer(const MemoryPlan &plan, llvm::Value *address, unsigned transfer) {
   if (plan.stride == 0) { return plan.pointers[transfer]; }
-  auto *offset = builder_.CreateMul(builder_.CreateZExt(address, builder_.getInt64Ty()),
-                                    builder_.getInt64(plan.stride));
+  auto *index = builder_.CreateZExt(address, builder_.getInt64Ty());
+  if (plan.first != nullptr) { index = builder_.CreateSub(index, plan.first); }
+  auto *offset = builder_.CreateMul(index, builder_.getInt64(plan.stride));
   return builder_.CreateGEP(builder_.getInt8Ty(), plan.pointers[0], offset);
 }
 
@@ -8526,8 +8556,8 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
   }
 }
 
-bool Lowering::groups_program_cache_access(const LoopShape &shape) const {
-  if (!shape.counted() || shape.length != 1 || runtime_io_ ||
+bool Lowering::groups_program_cache_access(const LoopShape &shape, bool bounded) const {
+  if (!shape.counted() || shape.length != 1 || (runtime_io_ && !bounded) ||
       memory_mode_ != CompileOptions::MemoryMode::exact) {
     return false;
   }
@@ -8627,7 +8657,7 @@ llvm::Value *Lowering::monotone_dag_turns(const Values &values,
   return monotone;
 }
 
-bool Lowering::can_admit_narrow_mac(const LoopShape &shape) const {
+bool Lowering::narrow_mac_shape(const LoopShape &shape) const {
   if ((context_ & (simd_mode | broadcast1_mode | broadcast9_mode)) != 0) { return false; }
   const auto &op = instructions_[addresses_.at(shape.start)];
   const auto [data, program] = memory_moves(op).transfers;
@@ -8636,8 +8666,14 @@ bool Lowering::can_admit_narrow_mac(const LoopShape &shape) const {
   return fixed_multiplier(op.compute) &&
          (op.compute.opcode & ~background_mr) == signed_accumulate && data.reg != program.reg &&
          op.compute.inputs[0] == data.reg && op.compute.inputs[1] == program.reg &&
-         (context_ & (reverse_mode(data.index) | reverse_mode(program.index))) == 0 &&
-         memory_plan_.at({op.address, data.space}).stride == sizeof(std::uint32_t) &&
+         (context_ & (reverse_mode(data.index) | reverse_mode(program.index))) == 0;
+}
+
+bool Lowering::can_admit_narrow_mac(const LoopShape &shape) const {
+  if (!narrow_mac_shape(shape)) { return false; }
+  const auto &op = instructions_[addresses_.at(shape.start)];
+  const auto [data, program] = memory_moves(op).transfers;
+  return memory_plan_.at({op.address, data.space}).stride == sizeof(std::uint32_t) &&
          memory_plan_.at({op.address, program.space}).stride == sizeof(std::uint32_t);
 }
 
@@ -8815,7 +8851,7 @@ void Lowering::finish_complete_short_mac(Values values,
   readmit(values, next_pc(op));
 }
 
-const LoopShape *Lowering::complete_short_mac_shape(const Instruction &setup) const {
+const LoopShape *Lowering::complete_short_mac_shape(const Instruction &setup, bool bounded) const {
   if (setup.type != counted_loop_type || register_count(setup) || delay_boundary(setup.address) ||
       loop_shapes_.size() != 1 || short_bodies_.size() != 1 ||
       timed_control_writes_.contains(setup.address) ||
@@ -8827,8 +8863,9 @@ const LoopShape *Lowering::complete_short_mac_shape(const Instruction &setup) co
   const auto &shape = body->second;
   const auto count =
       static_cast<unsigned>(static_cast<std::uint16_t>(setup.word >> immediate_count_shift));
-  if (!can_group_short_counted_tail(shape) || !can_admit_linear_dag(shape) ||
-      !can_admit_narrow_mac(shape) || count <= shape.short_threshold() + 1) {
+  if (!can_group_short_counted_tail(shape, bounded) || !can_admit_linear_dag(shape) ||
+      !(bounded ? narrow_mac_shape(shape) : can_admit_narrow_mac(shape)) ||
+      count <= shape.short_threshold() + 1) {
     return nullptr;
   }
   return &shape;
@@ -9252,8 +9289,8 @@ void Lowering::emit_hardware_turns(const Node &body,
   readmit(values, (shape.end + 1) & maximum_pc);
 }
 
-bool Lowering::can_group_short_counted_tail(const LoopShape &shape) const {
-  return groups_program_cache_access(shape) && variant_.layout.ordinary_regions &&
+bool Lowering::can_group_short_counted_tail(const LoopShape &shape, bool bounded) const {
+  return groups_program_cache_access(shape, bounded) && variant_.layout.ordinary_regions &&
          !loop_address_writes_ && !shape.has_reentry && !shape.has_tail_abort &&
          !short_parents_.contains(shape.end) && !short_nested_.contains(shape.end) &&
          !lce_endpoints_.contains(shape.end) &&
@@ -9844,6 +9881,8 @@ std::optional<OuterCountedLoop> Lowering::outer_short_mac(std::size_t first,
   const auto &preload = instructions_[first + 3];
   const auto &setup = instructions_[first + prefix_words];
   const auto *shape = complete_short_mac_shape(setup);
+  const bool bounded = shape == nullptr || !immutable_outer_program();
+  if (bounded) { shape = complete_short_mac_shape(setup, true); }
   if (shape == nullptr || !outer_counted_packet(clear) || copy.type != register_move_type ||
       copy.compute.kind != ComputeKind::none || branch_condition(copy) != true_condition ||
       sequencer_boundary(copy.address) || !counted_turn_index_update(advance) ||
@@ -9862,8 +9901,7 @@ std::optional<OuterCountedLoop> Lowering::outer_short_mac(std::size_t first,
   const auto origin = origin_register - first_index_register;
   const auto step = static_cast<std::uint32_t>(advance.word);
   if (origin == data.index || origin == program.index || index_modify(advance).source != origin ||
-      step == 0 || step > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
-      !immutable_outer_program()) {
+      step == 0 || step > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
     return std::nullopt;
   }
   const auto bank = packet.compute.opcode & background_mr;
@@ -9880,12 +9918,15 @@ std::optional<OuterCountedLoop> Lowering::outer_short_mac(std::size_t first,
   }
   const auto tail = std::span(instructions_).subspan(tail_index, last - tail_index);
   if (!outer_short_mac_tail(tail, packet, origin)) { return std::nullopt; }
+  const auto *store = bounded ? bounded_mac_store(tail.subspan(3), packet, origin) : nullptr;
+  if (bounded && store == nullptr) { return std::nullopt; }
   return OuterCountedLoop{.setup = &setup,
                           .backedge = &instructions_[last],
                           .body = shape,
                           .short_preload = &preload,
                           .input_index = origin,
-                          .input_step = step};
+                          .input_step = step,
+                          .bounded_store = store};
 }
 
 bool Lowering::outer_short_mac_tail(std::span<const Instruction> tail,
@@ -9906,18 +9947,97 @@ bool Lowering::outer_short_mac_tail(std::span<const Instruction> tail,
   if (!matches(tail[1], round_to_mr) || !matches(tail[2], saturate_signed_fraction)) {
     return false;
   }
-  const auto [data, program] = memory_moves(packet).transfers;
-  return std::ranges::all_of(tail.subspan(1), [&](const Instruction &op) {
+  const auto moves = memory_moves(packet);
+  const auto data_index = moves.transfers[0].index;
+  const auto program_index = moves.transfers[1].index;
+  return std::ranges::all_of(tail.subspan(1), [=, this](const Instruction &op) {
     if (!outer_counted_packet(op)) { return false; }
     if (!modifies_index(op)) { return true; }
     const auto destination = index_modify(op).destination;
-    return destination != input_index && destination != data.index && destination != program.index;
+    return destination != input_index && destination != data_index && destination != program_index;
   });
+}
+
+const Instruction *Lowering::bounded_mac_store(std::span<const Instruction> tail,
+                                               const Instruction &packet,
+                                               unsigned input_index) const {
+  const Instruction *store = nullptr;
+  unsigned updated_index = 16;
+  for (const auto &op : tail) {
+    if (counted_turn_index_update(op)) {
+      if (updated_index != 16 || static_cast<std::uint32_t>(op.word) != 1) { return nullptr; }
+      updated_index = index_modify(op).source;
+      continue;
+    }
+    const auto moves = memory_moves(op);
+    if (moves.count == 0) { continue; }
+    const auto &move = moves.transfers[0];
+    if (store != nullptr || updated_index != 16 || moves.count != 1 || !move.write ||
+        move.space != MemorySpace::data || move.addressing != MemoryAddressing::indexed_offset ||
+        move.modifier || move.address_operand != 0 || op.compute.kind != ComputeKind::none ||
+        move.index == input_index || (context_ & reverse_mode(move.index)) != 0) {
+      return nullptr;
+    }
+    store = &op;
+  }
+  if (store == nullptr || memory_moves(*store).transfers[0].index != updated_index) {
+    return nullptr;
+  }
+  const auto bank_available = [&](const MemoryMove &move) {
+    for (std::size_t region = 0; region < variant_.layout.regions.size(); ++region) {
+      if (native_mac_bank(move, region)) { return true; }
+    }
+    return false;
+  };
+  return std::ranges::all_of(memory_moves(packet), bank_available) &&
+                 bank_available(memory_moves(*store).transfers[0])
+             ? store
+             : nullptr;
+}
+
+bool Lowering::native_mac_bank(const MemoryMove &move, std::size_t region) const {
+  const auto &layout = variant_.layout.regions[region];
+  return layout.space == move.space && layout.view == MemoryView::normal_word &&
+         layout.count != 0 && layout.byte_stride == sizeof(std::uint32_t) &&
+         native_backing(layout, move.write) &&
+         (move.write ? layout.writable && !aliases_code(variant_, region) : layout.readable);
+}
+
+MacWindow Lowering::mac_window(const MemoryMove &move,
+                               llvm::Value *first,
+                               llvm::Value *width_end,
+                               unsigned step) {
+  MacWindow window{.pointer = llvm::PoisonValue::get(builder_.getPtrTy()),
+                   .turns = builder_.getInt64(0),
+                   .storage = builder_.getInt32(0)};
+  for (std::size_t region = 0; region < variant_.layout.regions.size(); ++region) {
+    if (!native_mac_bank(move, region)) { continue; }
+    const auto &layout = variant_.layout.regions[region];
+    auto *start = builder_.getInt64(layout.first);
+    auto *end = builder_.getInt64(layout.first + layout.count - 1);
+    auto *inside = builder_.CreateAnd(builder_.CreateICmpUGE(first, start),
+                                      builder_.CreateICmpULE(width_end, end));
+    auto *index = builder_.CreateSub(first, start);
+    auto *address =
+        builder_.CreateGEP(builder_.getInt32Ty(), memory_binding(region, move.write), index);
+    auto *turns = builder_.getInt64(1);
+    llvm::Value *available = turns;
+    if (step != 0) {
+      auto *space = builder_.CreateSub(end, width_end);
+      available = builder_.CreateAdd(builder_.CreateUDiv(space, builder_.getInt64(step)), turns);
+    }
+    window.pointer = builder_.CreateSelect(inside, address, window.pointer);
+    window.turns = builder_.CreateSelect(inside, available, window.turns);
+    window.storage =
+        builder_.CreateSelect(inside, builder_.getInt32(layout.storage_id), window.storage);
+  }
+  return window;
 }
 
 std::optional<OuterCountedLoop> Lowering::outer_counted_loop(std::size_t first,
                                                              std::size_t last) const {
   if (const auto short_mac = outer_short_mac(first, last)) { return short_mac; }
+  if (runtime_io_) { return std::nullopt; }
   OuterCountedLoop outer{.backedge = &instructions_[last]};
   std::set<unsigned> outside_indices;
   for (auto index = first; index < last; ++index) {
@@ -9958,7 +10078,7 @@ std::optional<OuterCountedLoop> Lowering::outer_counted_loop(std::size_t first,
 }
 
 void Lowering::plan_outer_counted_loops() {
-  if (code_transitions_ || runtime_io_ || !variant_.layout.ordinary_regions ||
+  if (code_transitions_ || !variant_.layout.ordinary_regions ||
       memory_mode_ != CompileOptions::MemoryMode::exact) {
     return;
   }
@@ -9985,7 +10105,7 @@ void Lowering::plan_outer_counted_loops() {
   if (!outer_counted_.empty()) { plan_memory_aliases(); }
 }
 
-llvm::Value *Lowering::complete_counted_ready(const Values &values) {
+llvm::Value *Lowering::complete_counted_ready(const Values &values, bool bounded) {
   auto *empty = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
                                    builder_.CreateIsNull(load(8, loop_counter_depth_slot)));
   for (const auto slot : {delayed_target_slot, loop_refill_slot, return_loop_tail_slot}) {
@@ -9996,7 +10116,8 @@ llvm::Value *Lowering::complete_counted_ready(const Values &values) {
   }
   auto *clean = builder_.CreateAnd(builder_.CreateIsNull(values[dag_history_value]),
                                    builder_.CreateNot(pending_mode_write(values)));
-  auto *admitted = builder_.CreateAnd(builder_.CreateAnd(empty, clean), memory_admitted_);
+  auto *admitted = builder_.CreateAnd(empty, clean);
+  if (!bounded) { admitted = builder_.CreateAnd(admitted, memory_admitted_); }
   admitted = builder_.CreateAnd(admitted, builder_.CreateIsNull(load(8, cache_follower_slot)));
   admitted =
       builder_.CreateAnd(admitted,
@@ -10054,6 +10175,51 @@ void Lowering::admit_outer_counted(const Values &values,
   builder_.SetInsertPoint(fallback);
 }
 
+OuterMacMemory Lowering::outer_mac_memory(const Values &values,
+                                          const OuterCountedLoop &outer,
+                                          OuterMacAdmission &admission) {
+  const auto &op = instructions_[addresses_.at(outer.body->start)];
+  const auto [data, program] = memory_moves(op).transfers;
+  const auto wide = [&](unsigned index) {
+    return builder_.CreateZExt(values[index_value + index], builder_.getInt64Ty());
+  };
+  auto *radius =
+      builder_.getInt64(static_cast<std::uint16_t>(outer.setup->word >> immediate_count_shift));
+  auto *input = wide(outer.input_index);
+  auto *input_first = builder_.CreateSub(input, radius);
+  auto *coefficients = wide(program.index);
+  auto *coefficient_end = builder_.CreateAdd(coefficients, radius);
+  if (outer.bounded_store == nullptr) {
+    const auto &pm = memory_plan_.at({op.address, MemorySpace::program});
+    const auto &dm = memory_plan_.at({op.address, MemorySpace::data});
+    return {.input = dm.pointers[0],
+            .input_first = builder_.getInt64(0),
+            .coefficients =
+                builder_.CreateGEP(builder_.getInt32Ty(), pm.pointers[0], coefficients)};
+  }
+  const auto move = memory_moves(*outer.bounded_store).transfers[0];
+  auto *output = wide(move.index);
+  const auto samples = mac_window(data, input_first, input, outer.input_step);
+  const auto weights = mac_window(program, coefficients, coefficient_end, 0);
+  const auto results = mac_window(move, output, output, 1);
+  // Trim the grant before either moving operand leaves its bank. The next
+  // grant must prove a new range or resume with exact issue.
+  auto *sample_limit =
+      builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, admission.turns, samples.turns);
+  admission.turns =
+      builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, sample_limit, results.turns);
+  auto *ready = builder_.CreateAnd(builder_.CreateIsNotNull(admission.turns),
+                                   builder_.CreateIsNotNull(weights.turns));
+  ready = builder_.CreateAnd(ready, builder_.CreateICmpNE(weights.storage, results.storage));
+  ready = builder_.CreateAnd(ready, builder_.CreateIsNull(values[length_value + move.index]));
+  // The PM vector is loaded once. PM and DM aliases of the same writable
+  // physical bank must use exact issue so subsequent loads see stores.
+  admission.ready = builder_.CreateAnd(admission.ready, ready);
+  admission.store = {
+      .pointers = {results.pointer}, .stride = sizeof(std::uint32_t), .first = output};
+  return {.input = samples.pointer, .input_first = input_first, .coefficients = weights.pointer};
+}
+
 void Lowering::admit_outer_short_mac(const Values &values,
                                      const Instruction &start,
                                      const OuterCountedLoop &outer) {
@@ -10080,10 +10246,14 @@ void Lowering::admit_outer_short_mac(const Values &values,
   auto *input_turns = builder_.CreateUDiv(span, builder_.getInt64(outer.input_step));
   auto *limits = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, instructions, clocks);
   auto *turns = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, limits, input_turns);
-  auto *admitted = complete_counted_ready(values);
+  auto *admitted = complete_counted_ready(values, outer.bounded_store != nullptr);
   const auto require = [&](llvm::Value *condition) {
     admitted = builder_.CreateAnd(admitted, condition);
   };
+  OuterMacAdmission admission{.turns = turns, .ready = admitted};
+  const auto memory = outer_mac_memory(values, outer, admission);
+  turns = admission.turns;
+  admitted = admission.ready;
   require(builder_.CreateIsNotNull(turns));
   require(builder_.CreateICmpUGE(first, builder_.getInt32(taps - 1)));
   require(builder_.CreateIsNull(values[length_value + outer.input_index]));
@@ -10104,11 +10274,8 @@ void Lowering::admit_outer_short_mac(const Values &values,
   const auto body = node("outer.mac.turn");
   builder_.CreateCondBr(admitted, check, fallback);
   builder_.SetInsertPoint(check);
-  const auto &plan = memory_plan_.at({op.address, MemorySpace::program});
-  auto *coeff_base =
-      builder_.CreateGEP(builder_.getInt32Ty(), plan.pointers[0], wide(coefficients));
   auto *lanes = llvm::FixedVectorType::get(builder_.getInt32Ty(), taps);
-  auto *coefficients_read = builder_.CreateAlignedLoad(lanes, coeff_base, llvm::Align(1));
+  auto *coefficients_read = builder_.CreateAlignedLoad(lanes, memory.coefficients, llvm::Align(1));
   auto *magnitudes =
       builder_.CreateBinaryIntrinsic(llvm::Intrinsic::abs, coefficients_read, builder_.getFalse());
   auto *peak = builder_.CreateIntMaxReduce(magnitudes);
@@ -10131,7 +10298,14 @@ void Lowering::admit_outer_short_mac(const Values &values,
   initial[loop_remaining_value] = turns;
   body.incoming(initial, builder_.GetInsertBlock());
   builder_.CreateCondBr(safe, body.block, fallback);
-  emit_outer_short_mac(body, start, outer, cost, count, extended);
+  if (outer.bounded_store != nullptr) {
+    auto &plan = memory_plan_.at({outer.bounded_store->address, MemorySpace::data});
+    const auto original = std::exchange(plan, admission.store);
+    emit_outer_short_mac(body, start, outer, cost, count, extended, memory);
+    plan = original;
+  } else {
+    emit_outer_short_mac(body, start, outer, cost, count, extended, memory);
+  }
   builder_.SetInsertPoint(fallback);
 }
 
@@ -10140,7 +10314,8 @@ void Lowering::emit_outer_short_mac(const Node &body,
                                     const OuterCountedLoop &outer,
                                     BlockCost cost,
                                     unsigned count,
-                                    llvm::Value *coefficients) {
+                                    llvm::Value *coefficients,
+                                    const OuterMacMemory &memory) {
   builder_.SetInsertPoint(body.block);
   mark_outer_memory_ = true;
   auto values = body.values();
@@ -10157,9 +10332,9 @@ void Lowering::emit_outer_short_mac(const Node &body,
     return builder_.CreateZExt(value, builder_.getInt64Ty());
   };
   const auto taps = count + 1;
-  const auto &plan = memory_plan_.at({op.address, MemorySpace::data});
   auto *first_sample = builder_.CreateSub(wide(input), builder_.getInt64(taps - 1));
-  auto *samples_start = builder_.CreateGEP(builder_.getInt32Ty(), plan.pointers[0], first_sample);
+  auto *offset = builder_.CreateSub(first_sample, memory.input_first);
+  auto *samples_start = builder_.CreateGEP(builder_.getInt32Ty(), memory.input, offset);
   auto *lane_type = llvm::FixedVectorType::get(builder_.getInt32Ty(), taps);
   auto *loaded = builder_.CreateAlignedLoad(lane_type, samples_start, llvm::Align(1));
   auto *samples = builder_.CreateSExt(loaded, coefficients->getType());

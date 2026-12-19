@@ -144,6 +144,7 @@ if(BUILD_TESTING)
         add_test(NAME bench_${kernel}_direct COMMAND sharc_${kernel}_bench --check --direct)
       endif()
     endforeach()
+    add_test(NAME bench_k1_finite_sram COMMAND sharc_k1_bench --check --finite-sram)
     add_test(NAME bench_k6_matched COMMAND sharc_k1_bench --check --matched-k6)
     # Each K3 test prepares two large LLVM images, one per numerical mode.
     set_tests_properties(bench_k3 PROPERTIES TIMEOUT 5400)

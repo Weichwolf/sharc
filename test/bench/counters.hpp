@@ -104,8 +104,6 @@ private:
 class Counters {
 public:
   void start() {}
-
-  Counts stop() { return {}; }
 };
 #endif
 } // namespace bench
