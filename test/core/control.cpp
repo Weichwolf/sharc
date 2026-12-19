@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1436,19 +1437,28 @@ constexpr std::uint32_t reduction_input = 0x10000000;
 constexpr std::uint32_t reduction_coefficient = 0x01000000;
 constexpr std::uint32_t reduction_minimum = 0x80000000;
 
+enum class ReductionCase : std::uint8_t { narrow, initial_overflow, buffered_overflow };
+
 void fill_fractional_reduction_memory(const fixture::Mapping &dm,
                                       const fixture::Mapping &pm,
-                                      bool overflow) {
+                                      ReductionCase scenario) {
   constexpr auto word_bytes = sizeof(std::uint32_t);
   constexpr std::uint32_t half = 0x40000000;
+  using Operands = std::pair<std::uint32_t, std::uint32_t>;
+  constexpr std::array initially_wide{
+      Operands{reduction_minimum, half}, Operands{reduction_minimum, half}, Operands{}, Operands{}};
+  constexpr std::array loaded_wide{Operands{},
+                                   Operands{reduction_minimum, reduction_minimum},
+                                   Operands{reduction_minimum, half},
+                                   Operands{reduction_minimum, half}};
+  const auto &wide = scenario == ReductionCase::initial_overflow ? initially_wide : loaded_wide;
   for (unsigned turn = 0; turn < reduction_turns; ++turn) {
-    auto x = turn % 2 == 0 ? 0U - reduction_input : reduction_input;
-    auto y = reduction_coefficient;
-    if (overflow) {
-      const bool cancels_initial_product = turn < 2;
-      x = cancels_initial_product ? reduction_minimum : 0U;
-      y = cancels_initial_product ? half : 0U;
+    const auto alternate = turn % 2 == 0 ? 0U - reduction_input : reduction_input;
+    Operands operands{alternate, reduction_coefficient};
+    if (scenario != ReductionCase::narrow) {
+      operands = turn < wide.size() ? wide[turn] : Operands{};
     }
+    const auto [x, y] = operands;
     const bool final_load = turn == reduction_turns - 1;
     const auto dm_word = std::size_t{reduction_dm_first + reduction_turns - 1 - turn};
     const auto pm_word = std::size_t{reduction_pm_first + turn};
@@ -1479,7 +1489,7 @@ void check_fractional_tail_shadow(sharc::Core &core,
         "Resuming the expiry snapshot changed guest state or interrupt timing");
 }
 
-void counted_fractional_reduction(bool overflow) {
+void counted_fractional_reduction(ReductionCase scenario) {
   constexpr unsigned raw_shift = 8;
   constexpr unsigned circular_mode = 1U << 24;
   constexpr unsigned interrupt_enable = 1U << 12;
@@ -1506,7 +1516,7 @@ void counted_fractional_reduction(bool overflow) {
   layout.regions.push_back(pm_region);
   const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
   const fixture::Mapping pm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
-  fill_fractional_reduction_memory(dm, pm, overflow);
+  fill_fractional_reduction_memory(dm, pm, scenario);
   pm.protect(0, fixture::word_space_bytes, PROT_READ);
   auto memory = program.memory(dm_id, dm.bytes());
   memory.regions.push_back({.storage_id = pm_id, .bytes = pm.bytes(), .generation = 1});
@@ -1519,12 +1529,16 @@ void counted_fractional_reduction(bool overflow) {
   initial.dag[0][2] = {.index = reduction_dm_first + reduction_turns - 1,
                        .modifier = std::numeric_limits<std::uint32_t>::max()};
   initial.dag[0][10] = {.index = reduction_pm_first, .modifier = 1};
-  initial.pe[0].data[0][0] = std::uint64_t{overflow ? reduction_minimum : reduction_input}
-                             << raw_shift;
-  initial.pe[0].data[0][4] = std::uint64_t{overflow ? reduction_minimum : reduction_coefficient}
-                             << raw_shift;
+  const bool narrow = scenario == ReductionCase::narrow;
   constexpr sharc::Accumulator seed{.middle = 0x20000000};
-  if (!overflow) { initial.pe[0].multiplier[0] = seed; }
+  if (narrow) {
+    initial.pe[0].data[0][0] = std::uint64_t{reduction_input} << raw_shift;
+    initial.pe[0].data[0][4] = std::uint64_t{reduction_coefficient} << raw_shift;
+    initial.pe[0].multiplier[0] = seed;
+  } else if (scenario == ReductionCase::initial_overflow) {
+    initial.pe[0].data[0][0] = std::uint64_t{reduction_minimum} << raw_shift;
+    initial.pe[0].data[0][4] = std::uint64_t{reduction_minimum} << raw_shift;
+  }
   constexpr sharc::Accumulator inactive_accumulator{
       .low = 0x10203040, .middle = 0x50607080, .high = 0xabcd};
   constexpr std::uint64_t inactive_operand = 0xfedcba9876;
@@ -1541,10 +1555,10 @@ void counted_fractional_reduction(bool overflow) {
         "The reduction or wide fallback changed the remaining clocks");
   const auto end = core.state();
   const auto &pe = end.registers.pe[0];
-  // The narrow products cancel. In the wide case two negative half-scale
-  // products cancel the initial +2^63 but retain multiplier sticky overflow.
-  check(pe.multiplier[0] == (overflow ? sharc::Accumulator{} : seed) &&
-            (pe.stky & sticky_overflow) == (overflow ? sticky_overflow : 0) &&
+  // The narrow products cancel. Two negative half-scale products cancel
+  // +2^63 in either wide sequence, leaving multiplier sticky overflow set.
+  check(pe.multiplier[0] == (narrow ? seed : sharc::Accumulator{}) &&
+            (pe.stky & sticky_overflow) == (narrow ? 0 : sticky_overflow) &&
             pe.data[0][0] == (std::uint64_t{reduction_dm_tail} << raw_shift) &&
             pe.data[0][4] == (std::uint64_t{reduction_pm_tail} << raw_shift) &&
             end.registers.pe[1] == initial.pe[1] &&
@@ -1623,8 +1637,9 @@ void additional_sequencer_cases() {
   cache_observes_grouped_parallel_reads(true);
   linear_dag_parallel_loop_grants();
   counted_turn_index_updates();
-  counted_fractional_reduction(false);
-  counted_fractional_reduction(true);
+  counted_fractional_reduction(ReductionCase::narrow);
+  counted_fractional_reduction(ReductionCase::initial_overflow);
+  counted_fractional_reduction(ReductionCase::buffered_overflow);
   counted_terminal_fetch_prefix();
 }
 
@@ -7678,8 +7693,9 @@ int main(int argc, char **argv) {
     } else if (option == "--counted-terminal-prefix") {
       counted_terminal_fetch_prefix();
     } else if (option == "--mac-reduction") {
-      counted_fractional_reduction(false);
-      counted_fractional_reduction(true);
+      counted_fractional_reduction(ReductionCase::narrow);
+      counted_fractional_reduction(ReductionCase::initial_overflow);
+      counted_fractional_reduction(ReductionCase::buffered_overflow);
     } else if (option == "--program-cache-grant") {
       cache_observes_grouped_parallel_reads();
       cache_observes_grouped_parallel_reads(true);
