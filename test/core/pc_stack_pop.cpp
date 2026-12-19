@@ -14,6 +14,8 @@ using fixture::check;
 using fixture::completed;
 constexpr std::uint64_t pop = 0x170400000000;
 constexpr std::uint64_t pop_and_flush = 0x170600000000;
+constexpr std::uint64_t pop_pc_and_status = 0x171400000000;
+constexpr std::uint64_t pop_pc_status_flush = 0x171600000000;
 constexpr std::uint64_t nop = 0;
 constexpr std::uint64_t read_pcstk = 0x767e00000000; // R0 = PCSTK.
 constexpr std::uint32_t internal = 0x88000;
@@ -24,6 +26,7 @@ constexpr std::uint32_t pc_empty = 1U << 22;
 constexpr std::uint32_t pc_full = 1U << 21;
 constexpr std::uint32_t call_tag = 1U << 24;
 constexpr std::uint32_t untouched_sticky = 1U << 12;
+constexpr std::uint32_t status_empty = 1U << 24;
 constexpr std::uint32_t sticky_mask = pc_empty | pc_full | untouched_sticky;
 constexpr std::uint8_t full = sharc::Registers::pc_stack_capacity;
 constexpr sharc::InterruptRequest irq{.source = 4, .vector = 0x8c010};
@@ -40,7 +43,23 @@ constexpr Entry classic{.pc = internal, .set = sharc::InstructionSet::isa, .widt
 constexpr Entry visa{.pc = external_visa, .set = sharc::InstructionSet::visa, .width = 3};
 
 fixture::Program program() {
-  constexpr std::array words{pop, read_pcstk, pop, nop, pm_load, pop_and_flush, nop, nop, pm_load};
+  constexpr std::array words{pop,
+                             read_pcstk,
+                             pop,
+                             nop,
+                             pm_load,
+                             pop_and_flush,
+                             nop,
+                             nop,
+                             pm_load,
+                             pop_pc_and_status,
+                             read_pcstk,
+                             nop,
+                             pm_load,
+                             pop_pc_status_flush,
+                             nop,
+                             nop,
+                             nop};
   fixture::Program result(words, internal);
   result.add_span(irq.vector, std::array{pop, nop});
   sharc::CodeSpan span;
@@ -49,7 +68,13 @@ fixture::Program program() {
   auto &variant = result.code.variants.front();
   variant.interrupt_vectors = {irq};
   variant.entries.insert(variant.entries.end(),
-                         {internal + 4, external_visa, external_visa + (4 * visa.width)});
+                         {internal + 4,
+                          internal + 9,
+                          internal + 12,
+                          external_visa,
+                          external_visa + (4 * visa.width),
+                          external_visa + (9 * visa.width),
+                          external_visa + (12 * visa.width)});
   variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
                                     .first = cache_cell,
                                     .count = 1,
@@ -136,6 +161,62 @@ void empty_pop(sharc::Core &core, Entry entry) {
         "An empty pop changed architectural state or issued its combined flush");
 }
 
+void paired_stack_pop(sharc::Core &core, Entry entry, bool flush) {
+  const auto first = entry.pc + ((flush ? 12U : 9U) * entry.width);
+  static_cast<void>(initialize(core, {.pc = first, .set = entry.set, .width = entry.width}, 1));
+  auto registers = core.registers();
+  registers.status_depth = 1;
+  constexpr sharc::StatusFrame saved{.astat_x = 4, .astat_y = 8};
+  registers.status_stack[0] = saved;
+  registers.pe[0].astat = 1;
+  registers.pe[1].astat = 2;
+  core.set_registers(registers);
+  if (flush) {
+    check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+          "The combined pop fixture did not fill the cache");
+  }
+  const auto before = core.registers();
+  const auto snapshot = core.save();
+  const auto qualify = [&] {
+    check(completed(core.run(1), 1, 1), "Both stack pops must retire in one issue clock");
+    const auto result = core.registers();
+    check(result.pc_stack_pointer == 0 && result.pc_stack == before.pc_stack &&
+              result.status_depth == 0 && result.status_stack == before.status_stack &&
+              result.pe[0].astat == saved.astat_x && result.pe[1].astat == saved.astat_y &&
+              result.pe[0].stky == (untouched_sticky | pc_empty | status_empty) &&
+              core.instruction_cache().invalidation_pending == flush,
+          "Both stack pops must publish together and preserve the cells");
+    const auto follower = first + ((flush ? 2U : 1U) * entry.width);
+    check(completed(core.run(1), 1, 2) && core.registers().pc == follower + entry.width &&
+              core.instruction_cache().known_empty,
+          "The POP STS Decode hold or the combined cache effect was lost");
+    check(completed(core.run(1), 1, 1), "The Decode hold persisted beyond the first follower");
+  };
+  qualify();
+  const auto final = core.state();
+  core.restore(snapshot);
+  check(completed(core.run(3), 3, 4) && core.state() == final &&
+            core.instruction_cache().known_empty,
+        "Grouped replay changed the combined stack operation");
+}
+
+void missing_stack_for_combined_pop(sharc::Core &core, Entry entry, bool missing_pc) {
+  entry.pc += 12 * entry.width;
+  auto registers = initialize(core, entry, missing_pc ? 0 : 1);
+  registers.status_depth = missing_pc ? 1 : 0;
+  core.set_registers(registers);
+  check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+        "The combined rejection fixture did not reach the stack operation");
+  const auto before = core.registers();
+  const auto progress = core.state().progress;
+  const auto denied = core.run(1);
+  check(denied.has_fault && denied.progress == sharc::Progress{} &&
+            denied.fault.address == entry.pc + entry.width &&
+            denied.fault.instruction == pop_pc_status_flush && before == core.registers() &&
+            progress == core.state().progress && !core.instruction_cache().invalidation_pending,
+        "A missing stack must refuse the entire packet before any pop or flush");
+}
+
 void interrupt_pop(sharc::Core &core) {
   auto registers = initialize(core, classic, 0);
   registers.mode1 |= enable_interrupts;
@@ -173,6 +254,10 @@ int main(int argc, char **argv) {
         plain_pop(core, entry, full);
         pop_flush(core, entry);
         empty_pop(core, entry);
+        paired_stack_pop(core, entry, false);
+        paired_stack_pop(core, entry, true);
+        missing_stack_for_combined_pop(core, entry, false);
+        missing_stack_for_combined_pop(core, entry, true);
       }
       interrupt_pop(core);
     }

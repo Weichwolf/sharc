@@ -422,6 +422,11 @@ operations together. Installed tests check an immediately following PCSTK
 read, full and empty status, internal and external cache effect clocks,
 and exact replay. An empty stack or an owned interrupt continuation
 refuses the explicit pop before changing either operation's state.
+Classic and full-width VISA Type 20a also combine POP PCSTK with POP STS,
+with or without FLUSH CACHE. Both stack pointers retire together and the
+stored cells persist. The installed fixtures check both restored ASTAT lanes,
+the POP STS Decode hold, cache settlement and grouped replay. An empty
+stack refuses the packet before either pointer moves or the cache flushes.
 
 Classic and full-width VISA Type 20a FLUSH CACHE invalidate the tracked cache
 after one processor clock from internal RAM or two from external memory. The
