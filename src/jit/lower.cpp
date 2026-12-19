@@ -1183,11 +1183,14 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   const auto &compute = instruction.compute;
   constexpr std::array pipeline_shifts{
       shift::logical, shift::arithmetic, shift::rotate, shift::logical_or, shift::arithmetic_or};
-  const bool pipeline_compute = compute.kind == ComputeKind::none ||
-                                (compute.kind == ComputeKind::alu &&
-                                 std::ranges::contains(fixed_operations, compute.opcode)) ||
-                                (compute.kind == ComputeKind::shifter &&
-                                 std::ranges::contains(pipeline_shifts, compute.opcode));
+  const auto floating = static_cast<FloatingOp>(compute.opcode);
+  const bool pipeline_compute =
+      compute.kind == ComputeKind::none ||
+      (compute.kind == ComputeKind::alu &&
+       (std::ranges::contains(fixed_operations, compute.opcode) || floating == FloatingOp::add ||
+        floating == FloatingOp::subtract)) ||
+      (compute.kind == ComputeKind::shifter &&
+       std::ranges::contains(pipeline_shifts, compute.opcode));
   const bool pipeline_read = pipeline_address_register(move.source) &&
                              instruction.instruction_set == InstructionSet::isa &&
                              data_register(move.destination) && !move.swap && pipeline_compute;

@@ -1348,6 +1348,10 @@ tests check directional counts, signed fill, rotate wrap and transfer
 priority on the aliased destination. The OR cases preserve the old
 combined destination and derive SZ from the combined result. Both
 numerical modes check exact retirement and snapshot replay.
+Classic Type 5a also pairs these register reads with floating FADD and FSUB.
+Installed SISD and SIMD cases compare the old input, ALU type and sign
+flags, the aliased move result, both predicates and exact saved-state replay
+in Strict and FastFP32.
 Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and
