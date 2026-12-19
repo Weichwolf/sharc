@@ -1360,6 +1360,9 @@ Classic Type 5a also pairs these register reads with floating FADD and FSUB.
 Installed SISD and SIMD cases compare the old input, ALU type and sign
 flags, the aliased move result, both predicates and exact saved-state replay
 in Strict and FastFP32.
+Floating average, absolute sum and absolute difference use the same port
+and predicate rules. Installed tests check each arithmetic result and
+sign in both lanes, including an aliased move and snapshot replay.
 Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and
