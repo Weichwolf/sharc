@@ -4045,15 +4045,15 @@ llvm::Value *Lowering::product(const Values &values, const Compute &compute) {
 }
 
 llvm::Value *Lowering::round_accumulator(llvm::Value *value) {
-  auto *discarded = builder_.CreateTrunc(value, vector_type(32));
   auto *middle = builder_.CreateLShr(value, mr_limb_bits);
   auto *odd = builder_.CreateTrunc(middle, vector_type(1));
-  auto *half = vector(32, 1ULL << (mr_limb_bits - 1));
-  auto *up = builder_.CreateOr(builder_.CreateICmpUGT(discarded, half),
-                               builder_.CreateAnd(builder_.CreateICmpEQ(discarded, half), odd));
-  auto *rounded =
-      builder_.CreateAdd(middle, builder_.CreateZExt(up, vector_type(accumulator_bits)));
-  return builder_.CreateShl(rounded, mr_limb_bits);
+  constexpr auto half_minus_one = (std::uint64_t{1} << (mr_limb_bits - 1)) - 1;
+  // An even retained word rounds up above half. An odd retained word
+  // rounds up at half. Adding the bias puts that carry into the word.
+  auto *bias = builder_.CreateAdd(vector(accumulator_bits, half_minus_one),
+                                  builder_.CreateZExt(odd, vector_type(accumulator_bits)));
+  auto *fraction = vector(accumulator_bits, std::numeric_limits<std::uint32_t>::max());
+  return builder_.CreateAnd(builder_.CreateAdd(value, bias), builder_.CreateNot(fraction));
 }
 
 llvm::Value *Lowering::saturate_accumulator(llvm::Value *value, MultiplierFormat format) {
@@ -4065,8 +4065,11 @@ llvm::Value *Lowering::saturate_accumulator(llvm::Value *value, MultiplierFormat
     return builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, value, upper);
   }
   auto *lower = builder_.CreateSExt(vector(width, sign), vector_type(accumulator_bits));
-  auto *bounded = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::smax, value, lower);
-  return builder_.CreateBinaryIntrinsic(llvm::Intrinsic::smin, bounded, upper);
+  auto *truncated = builder_.CreateTrunc(value, vector_type(width));
+  auto *extended = builder_.CreateSExt(truncated, vector_type(accumulator_bits));
+  auto *in_range = builder_.CreateICmpEQ(value, extended);
+  auto *negative = builder_.CreateICmpSLT(value, vector(accumulator_bits, 0));
+  return builder_.CreateSelect(in_range, value, builder_.CreateSelect(negative, lower, upper));
 }
 
 Arithmetic
