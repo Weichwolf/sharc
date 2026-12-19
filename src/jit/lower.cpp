@@ -2281,6 +2281,12 @@ private:
   void plan_short_body(const LoopShape &shape);
   void plan_overlapping_loop_fetches(const LoopMap &shapes);
   void plan_hardware_grants(const LoopMap &shapes);
+  [[nodiscard]] const LoopShape *complete_long_counted_shape(const Instruction &setup) const;
+  void admit_complete_long_counted(const Values &values, const Instruction &setup);
+  void emit_complete_long_counted(Values values,
+                                  const Instruction &setup,
+                                  const LoopShape &shape,
+                                  unsigned count);
   void admit_hardware_turns(const Values &values, const LoopShape &shape);
   [[nodiscard]] bool groups_program_cache_access(const LoopShape &shape) const;
   [[nodiscard]] bool can_admit_linear_dag(const LoopShape &shape) const;
@@ -8662,6 +8668,117 @@ void Lowering::admit_complete_short_mac(const Values &values, const Instruction 
   builder_.SetInsertPoint(ordinary);
 }
 
+const LoopShape *Lowering::complete_long_counted_shape(const Instruction &setup) const {
+  if (setup.type != counted_loop_type || register_count(setup) || delay_boundary(setup.address) ||
+      loop_address_writes_ || loop_counter_writes_ || loop_shapes_.size() != 1 ||
+      !variant_.layout.ordinary_regions || runtime_io_ ||
+      memory_mode_ != CompileOptions::MemoryMode::exact ||
+      std::ranges::contains(variant_.owner_boundaries, setup.address)) {
+    return nullptr;
+  }
+  const auto body = hardware_grants_.find(next_pc(setup));
+  if (body == hardware_grants_.end()) { return nullptr; }
+  const auto &shape = body->second;
+  const auto count =
+      static_cast<unsigned>(static_cast<std::uint16_t>(setup.word >> immediate_count_shift));
+  constexpr unsigned maximum_unrolled_words = 128;
+  if (!shape.counted() || shape.short_body() || count == 0 ||
+      count > maximum_unrolled_words / shape.length || shape.fetch_sample ||
+      shifted_fetches_.contains(shape.end) || shape.has_reentry || shape.has_tail_abort ||
+      lce_endpoints_.contains(shape.end)) {
+    return nullptr;
+  }
+  const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  const bool ordinary_body = std::ranges::all_of(words, [](const Instruction &op) {
+    if (op.type == conditional_compute_type) {
+      return branch_condition(op) == true_condition &&
+             (op.compute.kind == ComputeKind::none || op.compute.kind == ComputeKind::mr_transfer ||
+              fixed_multiplier(op.compute) ||
+              (op.compute.kind == ComputeKind::alu && !floating_compute(op.compute)));
+    }
+    if (op.type == nop_type || counted_turn_index_update(op)) { return true; }
+    return (single_memory_transfer(op) || op.type == parallel_memory_type) &&
+           op.compute.kind == ComputeKind::none &&
+           std::ranges::all_of(memory_moves(op), [](const MemoryMove &move) {
+             return move.reg < 16 && !move.force_long &&
+                    (!move.write || move.space != MemorySpace::program);
+           });
+  });
+  return ordinary_body && can_admit_monotone_dag(shape) ? &shape : nullptr;
+}
+
+void Lowering::emit_complete_long_counted(Values values,
+                                          const Instruction &setup,
+                                          const LoopShape &shape,
+                                          unsigned count) {
+  const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  instruction(values, setup, false, builder_.getInt64(0));
+  const auto frame = active_loop(values, shape);
+  bool reads_program = false;
+  for (unsigned turn = 0; turn < count; ++turn) {
+    for (const auto &word : words) {
+      builder_.SetCurrentDebugLocation(llvm::DILocation::get(
+          module_.getContext(), word.address + 1, 0, function_->getSubprogram()));
+      instruction(values,
+                  word,
+                  false,
+                  builder_.getInt64(0),
+                  {.cache_admitted = true, .linear_dag = turn + 1 < count});
+      reads_program |= program_data_access(word);
+      if (turn + 1 == count && word.address == shape.fetch_pc()) {
+        builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_counter_slot, frame.index));
+        loop_pop(values, frame);
+      }
+    }
+  }
+  if (reads_program) { observe_program_cache_access(); }
+  auto *retired = builder_.getInt64(1 + (count * shape.length));
+  credit(values, retired, retired, false);
+  readmit(values, (shape.end + 1) & maximum_pc);
+}
+
+void Lowering::admit_complete_long_counted(const Values &values, const Instruction &setup) {
+  const auto *shape = complete_long_counted_shape(setup);
+  if (shape == nullptr) { return; }
+  const auto count =
+      static_cast<unsigned>(static_cast<std::uint16_t>(setup.word >> immediate_count_shift));
+  auto *cost = builder_.getInt64(1 + (count * shape->length));
+  auto *budget =
+      builder_.CreateAnd(builder_.CreateICmpUGE(values[instruction_remaining_value], cost),
+                         builder_.CreateICmpUGE(values[cycle_remaining_value], cost));
+  auto *empty = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
+                                   builder_.CreateIsNull(load(8, loop_counter_depth_slot)));
+  for (const auto slot : {delayed_target_slot, loop_refill_slot, return_loop_tail_slot}) {
+    empty = builder_.CreateAnd(empty, builder_.CreateIsNull(load(64, slot)));
+  }
+  for (const auto word : {short_remaining, short_parent_remaining, short_addresses}) {
+    empty = builder_.CreateAnd(empty, builder_.CreateIsNull(short_word(word)));
+  }
+  auto *clean = builder_.CreateAnd(builder_.CreateIsNull(values[dag_history_value]),
+                                   builder_.CreateNot(pending_mode_write(values)));
+  auto *admitted = builder_.CreateAnd(builder_.CreateAnd(empty, clean),
+                                      builder_.CreateAnd(budget, memory_admitted_));
+  admitted =
+      builder_.CreateAnd(admitted,
+                         builder_.CreateICmpULT(values[pc_stack_depth_value],
+                                                builder_.getInt32(Registers::pc_stack_capacity)));
+  auto &context = module_.getContext();
+  auto *body = llvm::BasicBlock::Create(context, "hardware.loop.complete", function_);
+  auto *fallback = llvm::BasicBlock::Create(context, "hardware.loop.complete.exact", function_);
+  auto *trajectory = llvm::BasicBlock::Create(context, "hardware.loop.complete.dag", function_);
+  if (owner_events_possible()) {
+    admitted = builder_.CreateAnd(admitted, builder_.CreateNot(owner_stop_pending()));
+  }
+  admitted = builder_.CreateAnd(admitted, builder_.CreateIsNull(load(8, cache_follower_slot)));
+  builder_.CreateCondBr(admitted, trajectory, fallback);
+  builder_.SetInsertPoint(trajectory);
+  auto *linear = monotone_dag_turns(values, *shape, builder_.getInt64(count - 1));
+  builder_.CreateCondBr(linear, body, fallback);
+  builder_.SetInsertPoint(body);
+  emit_complete_long_counted(values, setup, *shape, count);
+  builder_.SetInsertPoint(fallback);
+}
+
 void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape) {
   const auto frame = active_loop(values, shape);
   auto *length = builder_.getInt64(shape.length);
@@ -9023,7 +9140,8 @@ void Lowering::finish(Values values, std::uint32_t next, bool partial) {
   const auto target = addresses_.find(next);
   if (target != addresses_.end()) {
     const auto i = target->second;
-    if (hardware_grants_.contains(next) || complete_short_mac_shape(instructions_[i]) != nullptr) {
+    if (hardware_grants_.contains(next) || complete_short_mac_shape(instructions_[i]) != nullptr ||
+        complete_long_counted_shape(instructions_[i]) != nullptr) {
       jump(admission_[i], values);
     } else if (sequencer_boundary(next)) {
       jump(partial_[i], values);
@@ -9433,6 +9551,7 @@ void Lowering::emit_instruction(std::size_t i,
   }
   finish_loop_return(values, op);
   admit_complete_short_mac(values, op);
+  admit_complete_long_counted(values, op);
   if (const auto hardware = hardware_grants_.find(op.address); hardware != hardware_grants_.end()) {
     const auto source = builder_.getCurrentDebugLocation();
     admit_hardware_turns(values, hardware->second);

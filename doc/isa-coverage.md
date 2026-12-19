@@ -1130,6 +1130,15 @@ nonnegative step and the full trajectory fits each circular buffer. The
 terminal fixture compares whole and split execution with scalar issue for
 in-range trajectories and circular wrapping.
 
+An isolated literal DO with an eligible long counted body can issue its
+setup and complete body in one grant under both run limits. The preceding
+turns use proven in-range DAG additions. The terminal turn keeps circular
+updates, expires the counter and pops the frame at Fetch1. The grant
+checks the program-cache follower before the first read and publishes
+possible cache fill once. The fixture checks a final wrap and an earlier
+wrap, final PM data and cache state, and IRQ eligibility against split
+execution.
+
 An eligible noncompact one-word counted loop can issue its buffered tail
 within a single grant. The first packet still expires the count and sets the
 interrupt shadow. The final continuation preserves all admitted words and
