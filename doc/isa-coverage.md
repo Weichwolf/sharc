@@ -1125,6 +1125,10 @@ An eligible long counted loop can issue the fixed-cost prefix of its terminal
 pass within the remaining instruction and cycle budgets. The exact sequencer
 handles the Fetch1 count sample, frame pop and remaining words. The fixture
 checks full snapshots immediately before and after Fetch1 against scalar issue.
+Long counted grants can use direct DAG additions when every update has a
+nonnegative step and the full trajectory fits each circular buffer. The
+terminal fixture compares whole and split execution with scalar issue for
+in-range trajectories and circular wrapping.
 
 An eligible noncompact one-word counted loop can issue its buffered tail
 within a single grant. The first packet still expires the count and sets the

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -2131,7 +2132,7 @@ private:
                      HardwareTurnPlan plan);
   void
   parallel_memory_instruction(Values &values, const Instruction &op, bool partial, bool linear_dag);
-  void modify_instruction(Values &values, const Instruction &op);
+  void modify_instruction(Values &values, const Instruction &op, bool linear);
   void dag_modify(
       Values &values, IndexModify modify, llvm::Value *delta, bool circular, llvm::Value *selected);
   void dag_overflow(Values &values, unsigned index, llvm::Value *overflow);
@@ -2283,6 +2284,8 @@ private:
   void admit_hardware_turns(const Values &values, const LoopShape &shape);
   [[nodiscard]] bool groups_program_cache_access(const LoopShape &shape) const;
   [[nodiscard]] bool can_admit_linear_dag(const LoopShape &shape) const;
+  [[nodiscard]] bool can_admit_monotone_dag(const LoopShape &shape) const;
+  llvm::Value *monotone_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
   llvm::Value *linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
   [[nodiscard]] bool can_admit_narrow_mac(const LoopShape &shape) const;
   llvm::Value *narrow_mac_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
@@ -4420,7 +4423,7 @@ void Lowering::instruction(Values &values,
     return;
   }
   if (modifies_index(op)) {
-    modify_instruction(values, op);
+    modify_instruction(values, op, plan.linear_dag);
     return;
   }
   const auto before = values;
@@ -4452,13 +4455,13 @@ void Lowering::memory_failure(const Values &values,
   exit(values, builder_.getInt32(op.address), reason);
 }
 
-void Lowering::modify_instruction(Values &values, const Instruction &op) {
+void Lowering::modify_instruction(Values &values, const Instruction &op, bool linear) {
   const auto modify = index_modify(op);
   if (op.type == index_modify_type) {
     dag_modify(values,
                modify,
                builder_.getInt32(static_cast<std::uint32_t>(op.word)),
-               true,
+               !linear,
                builder_.getTrue());
     return;
   }
@@ -8332,6 +8335,80 @@ Lowering::linear_dag_turns(const Values &values, const LoopShape &shape, llvm::V
   return linear;
 }
 
+bool Lowering::can_admit_monotone_dag(const LoopShape &shape) const {
+  if (!shape.counted() || shape.short_body() || runtime_io_ || !variant_.layout.ordinary_regions ||
+      (context_ & circular_mode) == 0 || memory_mode_ != CompileOptions::MemoryMode::exact) {
+    return false;
+  }
+  const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  bool moves_index = false;
+  for (const auto &op : words) {
+    if (modifies_index(op)) {
+      const auto delta = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(op.word));
+      if (!counted_turn_index_update(op) || delta < 0) { return false; }
+      moves_index = true;
+    }
+    for (const auto &move : memory_moves(op)) {
+      if (move.addressing != MemoryAddressing::postmodified) { continue; }
+      if (op.type != parallel_memory_type || (move.index & 7) == 7 ||
+          (context_ & reverse_mode(move.index)) != 0) {
+        return false;
+      }
+      moves_index = true;
+    }
+  }
+  return moves_index;
+}
+
+llvm::Value *
+Lowering::monotone_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns) {
+  std::array<llvm::Value *, 16> distances{};
+  llvm::Value *monotone = builder_.getTrue();
+  const auto add = [&](unsigned index, llvm::Value *raw) {
+    auto *delta = builder_.CreateZExt(raw, builder_.getInt64Ty());
+    monotone = builder_.CreateAnd(monotone, builder_.CreateICmpSGE(raw, builder_.getInt32(0)));
+    auto *&distance = distances[index];
+    distance = distance == nullptr ? delta : builder_.CreateAdd(distance, delta);
+  };
+  const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  for (const auto &op : words) {
+    if (op.type == index_modify_type) {
+      add(index_modify(op).source, builder_.getInt32(static_cast<std::uint32_t>(op.word)));
+    }
+    for (const auto &move : memory_moves(op)) {
+      if (move.addressing == MemoryAddressing::postmodified) {
+        add(move.index,
+            move.modifier ? values[modifier_value + *move.modifier]
+                          : builder_.getInt32(move.address_operand));
+      }
+    }
+  }
+  const auto wide = [&](llvm::Value *raw) {
+    return builder_.CreateZExt(raw, builder_.getInt64Ty());
+  };
+  auto *last_word = builder_.getInt64(std::numeric_limits<std::uint32_t>::max());
+  for (std::size_t index = 0; index < distances.size(); ++index) {
+    auto *distance = distances[index];
+    if (distance == nullptr) { continue; }
+    auto *initial = wide(values[index_value + index]);
+    auto *base = wide(values[base_value + index]);
+    auto *length = wide(values[length_value + index]);
+    auto *count_fits = builder_.CreateICmpULE(distance, last_word);
+    auto *final = builder_.CreateAdd(initial, builder_.CreateMul(turns, distance));
+    // Nonnegative steps make every intermediate index lie between the
+    // first and last. A verified 32-bit per-turn delta and counted grant
+    // make their product plus the initial word fit before address checking.
+    auto *bounded = builder_.CreateAnd(
+        builder_.CreateICmpULT(builder_.CreateSub(initial, base), length),
+        builder_.CreateAnd(builder_.CreateICmpULE(final, last_word),
+                           builder_.CreateICmpULT(builder_.CreateSub(final, base), length)));
+    monotone = builder_.CreateAnd(
+        monotone,
+        builder_.CreateOr(builder_.CreateIsNull(length), builder_.CreateAnd(count_fits, bounded)));
+  }
+  return monotone;
+}
+
 bool Lowering::can_admit_narrow_mac(const LoopShape &shape) const {
   if ((context_ & (simd_mode | broadcast1_mode | broadcast9_mode)) != 0) { return false; }
   const auto &op = instructions_[addresses_.at(shape.start)];
@@ -8665,6 +8742,17 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
     }
     emit_hardware_turns(
         linear_body, frame, count, shape, {.cache_admitted = true, .linear_dag = true});
+  } else if (can_admit_monotone_dag(shape)) {
+    auto *select =
+        llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.monotone", function_);
+    builder_.CreateCondBr(admitted, select, fallback);
+    builder_.SetInsertPoint(select);
+    auto *linear = monotone_dag_turns(values, shape, turns);
+    const auto linear_body = node("hardware.loop.linear");
+    linear_body.incoming(initial, builder_.GetInsertBlock());
+    body.incoming(initial, builder_.GetInsertBlock());
+    builder_.CreateCondBr(linear, linear_body.block, body.block);
+    emit_hardware_turns(linear_body, frame, count, shape, {.linear_dag = true});
   } else {
     body.incoming(initial, builder_.GetInsertBlock());
     builder_.CreateCondBr(admitted, body.block, fallback);
