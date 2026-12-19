@@ -1573,6 +1573,10 @@ void counted_fractional_reduction(ReductionCase scenario) {
     }
   }
   check(core.state() == end, "MAC reduction differs from the exact scalar exit");
+  core.restore(before);
+  check(fixture::completed(core.run(total), total, total + 1) && core.state() == end &&
+            core.interrupt_ready(irq),
+        "A complete MAC grant changed the original startup, final state or IRQ eligibility");
   check_fractional_tail_shadow(core, before, irq);
 }
 
