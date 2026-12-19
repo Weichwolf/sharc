@@ -1663,6 +1663,7 @@ struct OuterCountedLoop {
   const Instruction *setup{};
   const Instruction *backedge{};
   const LoopShape *body{};
+  bool program_invariant{};
 };
 
 struct CountedDagRing {
@@ -1677,16 +1678,28 @@ struct CountedDagUpdates {
   std::array<const Instruction *, 16> last_updates{};
 };
 
+using MemoryRead = std::array<llvm::Value *, 3>;
+
+void restore_counted_ring(Values &values,
+                          const Values &initial,
+                          const CountedDagRing &ring,
+                          const Instruction &op) {
+  for (std::size_t index = 0; index < ring.last_updates.size(); ++index) {
+    if (ring.last_updates[index] == &op) {
+      values[index_value + index] = initial[index_value + index];
+    }
+  }
+}
+
 struct HardwareTurnPlan {
   bool cache_admitted{};
   bool linear_dag{};
+  const MemoryRead *program_read{};
 };
 
 struct MemoryWord {
   llvm::Value *address{}, *host{}, *view{}, *code_event{};
 };
-
-using MemoryRead = std::array<llvm::Value *, 3>;
 
 llvm::Value *resolved_phi(llvm::PHINode *phi) {
   auto *value = phi->getNumIncomingValues() == 0 ? llvm::PoisonValue::get(phi->getType())
@@ -2114,6 +2127,12 @@ private:
   Arithmetic multiplier_result(const Values &values, llvm::Value *value, MultiplierFormat format);
   llvm::Value *product(const Values &values, const Compute &compute);
   llvm::Value *round_accumulator(llvm::Value *value);
+  llvm::Value *q31_word(llvm::Value *value);
+  llvm::Value *q31_accumulator(llvm::Value *value);
+  llvm::Value *round_q31(llvm::Value *value);
+  Arithmetic q31_result(const Values &values, llvm::Value *sum, bool saturated);
+  Arithmetic multiplier_q31(
+      Values &values, const Compute &compute, llvm::Value *selected, unsigned bank, bool saturated);
   llvm::Value *saturate_accumulator(llvm::Value *value, MultiplierFormat format);
   void load_accumulators(Values &values);
   void spill_accumulator(unsigned bank, llvm::Value *value);
@@ -2142,14 +2161,20 @@ private:
                    bool partial,
                    llvm::Value *stall,
                    HardwareTurnPlan plan = {});
-  void memory_instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  void memory_instruction(Values &values,
+                          const Instruction &op,
+                          bool partial,
+                          llvm::Value *stall,
+                          const MemoryRead *program_read);
   void data_transfer(Values &values,
                      const Instruction &op,
                      bool partial,
                      llvm::Value *stall,
                      HardwareTurnPlan plan);
-  void
-  parallel_memory_instruction(Values &values, const Instruction &op, bool partial, bool linear_dag);
+  void parallel_memory_instruction(Values &values,
+                                   const Instruction &op,
+                                   bool partial,
+                                   HardwareTurnPlan plan);
   void modify_instruction(Values &values, const Instruction &op, bool linear);
   void dag_modify(
       Values &values, IndexModify modify, llvm::Value *delta, bool circular, llvm::Value *selected);
@@ -2635,6 +2660,13 @@ private:
   [[nodiscard]] std::vector<bool> dead_alu_status() const;
   void plan_loops();
   void plan_outer_counted_loops();
+  [[nodiscard]] bool immutable_outer_program() const;
+  [[nodiscard]] bool outer_q31_chains(const OuterCountedLoop &outer) const;
+  llvm::Value *outer_q31_range(std::span<const MemoryRead> reads, unsigned words);
+  std::vector<MemoryRead> preread_outer_program(Values values,
+                                                const LoopShape &shape,
+                                                const CountedDagRing &ring,
+                                                unsigned count);
   [[nodiscard]] std::optional<OuterCountedLoop> outer_counted_loop(std::size_t first,
                                                                    std::size_t last) const;
   [[nodiscard]] bool outer_counted_packet(const Instruction &op) const;
@@ -2646,13 +2678,16 @@ private:
                           const Instruction &start,
                           const OuterCountedLoop &outer,
                           const CountedDagRing &ring,
-                          BlockCost cost);
+                          BlockCost cost,
+                          std::span<const MemoryRead> program_reads,
+                          bool narrow_q31);
   bool issue_complete_long_counted(Values &values,
                                    const Instruction &setup,
                                    const LoopShape &shape,
                                    unsigned count,
                                    const CountedDagRing *ring,
-                                   bool issue_stack = true);
+                                   bool issue_stack = true,
+                                   std::span<const MemoryRead> program_reads = {});
   void complete_loop(Values values, const Instruction &op);
   std::vector<std::optional<BlockCost>> unit_costs() const;
 
@@ -2668,6 +2703,7 @@ private:
   bool deferred_loops_{};
   bool tracks_mode_writes_{};
   bool tracks_timer_enable_{};
+  bool narrow_q31_{};
   std::array<bool, 2> code_alias_buses_{};
   std::array<llvm::MDNode *, 2> memory_alias_scopes_{};
   bool mark_outer_memory_{};
@@ -4119,6 +4155,73 @@ llvm::Value *Lowering::product(const Values &values, const Compute &compute) {
   return wide;
 }
 
+llvm::Value *Lowering::q31_word(llvm::Value *value) {
+  // Signed fractional products and the admitted MR1 seeds have zero bit 0.
+  // Remove the implicit doubling used by the architectural accumulator.
+  auto *lane = builder_.CreateExtractElement(value, builder_.getInt32(0));
+  return builder_.CreateTrunc(builder_.CreateAShr(lane, 1), builder_.getInt64Ty());
+}
+
+llvm::Value *Lowering::q31_accumulator(llvm::Value *value) {
+  auto *wide = builder_.getIntNTy(accumulator_bits);
+  auto *lane = builder_.CreateShl(builder_.CreateSExt(value, wide), 1);
+  return pair(lane, llvm::ConstantInt::get(wide, 0), accumulator_bits);
+}
+
+llvm::Value *Lowering::round_q31(llvm::Value *value) {
+  constexpr unsigned fractional_bits = 31;
+  constexpr auto fraction = (std::uint64_t{1} << fractional_bits) - 1;
+  constexpr auto half_minus_one = fraction / 2;
+  auto *middle = builder_.CreateLShr(value, fractional_bits);
+  auto *odd = builder_.CreateAnd(middle, builder_.getInt64(1));
+  auto *adjusted =
+      builder_.CreateAdd(value, builder_.CreateAdd(builder_.getInt64(half_minus_one), odd));
+  return builder_.CreateAnd(adjusted, builder_.getInt64(~fraction));
+}
+
+Arithmetic Lowering::q31_result(const Values &values, llvm::Value *sum, bool saturated) {
+  constexpr unsigned fractional_bits = 31;
+  constexpr auto fraction = (std::uint64_t{1} << fractional_bits) - 1;
+  auto *zero = builder_.getInt64(0);
+  auto *word = builder_.CreateAShr(sum, fractional_bits);
+  auto *tiny =
+      builder_.CreateICmpULT(builder_.CreateAdd(word, builder_.getInt64(1)), builder_.getInt64(2));
+  auto *inexact = builder_.CreateIsNotNull(builder_.CreateAnd(sum, builder_.getInt64(fraction)));
+  const auto select_flag = [&](llvm::Value *condition, std::uint32_t mask) {
+    return builder_.CreateSelect(condition, builder_.getInt32(mask), builder_.getInt32(0));
+  };
+  auto *negative = select_flag(builder_.CreateICmpSLT(sum, zero), multiplier_negative);
+  auto *underflow = select_flag(builder_.CreateAnd(tiny, inexact), multiplier_underflow);
+  auto *flags = builder_.CreateOr(negative, underflow);
+  auto *sticky = values[sticky_value];
+  if (saturated) {
+    const auto signed_word = [&](std::int32_t value) {
+      return builder_.getInt64(static_cast<std::uint64_t>(static_cast<std::int64_t>(value)));
+    };
+    word = builder_.CreateBinaryIntrinsic(
+        llvm::Intrinsic::smax, word, signed_word(std::numeric_limits<std::int32_t>::min()));
+    word = builder_.CreateBinaryIntrinsic(
+        llvm::Intrinsic::smin, word, signed_word(std::numeric_limits<std::int32_t>::max()));
+  } else {
+    // Architectural doubling overflows the signed 64-bit limb exactly
+    // when the two highest bits of the unscaled sum differ.
+    auto *shifted = builder_.CreateShl(sum, 1);
+    auto *outside = builder_.CreateICmpSLT(builder_.CreateXor(sum, shifted), zero);
+    flags = builder_.CreateOr(flags, select_flag(outside, multiplier_overflow));
+    auto *x = builder_.CreateExtractElement(sticky, builder_.getInt32(0));
+    x = builder_.CreateOr(x, select_flag(outside, multiplier_sticky_overflow));
+    sticky = builder_.CreateInsertElement(sticky, x, builder_.getInt32(0));
+  }
+  auto *status = values[status_value];
+  auto *x = builder_.CreateExtractElement(status, builder_.getInt32(0));
+  x = builder_.CreateOr(builder_.CreateAnd(x, builder_.getInt32(~multiplier_flags)), flags);
+  status = builder_.CreateInsertElement(status, x, builder_.getInt32(0));
+  auto *raw = builder_.CreateShl(
+      builder_.CreateZExt(builder_.CreateTrunc(word, builder_.getInt32Ty()), builder_.getInt64Ty()),
+      raw_extension_bits);
+  return {.raw = pair(raw, zero, 64), .status = status, .sticky = sticky};
+}
+
 llvm::Value *Lowering::round_accumulator(llvm::Value *value) {
   auto *middle = builder_.CreateLShr(value, mr_limb_bits);
   auto *odd = builder_.CreateTrunc(middle, vector_type(1));
@@ -4182,6 +4285,31 @@ Lowering::multiplier_result(const Values &values, llvm::Value *value, Multiplier
   return {.raw = raw, .status = status, .sticky = sticky};
 }
 
+Arithmetic Lowering::multiplier_q31(
+    Values &values, const Compute &compute, llvm::Value *selected, unsigned bank, bool saturated) {
+  auto *sum = q31_word(values[accumulator_value + bank]);
+  if (saturated) { return q31_result(values, sum, true); }
+  const auto opcode = compute.opcode;
+  if (opcode < product_opcode) {
+    sum = round_q31(sum);
+  } else {
+    auto *term = q31_word(product(values, compute));
+    if (opcode >= msub_opcode) {
+      sum = builder_.CreateSub(sum, term);
+    } else if (opcode >= mac_opcode) {
+      sum = builder_.CreateAdd(sum, term);
+    } else {
+      sum = term;
+    }
+  }
+  auto result = q31_result(values, sum, false);
+  if ((opcode & destination_mr) != 0) {
+    write_accumulator(values, bank, q31_accumulator(sum), selected);
+    result.raw = nullptr;
+  }
+  return result;
+}
+
 Arithmetic Lowering::multiplier(Values &values, const Compute &compute, llvm::Value *selected) {
   const auto opcode = compute.opcode;
   const auto bank = (opcode & background_mr) != 0 ? 1U : 0U;
@@ -4192,6 +4320,9 @@ Arithmetic Lowering::multiplier(Values &values, const Compute &compute, llvm::Va
   const bool saturated = opcode < clear_mrf_opcode;
   const MultiplierFormat format{
       .fractional = fractional, .signed_result = signed_result, .saturated = saturated};
+  if (narrow_q31_ && fractional && signed_result) {
+    return multiplier_q31(values, compute, selected, bank, saturated);
+  }
   llvm::Value *value = values[accumulator_value + bank];
   if (binary) {
     auto *term = product(values, compute);
@@ -4723,9 +4854,9 @@ void Lowering::data_transfer(Values &values,
                       NativeExit::invalid_cache_follower);
   }
   if (op.type == parallel_memory_type) {
-    parallel_memory_instruction(values, op, partial, plan.linear_dag);
+    parallel_memory_instruction(values, op, partial, plan);
   } else {
-    memory_instruction(values, op, partial, stall);
+    memory_instruction(values, op, partial, stall, plan.program_read);
     values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
   }
   if (program) { observe_program_cache_access(); }
@@ -4734,7 +4865,8 @@ void Lowering::data_transfer(Values &values,
 void Lowering::memory_instruction(Values &values,
                                   const Instruction &op,
                                   bool partial,
-                                  llvm::Value *stall) {
+                                  llvm::Value *stall,
+                                  const MemoryRead *program_read) {
   const auto move = memory_move(op);
   auto *selected = conditional_memory(op) ? compute_condition(values, op) : nullptr;
   const auto operands = memory_operands(values, op, move, partial, selected);
@@ -4754,7 +4886,8 @@ void Lowering::memory_instruction(Values &values,
     }
   }
   guard_owner_io(values, op, operands, partial);
-  const auto read = memory_transfer(values, op, move, operands);
+  const auto read =
+      program_read == nullptr ? memory_transfer(values, op, move, operands) : *program_read;
   const bool mode_load = loads_mode_from_memory(op);
   const bool flag_load = loads_flags_from_memory(op);
   const bool interrupt_load = loads_interrupt_control_from_memory(op);
@@ -4799,7 +4932,7 @@ void Lowering::memory_instruction(Values &values,
 void Lowering::parallel_memory_instruction(Values &values,
                                            const Instruction &op,
                                            bool partial,
-                                           bool linear_dag) {
+                                           HardwareTurnPlan plan) {
   const auto [data, program] = memory_moves(op).transfers;
   const auto data_operands = memory_operands(values, op, data, partial);
   const auto program_operands = memory_operands(values, op, program, partial);
@@ -4807,7 +4940,9 @@ void Lowering::parallel_memory_instruction(Values &values,
   guard_owner_io(values, op, program_operands, partial);
   // A contended memory block completes the DM access before the PM access.
   const auto data_read = memory_transfer(values, op, data, data_operands);
-  const auto program_read = memory_transfer(values, op, program, program_operands);
+  const auto program_read = plan.program_read == nullptr
+                                ? memory_transfer(values, op, program, program_operands)
+                                : *plan.program_read;
   if (op.compute.kind != ComputeKind::none) {
     const auto before = values;
     compute_instruction(values, before, op.compute, compute_condition(before, op));
@@ -4815,8 +4950,8 @@ void Lowering::parallel_memory_instruction(Values &values,
   // Register priority is DAG1, DAG2, then the compute units.
   memory_writeback(values, program, program_operands, program_read);
   memory_writeback(values, data, data_operands, data_read);
-  postmodify_memory(values, data, builder_.getTrue(), linear_dag);
-  postmodify_memory(values, program, builder_.getTrue(), linear_dag);
+  postmodify_memory(values, data, builder_.getTrue(), plan.linear_dag);
+  postmodify_memory(values, program, builder_.getTrue(), plan.linear_dag);
   values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
 }
 
@@ -8746,7 +8881,8 @@ bool Lowering::issue_complete_long_counted(Values &values,
                                            const LoopShape &shape,
                                            unsigned count,
                                            const CountedDagRing *ring,
-                                           bool issue_stack) {
+                                           bool issue_stack,
+                                           std::span<const MemoryRead> program_reads) {
   const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
   const auto initial = values;
   LoopFrame frame{};
@@ -8759,20 +8895,21 @@ bool Lowering::issue_complete_long_counted(Values &values,
     for (const auto &word : words) {
       builder_.SetCurrentDebugLocation(llvm::DILocation::get(
           module_.getContext(), word.address + 1, 0, function_->getSubprogram()));
+      const MemoryRead *program_read = nullptr;
+      if (!program_reads.empty()) {
+        const auto index = (turn * words.size()) + (word.address - shape.start);
+        if (program_reads[index].front() != nullptr) { program_read = &program_reads[index]; }
+      }
       instruction(values,
                   word,
                   false,
                   builder_.getInt64(0),
-                  {.cache_admitted = true, .linear_dag = ring != nullptr || turn + 1 < count});
+                  {.cache_admitted = true,
+                   .linear_dag = ring != nullptr || turn + 1 < count,
+                   .program_read = program_read});
       reads_program |= program_data_access(word);
       if (turn + 1 != count) { continue; }
-      if (ring != nullptr) {
-        for (std::size_t index = 0; index < ring->last_updates.size(); ++index) {
-          if (ring->last_updates[index] == &word) {
-            values[index_value + index] = initial[index_value + index];
-          }
-        }
-      }
+      if (ring != nullptr) { restore_counted_ring(values, initial, *ring, word); }
       if (issue_stack && word.address == shape.fetch_pc()) {
         builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_counter_slot, frame.index));
         loop_pop(values, frame);
@@ -9464,6 +9601,183 @@ void Lowering::plan_loops() {
   }
 }
 
+// Prove each accumulator's source independently for one inner turn.
+// A term carries the instruction that loaded its bounded PM operand.
+class OuterFractionalProof {
+public:
+  bool accepts(const Instruction &op) {
+    switch (op.compute.kind) {
+      case ComputeKind::none: break;
+      case ComputeKind::alu: origins_.fill(nullptr); break;
+      case ComputeKind::mr_transfer:
+        if (!seed(op.compute)) { return false; }
+        break;
+      case ComputeKind::multiplier:
+        if (!multiplier(op.compute)) { return false; }
+        break;
+      default: return false;
+    }
+    for (const auto &move : memory_moves(op)) {
+      if (!move.write) {
+        origins_.at(move.reg) = move.space == MemorySpace::program ? &op : nullptr;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool has_product() const { return has_product_; }
+
+private:
+  struct Chain {
+    bool active{}, clear{};
+    unsigned terms{};
+    const Instruction *first{};
+  };
+
+  bool seed(const Compute &compute) {
+    constexpr unsigned transfer_write = 1U << 16;
+    constexpr unsigned transfer_bank = 4;
+    auto &chain = chains_[unsigned{(compute.opcode & transfer_bank) != 0}];
+    if (!chain.clear || (compute.raw & transfer_write) == 0 ||
+        (compute.opcode & (transfer_bank - 1)) != 1) {
+      return false;
+    }
+    chain.clear = false;
+    return true;
+  }
+
+  bool product(const Compute &compute, Chain &chain) {
+    constexpr auto signed_fraction = fractional_product | product_signed_x | product_signed_y;
+    const auto opcode = compute.opcode;
+    if ((opcode & signed_fraction) != signed_fraction || (opcode & destination_mr) == 0 ||
+        (opcode & 1U) != 0) {
+      return false;
+    }
+    if (opcode < mac_opcode) { chain = {.active = true}; }
+    const auto *left = origins_.at(compute.inputs[0]);
+    const auto *right = origins_.at(compute.inputs[1]);
+    const auto *coefficient = right != nullptr ? right : left;
+    if (!chain.active || coefficient == nullptr || chain.terms >= 2 || chain.first == coefficient) {
+      return false;
+    }
+    if (chain.terms == 0) { chain.first = coefficient; }
+    ++chain.terms;
+    chain.clear = false;
+    has_product_ = true;
+    return true;
+  }
+
+  bool multiplier(const Compute &compute) {
+    const auto opcode = compute.opcode;
+    auto &chain = chains_[unsigned{(opcode & background_mr) != 0}];
+    if (opcode >= product_opcode) { return product(compute, chain); }
+    if ((opcode & ~background_mr) == clear_mrf_opcode) {
+      chain = {.active = true, .clear = true};
+      return true;
+    }
+    if (!chain.active) { return false; }
+    if (opcode < clear_mrf_opcode && (opcode & destination_mr) == 0) {
+      origins_.at(compute.outputs[0]) = nullptr;
+      return true;
+    }
+    if (opcode < round_mr_opcode || (opcode & 1U) == 0) { return false; }
+    // Rounding may consume the remaining headroom. Require a new seed
+    // before accumulating any further products.
+    chain.terms = 2;
+    chain.clear = false;
+    if ((opcode & destination_mr) == 0) { origins_.at(compute.outputs[0]) = nullptr; }
+    return true;
+  }
+
+  std::array<Chain, accumulator_banks> chains_{};
+  std::array<const Instruction *, 16> origins_{};
+  bool has_product_{};
+};
+
+bool Lowering::outer_q31_chains(const OuterCountedLoop &outer) const {
+  if (!outer.program_invariant || !immutable_outer_program() ||
+      std::ranges::any_of(variant_.layout.regions, [](const RegionLayout &region) {
+        return region.space == MemorySpace::program && !is_instruction_view(region.view) &&
+               region.view != MemoryView::normal_word;
+      })) {
+    return false;
+  }
+  OuterFractionalProof proof;
+  const auto &shape = *outer.body;
+  const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  for (const auto &op : words) {
+    if (!proof.accepts(op)) { return false; }
+  }
+  return proof.has_product();
+}
+
+llvm::Value *Lowering::outer_q31_range(std::span<const MemoryRead> reads, unsigned words) {
+  llvm::Value *valid = builder_.getTrue();
+  for (std::size_t start = 0; start < reads.size(); start += words) {
+    llvm::Value *largest = builder_.getInt32(0);
+    llvm::Value *second = builder_.getInt32(0);
+    for (const auto &packet : reads.subspan(start, words)) {
+      if (packet.front() == nullptr) { continue; }
+      auto *word = builder_.CreateTrunc(packet.front(), builder_.getInt32Ty());
+      auto *magnitude =
+          builder_.CreateBinaryIntrinsic(llvm::Intrinsic::abs, word, builder_.getFalse());
+      auto *lower = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, magnitude, largest);
+      second = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umax, second, lower);
+      largest = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umax, largest, magnitude);
+    }
+    auto *total = builder_.CreateAdd(builder_.CreateZExt(largest, builder_.getInt64Ty()),
+                                     builder_.CreateZExt(second, builder_.getInt64Ty()));
+    // The largest signed MR1 seed is 2^62 - 2^31. Two distinct
+    // coefficient terms totaling at most 2^31 add at most 2^62.
+    // The negative rail is inclusive and the positive rail leaves room to round.
+    constexpr auto coefficient_limit = std::uint64_t{1} << (mr_limb_bits - 1);
+    auto *safe = builder_.CreateICmpULE(total, builder_.getInt64(coefficient_limit));
+    valid = builder_.CreateAnd(valid, safe);
+  }
+  return valid;
+}
+
+bool Lowering::immutable_outer_program() const {
+  if ((context_ & simd_mode) != 0) { return false; }
+  const auto &regions = variant_.layout.regions;
+  // The owner can change coefficient words between native calls. Within a
+  // grant, disallow every writable view of the same canonical storage.
+  return std::ranges::none_of(regions, [&](const RegionLayout &pm) {
+    return pm.space == MemorySpace::program &&
+           std::ranges::any_of(regions, [&](const RegionLayout &region) {
+             return region.storage_id == pm.storage_id && region.writable;
+           });
+  });
+}
+
+std::vector<MemoryRead> Lowering::preread_outer_program(Values values,
+                                                        const LoopShape &shape,
+                                                        const CountedDagRing &ring,
+                                                        unsigned count) {
+  const auto initial = values;
+  const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  std::vector<MemoryRead> reads(count * words.size());
+  // Project the verified DAG trajectory while leaving architectural
+  // writeback and cache publication to the counted issue path.
+  for (unsigned turn = 0; turn < count; ++turn) {
+    for (const auto &op : words) {
+      for (const auto &move : memory_moves(op)) {
+        if (move.space == MemorySpace::program) {
+          const auto operands = memory_operands(values, op, move, false);
+          reads[(turn * words.size()) + (op.address - shape.start)] =
+              memory_transfer(values, op, move, operands);
+        }
+        if (move.addressing == MemoryAddressing::postmodified) {
+          postmodify_memory(values, move, builder_.getTrue(), true);
+        }
+      }
+      if (modifies_index(op)) { modify_instruction(values, op, true); }
+      if (turn + 1 == count) { restore_counted_ring(values, initial, ring, op); }
+    }
+  }
+  return reads;
+}
+
 bool Lowering::outer_counted_packet(const Instruction &op) const {
   if (sequencer_boundary(op.address)) { return false; }
   if (counted_turn_index_update(op) || op.type == nop_type) { return true; }
@@ -9501,6 +9815,12 @@ std::optional<OuterCountedLoop> Lowering::outer_counted_loop(std::size_t first,
   if (outer.setup == nullptr) { return std::nullopt; }
   const auto start = addresses_.at(outer.body->start);
   const auto words = std::span(instructions_).subspan(start, outer.body->length);
+  outer.program_invariant = std::ranges::none_of(words, [&](const Instruction &op) {
+    return std::ranges::any_of(memory_moves(op), [&](const MemoryMove &move) {
+      return move.space == MemorySpace::program && move.addressing != MemoryAddressing::absolute &&
+             outside_indices.contains(move.index);
+    });
+  });
   const auto shares_index = [&](const Instruction &op) {
     if (modifies_index(op)) { return outside_indices.contains(index_modify(op).source); }
     return std::ranges::any_of(memory_moves(op), [&](const MemoryMove &move) {
@@ -9581,10 +9901,24 @@ void Lowering::admit_outer_counted(const Values &values,
   auto initial = values;
   initial[loop_grant_value] = turns;
   initial[loop_remaining_value] = turns;
-  const auto body = node("outer.counted.turn");
-  body.incoming(initial, builder_.GetInsertBlock());
-  builder_.CreateCondBr(ring.admitted, body.block, fallback);
-  emit_outer_counted(body, start, outer, ring, cost);
+  const auto wide = node("outer.counted.turn");
+  if (outer_q31_chains(outer)) {
+    auto *preload = llvm::BasicBlock::Create(context, "outer.counted.preread", function_);
+    builder_.CreateCondBr(ring.admitted, preload, fallback);
+    builder_.SetInsertPoint(preload);
+    const auto reads = preread_outer_program(values, *outer.body, ring, count);
+    auto *safe = outer_q31_range(reads, outer.body->length);
+    const auto narrow = node("outer.counted.q31");
+    narrow.incoming(initial, builder_.GetInsertBlock());
+    wide.incoming(initial, builder_.GetInsertBlock());
+    builder_.CreateCondBr(safe, narrow.block, wide.block);
+    emit_outer_counted(narrow, start, outer, ring, cost, reads, true);
+    emit_outer_counted(wide, start, outer, ring, cost, reads, false);
+  } else {
+    wide.incoming(initial, builder_.GetInsertBlock());
+    builder_.CreateCondBr(ring.admitted, wide.block, fallback);
+    emit_outer_counted(wide, start, outer, ring, cost, {}, false);
+  }
   builder_.SetInsertPoint(fallback);
 }
 
@@ -9592,13 +9926,15 @@ void Lowering::emit_outer_counted(const Node &body,
                                   const Instruction &start,
                                   const OuterCountedLoop &outer,
                                   const CountedDagRing &ring,
-                                  BlockCost cost) {
+                                  BlockCost cost,
+                                  std::span<const MemoryRead> program_reads,
+                                  bool narrow_q31) {
   mark_outer_memory_ = true;
   builder_.SetInsertPoint(body.block);
   auto values = body.values();
   const auto begin = addresses_.at(start.address);
   const auto end = addresses_.at(outer.backedge->address);
-  bool program_reads = false;
+  bool reads_program = false;
   for (std::size_t i = begin; i < end; ++i) {
     const auto &word = instructions_[i];
     builder_.SetCurrentDebugLocation(llvm::DILocation::get(
@@ -9606,7 +9942,10 @@ void Lowering::emit_outer_counted(const Node &body,
     if (&word == outer.setup) {
       const auto count =
           static_cast<unsigned>(static_cast<std::uint16_t>(word.word >> immediate_count_shift));
-      program_reads = issue_complete_long_counted(values, word, *outer.body, count, &ring, false);
+      narrow_q31_ = narrow_q31;
+      reads_program = issue_complete_long_counted(
+          values, word, *outer.body, count, &ring, false, program_reads);
+      narrow_q31_ = false;
       i = addresses_.at(outer.body->end);
     } else {
       instruction(values, word, false, builder_.getInt64(0));
@@ -9623,7 +9962,7 @@ void Lowering::emit_outer_counted(const Node &body,
   builder_.CreateCondBr(
       builder_.CreateAnd(taken, builder_.CreateIsNotNull(left)), body.block, account);
   builder_.SetInsertPoint(account);
-  if (program_reads) { observe_program_cache_access(); }
+  if (reads_program) { observe_program_cache_access(); }
   // The outer grant never exposes an intermediate loop frame. Preserve the
   // cells written by the last DO and the latch caused by its PC stack push.
   const auto count =

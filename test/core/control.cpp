@@ -1677,6 +1677,7 @@ fixture::Program outer_counted_program() {
   constexpr std::uint64_t advance = 0x160000000001;
   constexpr std::uint64_t read = 0xa00000000000;
   constexpr std::uint64_t read_pm = 0xb40400000000;
+  constexpr std::uint64_t advance_buses = 0x248cdc800000;
   constexpr std::uint64_t write = 0xa30000000000;
   constexpr std::uint64_t decrement = 0x013e0002a880;
   constexpr std::uint64_t advance_output = 0x160100000001;
@@ -1688,7 +1689,7 @@ fixture::Program outer_counted_program() {
                                                 advance,
                                                 read,
                                                 read_pm,
-                                                0,
+                                                advance_buses,
                                                 0,
                                                 0,
                                                 0,
@@ -1751,7 +1752,11 @@ void outer_counted_ring(bool near_stack_limit) {
   if (near_stack_limit) { initial.pc_stack_pointer = static_cast<std::uint8_t>(almost_full); }
   initial.dag[0][0] = {.index = input, .length = turns, .base = input};
   initial.dag[0][1].index = output;
+  initial.dag[0][2] = {
+      .index = input + turns, .modifier = 1, .length = turns, .base = input + turns};
   initial.dag[0][10].index = coefficient;
+  initial.dag[0][11] = {
+      .index = coefficient + turns, .modifier = 1, .length = turns, .base = coefficient + turns};
   fixture::install(core, image, initial);
   const auto reset = [&] {
     for (unsigned sample = 0; sample < turns; ++sample) {
@@ -1806,9 +1811,209 @@ void outer_counted_ring(bool near_stack_limit) {
   output_matches();
 }
 
+constexpr unsigned fractional_outer_mode = 1U << 24;
+constexpr unsigned fractional_outer_steps = 2 + (outer_fixture_turns * 29);
+constexpr unsigned fractional_outer_clocks =
+    fractional_outer_steps + ((outer_fixture_turns - 1) * 3);
+constexpr std::uint32_t fractional_output = 0xa0000;
+constexpr std::uint32_t fractional_coefficients = 0xd0000;
+
+fixture::Program fractional_outer_program(bool rounded_operand) {
+  constexpr std::array<std::uint64_t, 19> words{
+      fixture::immediate(8, outer_fixture_turns),
+      0x0c000200000c, // DO two complete inner turns
+      0xb60400000000, // R4 = PM(0,I11)
+      0x248c94800000, // R6 = DM(I2,M2), R9 = PM(I10,M10)
+      0xb40500000000, // R5 = PM(0,I10), including after the final wrap
+      0x013e00114000, // MRF = 0
+      0x013e00411100, // MR1F = R1
+      0x013e001bc004, // MRF = MRF + R0 * R4 (SSF)
+      0x013e001bc005, // MRF = MRF + R0 * R5 (SSF)
+      0x013e00119700, // R7 = RND MRF (SF)
+      0x013e00109300, // R3 = SAT MRF (SF)
+      0,
+      0,
+      0,
+      0xa30300000000, // DM(0,I1) = R3
+      0x013e0002a880, // R8 = R8 - 1
+      0x160100000001, // MODIFY(I1,1)
+      0x072000fffff0, // IF NE JUMP to DO
+      0x008000000000, // IDLE
+  };
+  constexpr std::array<std::uint64_t, 7> rounded_chain{
+      0x013e00119400, // R4 = RND MRF (SF), replacing the first PM operand
+      0x013e00116000, // MRB = 0
+      0x013e00415200, // MR1B = R2
+      0x013e001be004, // MRB = MRB + R0 * R4 (SSF)
+      0x013e001be005, // MRB = MRB + R0 * R5 (SSF)
+      0x013e0011b700, // R7 = RND MRB (SF)
+      0x013e0010b300, // R3 = SAT MRB (SF)
+  };
+  auto encoded = words;
+  constexpr unsigned first_mac = 7;
+  if (rounded_operand) { std::ranges::copy(rounded_chain, encoded.begin() + first_mac); }
+  fixture::Program program(encoded);
+  auto &layout = program.code.variants.front().layout;
+  layout.ordinary_regions = true;
+  layout.regions.push_back(fixture::normal_region(0, fixture::word_count, outer_fixture_dm));
+  auto coefficients = fixture::normal_region(0, fixture::word_count, outer_fixture_pm);
+  coefficients.space = sharc::MemorySpace::program;
+  coefficients.writable = false;
+  layout.regions.push_back(coefficients);
+  return program;
+}
+
+struct FractionalOuterCase {
+  std::uint32_t sample{}, seed{}, tap1{}, tap2{};
+  sharc::Accumulator accumulator{};
+  std::uint32_t rounded{}, saturated{}, astat{}, stky{};
+  bool background{};
+};
+
+std::byte *fractional_word(const fixture::Mapping &map, unsigned address) {
+  return map.bytes().data() + (std::size_t{address} * sizeof(std::uint32_t));
+}
+
+void check_fractional_outer(sharc::Core &core,
+                            const FractionalOuterCase &row,
+                            const fixture::Mapping &dm) {
+  constexpr unsigned raw_shift = 8;
+  constexpr unsigned multiplier_status = 0x3c0;
+  constexpr unsigned multiplier_sticky = 1U << 6;
+  const auto &state = core.state();
+  const auto &pe = state.registers.pe[0];
+  check(pe.multiplier[unsigned{row.background}] == row.accumulator &&
+            pe.data[0][7] == (std::uint64_t{row.rounded} << raw_shift) &&
+            (pe.astat & multiplier_status) == row.astat &&
+            (pe.stky & multiplier_sticky) == row.stky,
+        "Fractional accumulator, rounding or multiplier flags differ");
+  for (unsigned sample = 0; sample < outer_fixture_turns; ++sample) {
+    check(fixture::get_word(fractional_word(dm, fractional_output + sample)) == row.saturated,
+          "Saturated output differs");
+  }
+}
+
+void run_fractional_outer(const FractionalOuterCase &row,
+                          const sharc::Memory &memory,
+                          const sharc::NativeImage &image,
+                          const fixture::Mapping &dm,
+                          const fixture::Mapping &pm) {
+  constexpr unsigned raw_shift = 8;
+  fixture::put_word(fractional_word(pm, fractional_coefficients), row.tap2);
+  fixture::put_word(fractional_word(pm, fractional_coefficients + 1), row.tap2);
+  fixture::put_word(fractional_word(pm, fractional_coefficients + 2), row.tap1);
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.mode1 = fractional_outer_mode;
+  initial.pe[0].data[0][0] = std::uint64_t{row.sample} << raw_shift;
+  initial.pe[0].data[0][1] = std::uint64_t{row.seed} << raw_shift;
+  constexpr std::uint32_t maximum_seed = 0x7fffffff;
+  initial.pe[0].data[0][2] = std::uint64_t{maximum_seed} << raw_shift;
+  initial.dag[0][1].index = fractional_output;
+  constexpr auto input = fractional_output - 2;
+  initial.dag[0][2] = {.index = input, .modifier = 1, .length = 2, .base = input};
+  initial.dag[0][10] = {.index = fractional_coefficients,
+                        .modifier = 1,
+                        .length = 2,
+                        .base = fractional_coefficients};
+  initial.dag[0][11].index = fractional_coefficients + 2;
+  constexpr sharc::Accumulator inactive{.low = 0x10203040, .middle = 0x50607080, .high = 0xabcd};
+  initial.pe[1].multiplier[0] = inactive;
+  sharc::Core core(memory);
+  fixture::install(core, image, initial);
+  const auto before = core.save();
+  const auto result = core.run(fractional_outer_steps);
+  check(fixture::completed(result, fractional_outer_steps, fractional_outer_clocks),
+        "Fractional outer grant changed guest progress: " +
+            std::to_string(result.progress.instructions) + " instructions, " +
+            std::to_string(result.progress.base_cycles) + " clocks, " + result.fault.detail);
+  check_fractional_outer(core, row, dm);
+  const auto full = core.state();
+  check(full.registers.pe[1] == initial.pe[1], "The scalar grant modified the inactive PE");
+  core.restore(before);
+  constexpr std::uint32_t guard = 0x92618473;
+  for (unsigned sample = 0; sample < outer_fixture_turns; ++sample) {
+    fixture::put_word(fractional_word(dm, fractional_output + sample), guard);
+  }
+  for (unsigned step = 0; step < fractional_outer_steps; ++step) {
+    const auto issued = core.run(1);
+    check(!issued.has_fault && issued.progress.instructions == 1, "Scalar fractional turn failed");
+  }
+  check(core.state() == full, "Fractional grant differs from single-instruction issue");
+  check_fractional_outer(core, row, dm);
+}
+
+void outer_fractional_range() {
+  constexpr std::uint32_t max = 0x7fffffff;
+  constexpr std::uint32_t min = 0x80000000;
+  constexpr std::uint32_t negative_half = 0xc0000000;
+  constexpr std::uint32_t half = 0x40000000;
+  constexpr std::uint32_t negative = 1U << 6;
+  constexpr std::uint32_t underflow = 1U << 8;
+  constexpr std::uint32_t overflow_latch = 1U << 6;
+  constexpr std::array rows{
+      FractionalOuterCase{.sample = min,
+                          .seed = max,
+                          .tap1 = negative_half,
+                          .tap2 = negative_half,
+                          .accumulator = {.middle = 0xffffffff},
+                          .rounded = 0xffffffff,
+                          .saturated = max,
+                          .stky = overflow_latch},
+      FractionalOuterCase{.sample = min,
+                          .seed = min,
+                          .tap1 = half,
+                          .tap2 = half,
+                          .accumulator = {.high = 0xffff},
+                          .saturated = min,
+                          .astat = negative,
+                          .stky = overflow_latch},
+      FractionalOuterCase{.sample = min,
+                          .seed = max,
+                          .tap1 = negative_half - 1,
+                          .tap2 = negative_half,
+                          .accumulator = {.high = 1},
+                          .saturated = max,
+                          .stky = overflow_latch},
+      FractionalOuterCase{
+          .sample = 1, .tap1 = half, .accumulator = {.low = min}, .astat = underflow},
+      FractionalOuterCase{.sample = 1,
+                          .seed = 1,
+                          .tap1 = half,
+                          .accumulator = {.low = min, .middle = 1},
+                          .rounded = 2,
+                          .saturated = 1},
+      FractionalOuterCase{.sample = 0xffffffff,
+                          .tap1 = 1,
+                          .accumulator = {.low = 0xfffffffe, .middle = 0xffffffff, .high = 0xffff},
+                          .saturated = 0xffffffff,
+                          .astat = negative | underflow},
+  };
+  const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  const fixture::Mapping pm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  constexpr FractionalOuterCase rounded_operand{.sample = min,
+                                                .seed = min,
+                                                .tap2 = 0xffffffff,
+                                                .accumulator = {.high = 1},
+                                                .saturated = max,
+                                                .stky = overflow_latch,
+                                                .background = true};
+  for (const bool replaced : {false, true}) {
+    auto program = fractional_outer_program(replaced);
+    auto memory = program.memory(outer_fixture_dm, dm.bytes());
+    memory.regions.push_back(
+        {.storage_id = outer_fixture_pm, .bytes = pm.bytes(), .generation = 1});
+    const auto image = sharc::Core::compile(
+        program.code, {.callbacks = {}, .mode1_context = fractional_outer_mode});
+    const auto cases = replaced ? std::span(&rounded_operand, std::size_t{1}) : std::span(rows);
+    for (const auto &row : cases) { run_fractional_outer(row, memory, image, dm, pm); }
+  }
+}
+
 void additional_sequencer_cases() {
   outer_counted_ring(false);
   outer_counted_ring(true);
+  outer_fractional_range();
   cache_invalidation();
   cache_rejects_program_follower();
   cache_observes_grouped_parallel_reads();
@@ -7873,6 +8078,8 @@ int main(int argc, char **argv) {
     } else if (option == "--outer-counted-ring") {
       outer_counted_ring(false);
       outer_counted_ring(true);
+    } else if (option == "--outer-fractional-range") {
+      outer_fractional_range();
     } else if (option == "--mac-reduction") {
       counted_fractional_reduction(ReductionCase::narrow);
       counted_fractional_reduction(ReductionCase::initial_overflow);
