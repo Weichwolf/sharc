@@ -1677,6 +1677,7 @@ fixture::Program outer_counted_program() {
   constexpr std::uint64_t advance = 0x160000000001;
   constexpr std::uint64_t read = 0xa00000000000;
   constexpr std::uint64_t read_pm = 0xb40400000000;
+  constexpr std::uint64_t advance_buses = 0x248cdc800000;
   constexpr std::uint64_t write = 0xa30000000000;
   constexpr std::uint64_t decrement = 0x013e0002a880;
   constexpr std::uint64_t advance_output = 0x160100000001;
@@ -1688,7 +1689,7 @@ fixture::Program outer_counted_program() {
                                                 advance,
                                                 read,
                                                 read_pm,
-                                                0,
+                                                advance_buses,
                                                 0,
                                                 0,
                                                 0,
@@ -1751,7 +1752,11 @@ void outer_counted_ring(bool near_stack_limit) {
   if (near_stack_limit) { initial.pc_stack_pointer = static_cast<std::uint8_t>(almost_full); }
   initial.dag[0][0] = {.index = input, .length = turns, .base = input};
   initial.dag[0][1].index = output;
+  initial.dag[0][2] = {
+      .index = input + turns, .modifier = 1, .length = turns, .base = input + turns};
   initial.dag[0][10].index = coefficient;
+  initial.dag[0][11] = {
+      .index = coefficient + turns, .modifier = 1, .length = turns, .base = coefficient + turns};
   fixture::install(core, image, initial);
   const auto reset = [&] {
     for (unsigned sample = 0; sample < turns; ++sample) {
@@ -1818,7 +1823,7 @@ fixture::Program fractional_outer_program(bool rounded_operand) {
       fixture::immediate(8, outer_fixture_turns),
       0x0c000200000c, // DO two complete inner turns
       0xb60400000000, // R4 = PM(0,I11)
-      0x164200000001, // MODIFY(I10,1)
+      0x248c94800000, // R6 = DM(I2,M2), R9 = PM(I10,M10)
       0xb40500000000, // R5 = PM(0,I10), including after the final wrap
       0x013e00114000, // MRF = 0
       0x013e00411100, // MR1F = R1
@@ -1905,8 +1910,12 @@ void run_fractional_outer(const FractionalOuterCase &row,
   constexpr std::uint32_t maximum_seed = 0x7fffffff;
   initial.pe[0].data[0][2] = std::uint64_t{maximum_seed} << raw_shift;
   initial.dag[0][1].index = fractional_output;
-  initial.dag[0][10] = {
-      .index = fractional_coefficients, .length = 2, .base = fractional_coefficients};
+  constexpr auto input = fractional_output - 2;
+  initial.dag[0][2] = {.index = input, .modifier = 1, .length = 2, .base = input};
+  initial.dag[0][10] = {.index = fractional_coefficients,
+                        .modifier = 1,
+                        .length = 2,
+                        .base = fractional_coefficients};
   initial.dag[0][11].index = fractional_coefficients + 2;
   constexpr sharc::Accumulator inactive{.low = 0x10203040, .middle = 0x50607080, .high = 0xabcd};
   initial.pe[1].multiplier[0] = inactive;
