@@ -1666,7 +1666,149 @@ void counted_terminal_fetch_prefix(unsigned length) {
         "The complete grant must preserve circular state, cache observation and IRQ eligibility");
 }
 
+constexpr unsigned outer_fixture_turns = 3;
+constexpr unsigned outer_fixture_dm = 11;
+constexpr unsigned outer_fixture_pm = 12;
+constexpr sharc::InterruptRequest outer_fixture_irq{.source = 8,
+                                                    .vector = fixture::code_address + 0x20};
+
+fixture::Program outer_counted_program() {
+  constexpr std::uint64_t counted_do = 0x0c0003000008;
+  constexpr std::uint64_t advance = 0x160000000001;
+  constexpr std::uint64_t read = 0xa00000000000;
+  constexpr std::uint64_t read_pm = 0xb40400000000;
+  constexpr std::uint64_t write = 0xa30000000000;
+  constexpr std::uint64_t decrement = 0x013e0002a880;
+  constexpr std::uint64_t advance_output = 0x160100000001;
+  constexpr std::uint64_t jump_if_ne = 0x072000fffff4;
+  constexpr std::uint64_t idle = 0x008000000000;
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  constexpr std::array<std::uint64_t, 15> words{fixture::immediate(8, outer_fixture_turns),
+                                                counted_do,
+                                                advance,
+                                                read,
+                                                read_pm,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                0,
+                                                write,
+                                                decrement,
+                                                advance_output,
+                                                jump_if_ne,
+                                                idle};
+  fixture::Program program(words);
+  program.add_span(outer_fixture_irq.vector, std::array{rti});
+  auto &variant = program.code.variants.front();
+  variant.interrupt_vectors.push_back(outer_fixture_irq);
+  variant.layout.ordinary_regions = true;
+  variant.layout.regions.push_back(
+      fixture::normal_region(0, fixture::word_count, outer_fixture_dm));
+  auto pm_region = fixture::normal_region(0, fixture::word_count, outer_fixture_pm);
+  pm_region.space = sharc::MemorySpace::program;
+  pm_region.writable = false;
+  variant.layout.regions.push_back(pm_region);
+  return program;
+}
+
+void outer_counted_ring(bool near_stack_limit) {
+  constexpr auto turns = outer_fixture_turns;
+  constexpr unsigned instructions_per_turn = 29;
+  constexpr unsigned redirect = 3;
+  constexpr unsigned first_instructions = instructions_per_turn + 1;
+  constexpr unsigned first_clocks = first_instructions + redirect;
+  constexpr unsigned instructions = 2 + (turns * instructions_per_turn);
+  constexpr unsigned clocks = instructions + ((turns - 1) * redirect);
+  constexpr unsigned raw_shift = 8;
+  constexpr auto almost_full = sharc::Registers::pc_stack_capacity - 2;
+  constexpr auto pc_stack_overflow = 1U << 3;
+  constexpr std::uint32_t circular = 1U << 24;
+  constexpr std::uint32_t interrupt_enable = 1U << 12;
+  constexpr std::uint32_t input = 0x90000;
+  constexpr std::uint32_t output = 0xa0000;
+  constexpr std::uint32_t coefficient = 0xd0000;
+  constexpr std::uint32_t tap = 0x13579bdf;
+  constexpr std::uint32_t first_coefficient = 0x2468ace0;
+  constexpr std::uint32_t second_coefficient = 17;
+  auto program = outer_counted_program();
+  const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  const fixture::Mapping pm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  const auto bytes_at = [](const fixture::Mapping &map, std::uint32_t address) {
+    return map.bytes().data() + (std::size_t{address} * sizeof(std::uint32_t));
+  };
+  fixture::put_word(bytes_at(dm, input), tap);
+  fixture::put_word(bytes_at(pm, coefficient), first_coefficient);
+  auto memory = program.memory(outer_fixture_dm, dm.bytes());
+  memory.regions.push_back({.storage_id = outer_fixture_pm, .bytes = pm.bytes(), .generation = 1});
+  const auto image = sharc::Core::compile(
+      program.code, {.callbacks = {}, .mode1_context = circular | interrupt_enable});
+  sharc::Core core(memory);
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.mode1 = circular | interrupt_enable;
+  initial.imask = 1U << outer_fixture_irq.source;
+  if (near_stack_limit) { initial.pc_stack_pointer = static_cast<std::uint8_t>(almost_full); }
+  initial.dag[0][0] = {.index = input, .length = turns, .base = input};
+  initial.dag[0][1].index = output;
+  initial.dag[0][10].index = coefficient;
+  fixture::install(core, image, initial);
+  const auto reset = [&] {
+    for (unsigned sample = 0; sample < turns; ++sample) {
+      fixture::put_word(bytes_at(dm, output + sample), 0);
+    }
+  };
+  const auto output_matches = [&] {
+    for (unsigned sample = 0; sample < turns; ++sample) {
+      check(fixture::get_word(bytes_at(dm, output + sample)) == tap,
+            "Output changed across a wrap");
+    }
+  };
+  const auto before = core.save();
+  check(fixture::completed(core.run(instructions), instructions, clocks),
+        "Outer count or ordinary branch redirect has wrong progress");
+  output_matches();
+  check(core.state().execution == sharc::ExecutionState::sleeping &&
+            core.registers().dag[0][1].index == output + turns &&
+            core.registers().loop_counter_depth == 0 &&
+            core.registers().pe[0].data[0][4] == (std::uint64_t{first_coefficient} << raw_shift),
+        "Outer grant changed the final frame, PM word or DAG state");
+  check((core.registers().irptl & pc_stack_overflow) ==
+                (near_stack_limit ? pc_stack_overflow : 0U) &&
+            core.registers().pc_stack_pointer == initial.pc_stack_pointer,
+        "The grouped DO must retain the overflow latch and restore PC stack depth");
+  const auto end = core.state();
+  core.restore(before);
+  reset();
+  for (unsigned issued = 0; issued < instructions; ++issued) {
+    const auto step = core.run(1);
+    check(!step.has_fault && step.progress.instructions == 1, "Scalar outer-loop step failed");
+  }
+  output_matches();
+  check(core.state() == end, "Outer grant disagrees with one-instruction issue");
+  core.restore(before);
+  reset();
+  check(fixture::completed(core.run_until(first_clocks), first_instructions, first_clocks) &&
+            core.registers().pc == fixture::code_address + 1 &&
+            core.interrupt_ready(outer_fixture_irq),
+        "The first completed outer turn must expose its backedge and IRQ boundary");
+  const auto boundary = core.save();
+  core.interrupt(outer_fixture_irq);
+  check(!core.run(1).has_fault && core.registers().pc == fixture::code_address + 1,
+        "RTI did not return to the exact outer turn boundary");
+  core.restore(boundary);
+  fixture::put_word(bytes_at(pm, coefficient), second_coefficient);
+  check(fixture::completed(core.run(instructions - first_instructions),
+                           instructions - first_instructions,
+                           clocks - first_clocks) &&
+            core.registers().pe[0].data[0][4] == (std::uint64_t{second_coefficient} << raw_shift),
+        "The next native call must observe the new owner-provided PM word");
+  output_matches();
+}
+
 void additional_sequencer_cases() {
+  outer_counted_ring(false);
+  outer_counted_ring(true);
   cache_invalidation();
   cache_rejects_program_follower();
   cache_observes_grouped_parallel_reads();
@@ -7728,6 +7870,9 @@ int main(int argc, char **argv) {
       counted_turn_index_updates();
     } else if (option == "--counted-terminal-prefix") {
       for (const auto length : {2U, 3U, 8U}) { counted_terminal_fetch_prefix(length); }
+    } else if (option == "--outer-counted-ring") {
+      outer_counted_ring(false);
+      outer_counted_ring(true);
     } else if (option == "--mac-reduction") {
       counted_fractional_reduction(ReductionCase::narrow);
       counted_fractional_reduction(ReductionCase::initial_overflow);

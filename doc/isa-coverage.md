@@ -1145,6 +1145,15 @@ index at that update. The ordinary grant remains available for other
 in-range trajectories. The same terminal fixture covers both admissions
 and falls back to exact issue when an earlier update wraps.
 
+An ordinary backward jump can group complete outer turns containing
+one eligible literal DO when the inner DAG paths return to their
+starting indices. The grant retains the taken redirect clocks and
+writes the final loop and PC stack cells and overflow latch. Its budget
+reserves a complete taken turn before each grouped issue. An authored
+fixture checks the independent clock count, a stop at the backedge,
+interrupt entry and return, the PC stack near overflow and PM updates
+supplied between native calls.
+
 An eligible noncompact one-word counted loop can issue its buffered tail
 within a single grant. The first packet still expires the count and sets the
 interrupt shadow. The final continuation preserves all admitted words and

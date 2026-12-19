@@ -1659,6 +1659,12 @@ struct MemoryPlan {
   std::uint64_t stride{};
 };
 
+struct OuterCountedLoop {
+  const Instruction *setup{};
+  const Instruction *backedge{};
+  const LoopShape *body{};
+};
+
 struct CountedDagRing {
   llvm::Value *admitted{};
   std::array<const Instruction *, 16> last_updates{};
@@ -2619,6 +2625,7 @@ private:
   PipelineEffects
   begin_pipeline(Values &values, const Instruction &op, llvm::Value *lanes, bool partial);
   void retire_pipeline(Values &values, PipelineEffects effects);
+  void plan_memory_aliases();
   void plan_memory();
   void plan_memory(const Instruction &op, const MemoryMove &move);
   std::pair<llvm::Value *, llvm::Value *> plan_pointer(const MemoryMove &move,
@@ -2627,6 +2634,25 @@ private:
   void emit_partial_instruction(std::size_t i);
   [[nodiscard]] std::vector<bool> dead_alu_status() const;
   void plan_loops();
+  void plan_outer_counted_loops();
+  [[nodiscard]] std::optional<OuterCountedLoop> outer_counted_loop(std::size_t first,
+                                                                   std::size_t last) const;
+  [[nodiscard]] bool outer_counted_packet(const Instruction &op) const;
+  llvm::Value *complete_counted_ready(const Values &values);
+  void admit_outer_counted(const Values &values,
+                           const Instruction &start,
+                           const OuterCountedLoop &outer);
+  void emit_outer_counted(const Node &body,
+                          const Instruction &start,
+                          const OuterCountedLoop &outer,
+                          const CountedDagRing &ring,
+                          BlockCost cost);
+  bool issue_complete_long_counted(Values &values,
+                                   const Instruction &setup,
+                                   const LoopShape &shape,
+                                   unsigned count,
+                                   const CountedDagRing *ring,
+                                   bool issue_stack = true);
   void complete_loop(Values values, const Instruction &op);
   std::vector<std::optional<BlockCost>> unit_costs() const;
 
@@ -2643,6 +2669,8 @@ private:
   bool tracks_mode_writes_{};
   bool tracks_timer_enable_{};
   std::array<bool, 2> code_alias_buses_{};
+  std::array<llvm::MDNode *, 2> memory_alias_scopes_{};
+  bool mark_outer_memory_{};
   const NativeAbi &abi_;
   LinkedIoCallbacks linked_io_;
   const NativeUnit &unit_;
@@ -2701,6 +2729,7 @@ private:
   bool has_enclosing_tail_returns_{};
   std::vector<BlockCost> costs_;
   std::map<std::size_t, std::size_t> loop_headers_;
+  std::map<std::uint32_t, OuterCountedLoop> outer_counted_;
   std::map<std::size_t, BlockCost> loop_ends_;
   bool stack_written_{};
   Node exit_;
@@ -5089,16 +5118,23 @@ Lowering::direct_word(const MemoryMove &move, const MemoryWord &word, llvm::Valu
       !variant_.layout.ordinary_regions ||
       std::ranges::any_of(variant_.layout.regions,
                           [&](const RegionLayout &layout) { return host_protected(layout); });
+  const auto mark = [&](llvm::Instruction &access) {
+    const auto bus = static_cast<std::size_t>(move.space);
+    if (!mark_outer_memory_ || memory_alias_scopes_[bus] == nullptr) { return; }
+    access.setMetadata(llvm::LLVMContext::MD_alias_scope, memory_alias_scopes_[bus]);
+    access.setMetadata(llvm::LLVMContext::MD_noalias, memory_alias_scopes_[bus ^ 1]);
+  };
   const auto transfer = [&](MemoryView view) -> llvm::Value * {
     constexpr unsigned bits_per_byte = 8;
     const auto bits = memory_bytes(view) * bits_per_byte;
     auto *type = llvm::IntegerType::get(module_.getContext(), bits);
     if (move.write) {
       auto *value = builder_.CreateTruncOrBitCast(payload, type);
-      builder_.CreateAlignedStore(value, word.host, llvm::Align(1), observable);
+      mark(*builder_.CreateAlignedStore(value, word.host, llvm::Align(1), observable));
       return nullptr;
     }
     auto *read = builder_.CreateAlignedLoad(type, word.host, llvm::Align(1), observable);
+    mark(*read);
     return builder_.CreateZExtOrBitCast(read, builder_.getInt64Ty());
   };
   if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(word.view)) {
@@ -8705,15 +8741,19 @@ const LoopShape *Lowering::complete_long_counted_shape(const Instruction &setup)
   return ordinary_body && can_admit_monotone_dag(shape) ? &shape : nullptr;
 }
 
-void Lowering::emit_complete_long_counted(Values values,
-                                          const Instruction &setup,
-                                          const LoopShape &shape,
-                                          unsigned count,
-                                          const CountedDagRing *ring) {
+bool Lowering::issue_complete_long_counted(Values &values,
+                                           const Instruction &setup,
+                                           const LoopShape &shape,
+                                           unsigned count,
+                                           const CountedDagRing *ring,
+                                           bool issue_stack) {
   const auto words = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
   const auto initial = values;
-  instruction(values, setup, false, builder_.getInt64(0));
-  const auto frame = active_loop(values, shape);
+  LoopFrame frame{};
+  if (issue_stack) {
+    instruction(values, setup, false, builder_.getInt64(0));
+    frame = active_loop(values, shape);
+  }
   bool reads_program = false;
   for (unsigned turn = 0; turn < count; ++turn) {
     for (const auto &word : words) {
@@ -8733,13 +8773,23 @@ void Lowering::emit_complete_long_counted(Values values,
           }
         }
       }
-      if (word.address == shape.fetch_pc()) {
+      if (issue_stack && word.address == shape.fetch_pc()) {
         builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_counter_slot, frame.index));
         loop_pop(values, frame);
       }
     }
   }
-  if (reads_program) { observe_program_cache_access(); }
+  return reads_program;
+}
+
+void Lowering::emit_complete_long_counted(Values values,
+                                          const Instruction &setup,
+                                          const LoopShape &shape,
+                                          unsigned count,
+                                          const CountedDagRing *ring) {
+  if (issue_complete_long_counted(values, setup, shape, count, ring)) {
+    observe_program_cache_access();
+  }
   auto *retired = builder_.getInt64(1 + (count * shape.length));
   credit(values, retired, retired, false);
   readmit(values, (shape.end + 1) & maximum_pc);
@@ -8813,22 +8863,7 @@ void Lowering::admit_complete_long_counted(const Values &values, const Instructi
   auto *budget =
       builder_.CreateAnd(builder_.CreateICmpUGE(values[instruction_remaining_value], cost),
                          builder_.CreateICmpUGE(values[cycle_remaining_value], cost));
-  auto *empty = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
-                                   builder_.CreateIsNull(load(8, loop_counter_depth_slot)));
-  for (const auto slot : {delayed_target_slot, loop_refill_slot, return_loop_tail_slot}) {
-    empty = builder_.CreateAnd(empty, builder_.CreateIsNull(load(64, slot)));
-  }
-  for (const auto word : {short_remaining, short_parent_remaining, short_addresses}) {
-    empty = builder_.CreateAnd(empty, builder_.CreateIsNull(short_word(word)));
-  }
-  auto *clean = builder_.CreateAnd(builder_.CreateIsNull(values[dag_history_value]),
-                                   builder_.CreateNot(pending_mode_write(values)));
-  auto *admitted = builder_.CreateAnd(builder_.CreateAnd(empty, clean),
-                                      builder_.CreateAnd(budget, memory_admitted_));
-  admitted =
-      builder_.CreateAnd(admitted,
-                         builder_.CreateICmpULT(values[pc_stack_depth_value],
-                                                builder_.getInt32(Registers::pc_stack_capacity)));
+  auto *admitted = builder_.CreateAnd(complete_counted_ready(values), budget);
   auto &context = module_.getContext();
   auto *body = llvm::BasicBlock::Create(context, "hardware.loop.complete", function_);
   auto *fallback = llvm::BasicBlock::Create(context, "hardware.loop.complete.exact", function_);
@@ -8836,7 +8871,6 @@ void Lowering::admit_complete_long_counted(const Values &values, const Instructi
   if (owner_events_possible()) {
     admitted = builder_.CreateAnd(admitted, builder_.CreateNot(owner_stop_pending()));
   }
-  admitted = builder_.CreateAnd(admitted, builder_.CreateIsNull(load(8, cache_follower_slot)));
   builder_.CreateCondBr(admitted, trajectory, fallback);
   builder_.SetInsertPoint(trajectory);
   const auto updates = counted_dag_updates(values, *shape);
@@ -9217,7 +9251,7 @@ void Lowering::finish(Values values, std::uint32_t next, bool partial) {
   if (target != addresses_.end()) {
     const auto i = target->second;
     if (hardware_grants_.contains(next) || complete_short_mac_shape(instructions_[i]) != nullptr ||
-        complete_long_counted_shape(instructions_[i]) != nullptr) {
+        complete_long_counted_shape(instructions_[i]) != nullptr || outer_counted_.contains(next)) {
       jump(admission_[i], values);
     } else if (sequencer_boundary(next)) {
       jump(partial_[i], values);
@@ -9430,6 +9464,196 @@ void Lowering::plan_loops() {
   }
 }
 
+bool Lowering::outer_counted_packet(const Instruction &op) const {
+  if (sequencer_boundary(op.address)) { return false; }
+  if (counted_turn_index_update(op) || op.type == nop_type) { return true; }
+  if (op.type == conditional_compute_type && branch_condition(op) == true_condition) {
+    return !shift::fifo_transfer(op.compute) && !floating_compute(op.compute);
+  }
+  return single_memory_transfer(op) && !program_data_access(op) &&
+         std::ranges::all_of(memory_moves(op), [](const MemoryMove &move) {
+           return move.reg < 16 && !move.force_long &&
+                  move.addressing != MemoryAddressing::postmodified;
+         });
+}
+
+std::optional<OuterCountedLoop> Lowering::outer_counted_loop(std::size_t first,
+                                                             std::size_t last) const {
+  OuterCountedLoop outer{.backedge = &instructions_[last]};
+  std::set<unsigned> outside_indices;
+  for (auto index = first; index < last; ++index) {
+    const auto &op = instructions_[index];
+    if (next_pc(op) != instructions_[index + 1].address) { return std::nullopt; }
+    if (outer.setup == nullptr && loop_setup(op)) {
+      outer.body = complete_long_counted_shape(op);
+      if (outer.body == nullptr) { return std::nullopt; }
+      const auto end = addresses_.at(outer.body->end);
+      if (end >= last || next_pc(instructions_[end]) != instructions_[end + 1].address) {
+        return std::nullopt;
+      }
+      outer.setup = &op;
+      index = end;
+      continue;
+    }
+    if (!outer_counted_packet(op)) { return std::nullopt; }
+    if (modifies_index(op)) { outside_indices.insert(index_modify(op).source); }
+  }
+  if (outer.setup == nullptr) { return std::nullopt; }
+  const auto start = addresses_.at(outer.body->start);
+  const auto words = std::span(instructions_).subspan(start, outer.body->length);
+  const auto shares_index = [&](const Instruction &op) {
+    if (modifies_index(op)) { return outside_indices.contains(index_modify(op).source); }
+    return std::ranges::any_of(memory_moves(op), [&](const MemoryMove &move) {
+      return move.addressing == MemoryAddressing::postmodified &&
+             outside_indices.contains(move.index);
+    });
+  };
+  return std::ranges::any_of(words, shares_index) ? std::nullopt
+                                                  : std::optional<OuterCountedLoop>{outer};
+}
+
+void Lowering::plan_outer_counted_loops() {
+  if (code_transitions_ || runtime_io_ || !variant_.layout.ordinary_regions) { return; }
+  constexpr std::size_t maximum_outer_words = 64;
+  for (const auto &branch : instructions_) {
+    if (branch.type != direct_branch_type || !jump_instruction(branch) || delayed(branch) ||
+        loop_abort(branch) || branch.compute.kind != ComputeKind::none ||
+        observes_not_lce(branch) || flag_condition(branch_condition(branch)) ||
+        sequencer_boundary(branch.address)) {
+      continue;
+    }
+    const auto start = addresses_.find(branch_target(branch));
+    const auto end = addresses_.at(branch.address);
+    if (start == addresses_.end() || start->second >= end ||
+        end - start->second > maximum_outer_words ||
+        (condition_hazard(instructions_[end - 1]) &
+         condition_hazard_mask(branch_condition(branch))) != 0) {
+      continue;
+    }
+    if (const auto outer = outer_counted_loop(start->second, end)) {
+      outer_counted_.emplace(start->first, *outer);
+    }
+  }
+  if (!outer_counted_.empty()) { plan_memory_aliases(); }
+}
+
+llvm::Value *Lowering::complete_counted_ready(const Values &values) {
+  auto *empty = builder_.CreateAnd(builder_.CreateIsNull(load(8, loop_address_depth_slot)),
+                                   builder_.CreateIsNull(load(8, loop_counter_depth_slot)));
+  for (const auto slot : {delayed_target_slot, loop_refill_slot, return_loop_tail_slot}) {
+    empty = builder_.CreateAnd(empty, builder_.CreateIsNull(load(64, slot)));
+  }
+  for (const auto word : {short_remaining, short_parent_remaining, short_addresses}) {
+    empty = builder_.CreateAnd(empty, builder_.CreateIsNull(short_word(word)));
+  }
+  auto *clean = builder_.CreateAnd(builder_.CreateIsNull(values[dag_history_value]),
+                                   builder_.CreateNot(pending_mode_write(values)));
+  auto *admitted = builder_.CreateAnd(builder_.CreateAnd(empty, clean), memory_admitted_);
+  admitted = builder_.CreateAnd(admitted, builder_.CreateIsNull(load(8, cache_follower_slot)));
+  admitted =
+      builder_.CreateAnd(admitted,
+                         builder_.CreateICmpULT(values[pc_stack_depth_value],
+                                                builder_.getInt32(Registers::pc_stack_capacity)));
+  return admitted;
+}
+
+void Lowering::admit_outer_counted(const Values &values,
+                                   const Instruction &start,
+                                   const OuterCountedLoop &outer) {
+  const auto count =
+      static_cast<unsigned>(static_cast<std::uint16_t>(outer.setup->word >> immediate_count_shift));
+  const auto words = addresses_.at(outer.backedge->address) - addresses_.at(start.address) + 1;
+  const auto issued = words + ((std::size_t{count} - 1) * outer.body->length);
+  const BlockCost cost{.instructions = issued, .cycles = issued + branch_penalty};
+  auto *instructions = builder_.CreateUDiv(values[instruction_remaining_value],
+                                           builder_.getInt64(cost.instructions));
+  auto *clocks = builder_.CreateUDiv(values[cycle_remaining_value], builder_.getInt64(cost.cycles));
+  auto *turns = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, instructions, clocks);
+  auto *admitted =
+      builder_.CreateAnd(complete_counted_ready(values), builder_.CreateIsNotNull(turns));
+  auto &context = module_.getContext();
+  auto *proof = llvm::BasicBlock::Create(context, "outer.counted.proof", function_);
+  auto *fallback = llvm::BasicBlock::Create(context, "outer.counted.exact", function_);
+  builder_.CreateCondBr(admitted, proof, fallback);
+  builder_.SetInsertPoint(proof);
+  const auto updates = counted_dag_updates(values, *outer.body);
+  const auto ring = counted_dag_ring(values, updates, count);
+  auto initial = values;
+  initial[loop_grant_value] = turns;
+  initial[loop_remaining_value] = turns;
+  const auto body = node("outer.counted.turn");
+  body.incoming(initial, builder_.GetInsertBlock());
+  builder_.CreateCondBr(ring.admitted, body.block, fallback);
+  emit_outer_counted(body, start, outer, ring, cost);
+  builder_.SetInsertPoint(fallback);
+}
+
+void Lowering::emit_outer_counted(const Node &body,
+                                  const Instruction &start,
+                                  const OuterCountedLoop &outer,
+                                  const CountedDagRing &ring,
+                                  BlockCost cost) {
+  mark_outer_memory_ = true;
+  builder_.SetInsertPoint(body.block);
+  auto values = body.values();
+  const auto begin = addresses_.at(start.address);
+  const auto end = addresses_.at(outer.backedge->address);
+  bool program_reads = false;
+  for (std::size_t i = begin; i < end; ++i) {
+    const auto &word = instructions_[i];
+    builder_.SetCurrentDebugLocation(llvm::DILocation::get(
+        module_.getContext(), word.address + 1, 0, function_->getSubprogram()));
+    if (&word == outer.setup) {
+      const auto count =
+          static_cast<unsigned>(static_cast<std::uint16_t>(word.word >> immediate_count_shift));
+      program_reads = issue_complete_long_counted(values, word, *outer.body, count, &ring, false);
+      i = addresses_.at(outer.body->end);
+    } else {
+      instruction(values, word, false, builder_.getInt64(0));
+    }
+  }
+  mark_outer_memory_ = false;
+  auto *taken = branch_taken(condition(values, *outer.backedge));
+  values[hazard_value] = builder_.getIntN(hazard_bits, 0);
+  auto *left = builder_.CreateSub(values[loop_remaining_value], builder_.getInt64(1));
+  values[loop_remaining_value] = left;
+  auto &context = module_.getContext();
+  auto *account = llvm::BasicBlock::Create(context, "outer.counted.account", function_);
+  body.incoming(values, builder_.GetInsertBlock());
+  builder_.CreateCondBr(
+      builder_.CreateAnd(taken, builder_.CreateIsNotNull(left)), body.block, account);
+  builder_.SetInsertPoint(account);
+  if (program_reads) { observe_program_cache_access(); }
+  // The outer grant never exposes an intermediate loop frame. Preserve the
+  // cells written by the last DO and the latch caused by its PC stack push.
+  const auto count =
+      static_cast<unsigned>(static_cast<std::uint16_t>(outer.setup->word >> immediate_count_shift));
+  auto *frame = builder_.getInt32(0);
+  auto *pc_depth = values[pc_stack_depth_value];
+  store(builder_.getInt32(count), lcntr_slot);
+  builder_.CreateStore(builder_.getInt32(outer.body->address_word()),
+                       loop_cell(loop_address_slot, frame));
+  builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_counter_slot, frame));
+  builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_frames_slot, frame));
+  push_pc(values, builder_.getInt32(outer.body->start));
+  values[pc_stack_depth_value] = pc_depth;
+  stack_status(values);
+  loop_status(values, frame);
+  auto *turns = builder_.CreateSub(values[loop_grant_value], left);
+  auto *retired = builder_.CreateMul(turns, builder_.getInt64(cost.instructions));
+  auto *all_taken = builder_.CreateMul(turns, builder_.getInt64(cost.cycles));
+  auto *issue = builder_.CreateSub(all_taken, builder_.getInt64(branch_penalty));
+  auto *cycles = builder_.CreateSelect(taken, all_taken, issue);
+  credit(values, retired, cycles, false, issue);
+  auto *again = llvm::BasicBlock::Create(context, "outer.counted.head", function_);
+  auto *done = llvm::BasicBlock::Create(context, "outer.counted.exit", function_);
+  builder_.CreateCondBr(taken, again, done);
+  builder_.SetInsertPoint(again);
+  readmit(values, start.address);
+  builder_.SetInsertPoint(done);
+  readmit(values, next_pc(*outer.backedge));
+}
+
 void Lowering::complete_loop(Values values, const Instruction &op) {
   values[extra_cycles_value] = builder_.getInt64(0);
   const auto end = addresses_.at(op.address);
@@ -9500,6 +9724,27 @@ std::pair<llvm::Value *, llvm::Value *> Lowering::plan_pointer(const MemoryMove 
     valid = builder_.CreateOr(valid, inside);
   }
   return {host, valid};
+}
+
+void Lowering::plan_memory_aliases() {
+  if (!variant_.layout.ordinary_regions || memory_mode_ != CompileOptions::MemoryMode::exact) {
+    return;
+  }
+  const auto &regions = variant_.layout.regions;
+  for (const auto &a : regions) {
+    if (a.space != MemorySpace::data) { continue; }
+    if (std::ranges::any_of(regions, [&](const RegionLayout &b) {
+          return b.space == MemorySpace::program && b.storage_id == a.storage_id;
+        })) {
+      return;
+    }
+  }
+  // Install rejects overlapping canonical regions with different IDs.
+  llvm::MDBuilder metadata(module_.getContext());
+  auto *domain = metadata.createAnonymousAliasScopeDomain("canonical guest memory");
+  for (auto &scope : memory_alias_scopes_) {
+    scope = llvm::MDNode::get(module_.getContext(), {metadata.createAnonymousAliasScope(domain)});
+  }
 }
 
 void Lowering::plan_memory() {
@@ -9626,6 +9871,9 @@ void Lowering::emit_instruction(std::size_t i,
     builder_.SetInsertPoint(admit);
   }
   finish_loop_return(values, op);
+  if (const auto outer = outer_counted_.find(op.address); outer != outer_counted_.end()) {
+    admit_outer_counted(values, op, outer->second);
+  }
   admit_complete_short_mac(values, op);
   admit_complete_long_counted(values, op);
   if (const auto hardware = hardware_grants_.find(op.address); hardware != hardware_grants_.end()) {
@@ -9841,6 +10089,7 @@ void Lowering::emit() {
                    });
   costs_ = block_costs();
   plan_loops();
+  plan_outer_counted_loops();
   builder_.SetInsertPoint(entry);
   plan_memory();
   const auto grants = unit_costs();
