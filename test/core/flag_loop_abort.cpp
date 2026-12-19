@@ -34,6 +34,7 @@ struct Form {
   Branch branch;
   bool inverted;
   bool delayed{};
+  bool forever{};
 
   [[nodiscard]] bool visa() const { return encoding == InstructionSet::visa; }
 
@@ -81,7 +82,8 @@ fixture::Program program_for(const Form &form) {
   constexpr std::uint64_t do_count = 0x0c0000000000ULL | (std::uint64_t{loop_count} << 24U);
   constexpr std::uint64_t classic_nop = 0;
   constexpr std::uint64_t compact_visa_nop = 1ULL << 32;
-  const auto setup = do_count | (form.end() - form.entry());
+  constexpr auto do_forever = 0x0e3e00000000ULL;
+  const auto setup = (form.forever ? do_forever : do_count) | (form.end() - form.entry());
   const auto abort = abort_word(form);
   std::array<std::uint64_t, tail_count + 4> classic{setup, classic_nop, abort};
   if (form.visa()) { classic.fill(classic_nop); }
@@ -188,6 +190,7 @@ void check_installed(fixture::Program &program,
   core.reset(form.entry(), form.encoding);
   auto registers = core.registers();
   registers.mode1 = context;
+  registers.lcntr = loop_count;
   registers.dag[0][dag_index].index = form.target() - dag_offset;
   registers.dag[0][dag_index].modifier = dag_offset;
   registers.pe[0].data[0][1] = one;
@@ -215,9 +218,25 @@ void check_installed(fixture::Program &program,
     if (form.delayed) { check_delay_slots(core, form, taken); }
     if (!taken) {
       const auto remaining = (loop_count * (form.tail() + 2)) - (form.delayed ? 4U : 2U);
-      check(completed(core.run(remaining), remaining, remaining) &&
-                core.registers().pc == form.target() && core.registers().loop_address_depth == 0,
-            "The false pin did not preserve the two counted turns");
+      const auto next = form.forever ? form.entry() + form.full() : form.target();
+      const auto depth = form.forever ? 1U : 0U;
+      check(completed(core.run(remaining), remaining, remaining) && core.registers().pc == next &&
+                core.registers().loop_address_depth == depth,
+            "The false pin did not preserve two complete loop turns");
+      if (form.forever) {
+        const auto repeating = core.save();
+        const auto exit = [&] {
+          sample_pin(core, form, true);
+          check(completed(core.run(2), 2, 5),
+                "An explicit abort lost its compact prefix or branch refill");
+          check_boundary(core, form, true);
+        };
+        exit();
+        const auto final = core.state();
+        core.restore(repeating);
+        exit();
+        check(core.state() == final, "The indefinite loop changed after restoring its state");
+      }
     }
   }
   if (form.branch != Branch::direct) { check_indirect_refusal(core, form, before); }
@@ -249,9 +268,17 @@ void verify(const Form &form, bool preparation) {
 }
 
 int main(int argc, char **argv) try {
-  const bool preparation = argc == 2 && std::string_view{argv[1]} == "--prepare-only";
-  check(preparation || argc == 1, "Expected --prepare-only or no arguments");
+  const auto option = argc == 2 ? std::string_view{argv[1]} : std::string_view{};
+  const bool preparation = option == "--prepare-only" || option == "--prepare-forever";
+  const bool forever_only = option == "--prepare-forever" || option == "--visa-forever-only";
+  check(argc == 1 || preparation || forever_only, "Expected a loop test option or no arguments");
   for (const bool inverted : {false, true}) {
+    verify({.encoding = InstructionSet::visa,
+            .branch = Branch::direct,
+            .inverted = inverted,
+            .forever = true},
+           preparation);
+    if (forever_only) { continue; }
     for (const auto branch : {Branch::direct, Branch::indirect}) {
       verify({.encoding = InstructionSet::isa, .branch = branch, .inverted = inverted},
              preparation);

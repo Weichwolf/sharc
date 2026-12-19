@@ -109,6 +109,11 @@ with an exact grouped grant and snapshot replay. Forward DO accepts SV and
 NOT SV with the same tail. LEFTZ on zero and one supplies opposing SV
 samples immediately before and on the sampling instruction. The installed
 cases check both flag polarities, exact refill and snapshot continuation.
+Forward full-width VISA DO also accepts MV, MS, TF and SF and their
+complements. Installed mixed-width loops check opposing status samples on
+adjacent instructions, grouped clocks and snapshot replay in both numerical
+modes. A forward DO FOREVER repeats with an inactive FLAG and exits through
+an explicit early FLAG abort with the correct branch refill.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
