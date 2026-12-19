@@ -97,6 +97,10 @@ Forward VISA DO also accepts AC and NOT AC. The four- and six-instruction
 fixtures wrap a 32-bit ADD on different turns for the two predicates. The
 next ADD produces the opposite carry. The checks compare both carry samples,
 the full-width loop tail, mixed-width refill and exact snapshot replay.
+The same full-width tail admits AV and NOT AV. The installed fixtures cross
+the signed 32-bit ADD boundary on opposite turns for each condition. They
+check the previous overflow against the opposite flag from the current ADD
+and compare the mixed-width continuation, refill clocks and restored state.
 Forward VISA DO also accepts SZ and NOT SZ. Four- and six-instruction
 fixtures give the sampled LSHIFT and the following LSHIFT opposite SZ
 values. Both numerical modes check the preceding flag sample, loop-stack

@@ -2896,11 +2896,13 @@ namespace visa_forward_arithmetic {
 constexpr std::uint32_t entry = 0x120940;
 constexpr std::uint64_t unit = 1U << 8;
 constexpr std::uint32_t zero = 1;
+constexpr std::uint32_t overflow = 2;
 constexpr std::uint32_t negative = 4;
 constexpr std::uint32_t carry = 8;
-constexpr std::uint32_t alu_flags = zero | negative | carry;
+constexpr std::uint32_t alu_flags = zero | overflow | negative | carry;
 constexpr std::uint32_t complement_condition = 16;
 constexpr std::uint32_t carry_condition = 3;
+constexpr std::uint32_t overflow_condition = 4;
 
 struct Comparison {
   std::uint32_t encoding;
@@ -2930,18 +2932,36 @@ constexpr std::array carry_tests{
                .competing = -2},
 };
 
+// Table 10-4. The signed boundary makes the two ADDs produce opposing AV
+// results on the same turn, even though neither addition carries out.
+constexpr auto largest_signed_word = std::numeric_limits<std::int32_t>::max();
+constexpr std::array overflow_tests{
+    Comparison{.encoding = overflow_condition,
+               .initial = largest_signed_word - 1,
+               .increment = 1,
+               .competing = largest_signed_word},
+    Comparison{.encoding = complement_condition + overflow_condition,
+               .initial = largest_signed_word,
+               .increment = 1,
+               .competing = largest_signed_word - 1},
+};
+
 constexpr std::uint64_t raw(std::int32_t value) {
   return std::uint64_t{static_cast<std::uint32_t>(value)} << 8U;
+}
+
+constexpr std::int32_t add(std::int32_t value, std::int32_t addend) {
+  return static_cast<std::int32_t>(std::int64_t{value} + addend);
 }
 
 constexpr std::uint32_t flags(std::int32_t value, std::int32_t addend) {
   constexpr std::uint64_t maximum_word = std::numeric_limits<std::uint32_t>::max();
   const auto sum =
       std::uint64_t{static_cast<std::uint32_t>(value)} + static_cast<std::uint32_t>(addend);
-  const auto result = value + addend;
-  const auto carry_bit = sum > maximum_word ? carry : 0U;
-  if (result == 0) { return carry_bit | zero; }
-  return carry_bit | (result < 0 ? negative : 0U);
+  const auto result = add(value, addend);
+  const bool signed_overflow = std::int64_t{result} != std::int64_t{value} + addend;
+  return (sum > maximum_word ? carry : 0U) | (signed_overflow ? overflow : 0U) |
+         (result == 0 ? zero : 0U) | (result < 0 ? negative : 0U);
 }
 
 fixture::Program make_program(Comparison test, bool short_second) {
@@ -2989,9 +3009,10 @@ void verify(sharc::ExecutionMode mode, Comparison test, bool short_second) {
   initial.pe[0].data[0][5] = raw(test.initial);
   fixture::install(core, image, initial);
   const auto start = core.save();
-  const auto first = test.initial + test.increment;
-  const auto second = first + test.increment;
-  const auto competing_second = test.competing + 2;
+  const auto first = add(test.initial, test.increment);
+  const auto second = add(first, test.increment);
+  const auto competing_first = add(test.competing, 1);
+  const auto competing_second = add(competing_first, 1);
   // Table 4-15: Fetch1 redirects at the fifth-to-last packet and samples
   // the old condition at the third-to-last packet. The last four use ISA width.
   check(fixture::completed(core.run(3), 3, 3) && core.registers().pc == entry + 6 - shift &&
@@ -2999,7 +3020,7 @@ void verify(sharc::ExecutionMode mode, Comparison test, bool short_second) {
         "VISA comparison loop did not fetch the mixed-width backedge at the second instruction");
   check(fixture::completed(core.run(5), 5, 5) && core.registers().pc == entry + 4 &&
             core.registers().pe[0].data[0][5] == raw(first) &&
-            core.registers().pe[0].data[0][2] == raw(test.competing + 1) &&
+            core.registers().pe[0].data[0][2] == raw(competing_first) &&
             core.registers().loop_address_depth == 1,
         "VISA comparison loop did not execute one full turn and the short word on the second turn");
   check(fixture::completed(core.run(2), 2, 2) && core.registers().pc == entry + 9 - shift &&
@@ -3010,7 +3031,7 @@ void verify(sharc::ExecutionMode mode, Comparison test, bool short_second) {
   const auto sampled = core.save();
   check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == entry + 12 - shift &&
             core.registers().faddr == continuation &&
-            (core.registers().pe[0].astat & alu_flags) == flags(test.competing + 1, 1) &&
+            (core.registers().pe[0].astat & alu_flags) == flags(competing_first, 1) &&
             core.registers().loop_address_depth == 0,
         "VISA comparison loop ignored the preceding comparison flags or did not redirect to the "
         "short continuation");
@@ -3057,13 +3078,13 @@ void four_instruction_body(sharc::ExecutionMode mode, Comparison test) {
   fixture::install(core, image, initial);
   check(fixture::completed(core.run(5), 5, 5) && core.registers().pc == start + 3 &&
             core.registers().loop_address_depth == 1 &&
-            core.registers().pe[0].data[0][2] == raw(test.competing + 1),
+            core.registers().pe[0].data[0][2] == raw(add(test.competing, 1)),
         "Four-word VISA comparison did not retain its loop after the first turn");
   const auto repeated = core.save();
   check(fixture::completed(core.run(4), 4, 6) && core.registers().pc == start + 15 &&
             core.registers().loop_address_depth == 0 && core.registers().pc_stack_pointer == 0 &&
-            core.registers().pe[0].data[0][5] == raw(test.initial + (2 * test.increment)) &&
-            core.registers().pe[0].data[0][2] == raw(test.competing + 2),
+            core.registers().pe[0].data[0][5] == raw(add(test.initial, 2 * test.increment)) &&
+            core.registers().pe[0].data[0][2] == raw(add(test.competing, 2)),
         "Four-word VISA comparison did not retire its second turn and refill");
   const auto finished = core.state();
   core.restore(repeated);
@@ -3087,6 +3108,16 @@ void visa_arithmetic_loops() {
 void visa_carry_loops() {
   for (const auto mode : fixture::numeric_modes) {
     for (const auto test : visa_forward_arithmetic::carry_tests) {
+      visa_forward_arithmetic::verify(mode, test, false);
+      visa_forward_arithmetic::verify(mode, test, true);
+      visa_forward_arithmetic::four_instruction_body(mode, test);
+    }
+  }
+}
+
+void visa_overflow_loops() {
+  for (const auto mode : fixture::numeric_modes) {
+    for (const auto test : visa_forward_arithmetic::overflow_tests) {
       visa_forward_arithmetic::verify(mode, test, false);
       visa_forward_arithmetic::verify(mode, test, true);
       visa_forward_arithmetic::four_instruction_body(mode, test);
@@ -7155,6 +7186,7 @@ int main(int argc, char **argv) {
   if (argc == 1) {
     const auto loop_conditions = fixture::run_test([] {
       visa_carry_loops();
+      visa_overflow_loops();
       visa_shifter_loops();
     });
     return loop_conditions == 0 ? run_control_suite() : loop_conditions;
@@ -7164,6 +7196,8 @@ int main(int argc, char **argv) {
     const std::string_view option(argv[1]);
     if (option == "--visa-carry-loops") {
       visa_carry_loops();
+    } else if (option == "--visa-overflow-loops") {
+      visa_overflow_loops();
     } else {
       check(option == "--visa-shifter-loops", "Unknown loop fixture option");
       visa_shifter_loops();
