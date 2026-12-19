@@ -1132,6 +1132,13 @@ interrupt shadow. The final continuation preserves all admitted words and
 clocks. The MAC fixture also checks IRQ2 eligibility on the expiry boundary
 and through snapshot restore.
 
+A literal DO with an eligible one-word fractional MAC body can execute
+as one native grant when its setup, startup hold and complete body fit
+both budgets. The grant retains the Fetch1 expiry clock, interrupt shadow,
+final memory loads and circular index updates. The fixture compares the
+whole grant with execution split at the instruction deadline and with
+one-instruction issue.
+
 Accumulator rounding adds the exact half-word bias selected by the retained
 word's parity and clears the discarded bits. Signed saturation tests whether
 the truncated word sign-extends to the original 80-bit value, then clamps an
