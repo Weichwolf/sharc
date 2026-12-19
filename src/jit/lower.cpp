@@ -9948,16 +9948,14 @@ bool Lowering::outer_short_mac_tail(std::span<const Instruction> tail,
     return false;
   }
   const auto moves = memory_moves(packet);
-  for (const auto &op : tail.subspan(1)) {
+  const auto data_index = moves.transfers[0].index;
+  const auto program_index = moves.transfers[1].index;
+  return std::ranges::all_of(tail.subspan(1), [=, this](const Instruction &op) {
     if (!outer_counted_packet(op)) { return false; }
-    if (!modifies_index(op)) { continue; }
+    if (!modifies_index(op)) { return true; }
     const auto destination = index_modify(op).destination;
-    if (destination == input_index || destination == moves.transfers[0].index ||
-        destination == moves.transfers[1].index) {
-      return false;
-    }
-  }
-  return true;
+    return destination != input_index && destination != data_index && destination != program_index;
+  });
 }
 
 const Instruction *Lowering::bounded_mac_store(std::span<const Instruction> tail,

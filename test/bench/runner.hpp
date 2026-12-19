@@ -181,7 +181,11 @@ void sample_execution(Kernel kernel,
     const auto start = Clock::now();
     const auto result = execute();
     const auto end = Clock::now();
+#if defined(__linux__)
     const auto counts = counters ? counters->stop() : Counts{};
+#else
+    const Counts counts{};
+#endif
     check(result);
     if (repeat != 0) { std::cout << ','; }
     std::cout << "{\"nanoseconds\":" << nanoseconds(start, end)
