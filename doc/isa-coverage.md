@@ -1154,6 +1154,15 @@ fixture checks the independent clock count, a stop at the backedge,
 interrupt entry and return, the PC stack near overflow and PM updates
 supplied between native calls.
 
+An admitted scalar outer grant can read invariant, guest-read-only PM
+operands once before its first complete turn. Signed fractional chains
+seeded by a clear or signed MR1 value can use a 64-bit unscaled accumulator
+when the two largest PM operand magnitudes in each inner turn sum to at most
+2^31. Other operand ranges use the architectural 80-bit accumulator. The fixture
+checks both signed rails, a coefficient sum above the limit, ties to even,
+sticky overflow, underflow, reads after a circular wrap and a coefficient
+register overwritten by a rounded result.
+
 An eligible noncompact one-word counted loop can issue its buffered tail
 within a single grant. The first packet still expires the count and sets the
 interrupt shadow. The final continuation preserves all admitted words and
