@@ -592,17 +592,46 @@ void verify_pipeline_shift_programs(const sharc::CompileOptions &options,
 
 constexpr std::uint64_t fetch_float_add = read_fetch | 0x81203;   // F2 = F0 + F3.
 constexpr std::uint64_t decode_float_sub = read_decode | 0x82113; // IF EQ F1 = F1 - F3.
+constexpr std::uint64_t fetch_float_average = read_fetch | 0x89203;
+constexpr std::uint64_t fetch_absolute_sum = read_fetch | 0x91203;
+constexpr std::uint64_t decode_absolute_difference = read_decode | 0x92213;
 constexpr std::uint32_t float_alu = 1U << 10;
 constexpr std::uint32_t negative = 1U << 2;
 
-void verify_pipeline_float(sharc::Core &core, bool fetch, LinearCase input) {
+struct FloatingParallel {
+  std::uint64_t word;
+  bool fetch;
+  std::array<std::uint64_t, 2> destination2;
+  unsigned int negative_lanes{};
+};
+
+constexpr std::array floating_cases{
+    FloatingParallel{.word = fetch_float_add,
+                     .fetch = true,
+                     .destination2 = {0x4070000000, 0xc000000000}, // 3.75, -2.
+                     .negative_lanes = 2},
+    FloatingParallel{.word = decode_float_sub,
+                     .fetch = false,
+                     .destination2 = {initial, initial}, // DADDR wins the aliased destination.
+                     .negative_lanes = 1},
+    FloatingParallel{.word = fetch_float_average,
+                     .fetch = true,
+                     .destination2 = {0x3ff0000000, 0xbf80000000}, // 1.875, -1.
+                     .negative_lanes = 2},
+    FloatingParallel{.word = fetch_absolute_sum,
+                     .fetch = true,
+                     .destination2 = {0x4070000000, 0x4000000000}}, // 3.75, 2.
+    FloatingParallel{.word = decode_absolute_difference,
+                     .fetch = false,
+                     .destination2 = {0x3f40000000, 0x4000000000}}}; // 0.75, 2.
+
+void verify_pipeline_float(sharc::Core &core, FloatingParallel form, LinearCase input) {
   core.reset(start);
   auto before = core.registers();
   before.mode1 = input.mode;
   constexpr std::array left_add{0x3fc0000000ULL, 0xc088000000ULL}; // 1.5, -4.25.
   constexpr std::array left_sub{0x3fc0000000ULL, 0x4088000000ULL}; // 1.5, 4.25.
   constexpr std::uint64_t right = 0x4010000000;                    // 2.25.
-  constexpr std::array sum{0x4070000000ULL, 0xc000000000ULL};      // 3.75, -2.
   for (unsigned lane = 0; lane < 2; ++lane) {
     auto &pe = before.pe[lane];
     pe.astat = (input.predicates & (1U << lane)) != 0 ? zero : 0U;
@@ -615,17 +644,17 @@ void verify_pipeline_float(sharc::Core &core, bool fetch, LinearCase input) {
   const auto snapshot = core.save();
   check(fixture::completed(core.run(1), 1, 1), "Pipeline floating compute changed the issue clock");
   const auto &after = core.registers();
-  const auto address = std::uint64_t{start + (fetch ? 4U : 2U)} << raw_bits;
-  const auto destination = fetch ? 0U : 1U;
+  const auto address = std::uint64_t{start + (form.fetch ? 4U : 2U)} << raw_bits;
+  const auto destination = form.fetch ? 0U : 1U;
   for (unsigned lane = 0; lane < 2; ++lane) {
     const auto &wanted = before.pe[lane];
     const auto &actual = after.pe[lane];
     const bool active = lane == 0 || input.mode == simd;
-    const bool selected = active && (fetch || (input.predicates & (1U << lane)) != 0);
-    const auto negative_lane = fetch ? 1U : 0U;
-    const auto flags = float_alu | (lane == negative_lane ? negative : 0U);
+    const auto lane_mask = 1U << lane;
+    const bool selected = active && (form.fetch || (input.predicates & lane_mask) != 0);
+    const auto flags = float_alu | ((form.negative_lanes & lane_mask) != 0 ? negative : 0U);
     check(actual.data[0][destination] == (selected ? address : wanted.data[0][destination]) &&
-              actual.data[0][2] == (fetch && selected ? sum.at(lane) : initial) &&
+              actual.data[0][2] == (selected ? form.destination2.at(lane) : initial) &&
               actual.data[0][3] == right && actual.astat == (selected ? flags : wanted.astat) &&
               actual.stky == wanted.stky,
           "Pipeline floating compute lost old operands, flags or aliased transfer priority");
@@ -641,8 +670,8 @@ void verify_pipeline_float(sharc::Core &core, bool fetch, LinearCase input) {
 void verify_pipeline_float_programs(const sharc::CompileOptions &options,
                                     bool prepare_only,
                                     bool install_only) {
-  for (const auto word : {fetch_float_add, decode_float_sub}) {
-    fixture::Program program(std::array{word, nop, nop, nop, nop});
+  for (const auto form : floating_cases) {
+    fixture::Program program(std::array{form.word, nop, nop, nop, nop});
     if (prepare_only) {
       static_cast<void>(sharc::Core::lower(program.code, options));
       continue;
@@ -653,7 +682,7 @@ void verify_pipeline_float_programs(const sharc::CompileOptions &options,
     if (install_only) { continue; }
     for (const auto mode : {0U, simd}) {
       for (unsigned mask = 0; mask < 4; ++mask) {
-        verify_pipeline_float(core, word == fetch_float_add, {.mode = mode, .predicates = mask});
+        verify_pipeline_float(core, form, {.mode = mode, .predicates = mask});
       }
     }
   }
