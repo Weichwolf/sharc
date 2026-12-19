@@ -1176,6 +1176,15 @@ final memory loads and circular index updates. The fixture compares the
 whole grant with execution split at the instruction deadline and with
 one-instruction issue.
 
+An outer software loop can group complete short counted MAC turns with
+a matching preload, final MAC, signed rounding and saturation. Exact
+ordinary memory, stable read-only PM, linear data indices and a bound on
+all signed fractional partial sums admit the vector reduction. The
+grant projects the final operand registers, loop stack and Fetch1 IRQ
+deadline. The fixture checks the scalar state, a stop at the outer
+backedge, IRQ return and a PM update that selects the wide path on the
+following call.
+
 Accumulator rounding adds the exact half-word bias selected by the retained
 word's parity and clears the discarded bits. Signed saturation tests whether
 the truncated word sign-extends to the original 80-bit value, then clamps an
