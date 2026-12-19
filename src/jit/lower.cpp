@@ -2292,6 +2292,11 @@ private:
                           llvm::Value *count,
                           const LoopShape &shape,
                           llvm::Value *turns);
+  [[nodiscard]] bool can_group_short_counted_tail(const LoopShape &shape) const;
+  void finish_short_counted_tail(Values values,
+                                 const LoopShape &shape,
+                                 llvm::Value *count,
+                                 llvm::Value *remaining);
   void finish_counted_turns(Values &values,
                             const LoopFrame &frame,
                             llvm::Value *count,
@@ -8639,6 +8644,62 @@ void Lowering::emit_hardware_turns(const Node &body,
   readmit(values, (shape.end + 1) & maximum_pc);
 }
 
+bool Lowering::can_group_short_counted_tail(const LoopShape &shape) const {
+  return groups_program_cache_access(shape) && variant_.layout.ordinary_regions &&
+         !loop_address_writes_ && !shape.has_reentry && !shape.has_tail_abort &&
+         !short_parents_.contains(shape.end) && !short_nested_.contains(shape.end) &&
+         !lce_endpoints_.contains(shape.end) &&
+         !reentry_calls_.contains(next_pc(instructions_[addresses_.at(shape.end)]));
+}
+
+void Lowering::finish_short_counted_tail(Values values,
+                                         const LoopShape &shape,
+                                         llvm::Value *count,
+                                         llvm::Value *remaining) {
+  const auto start = addresses_.at(shape.start);
+  const auto threshold = shape.short_threshold();
+  const auto tail_turns = threshold + 1;
+  auto *span = builder_.getInt64(tail_turns);
+  auto *descriptor = short_word(short_descriptor);
+  auto *ready = builder_.CreateAnd(
+      builder_.CreateICmpEQ(count, builder_.getInt32(threshold)),
+      builder_.CreateAnd(builder_.CreateICmpEQ(remaining, span),
+                         builder_.CreateNot(short_flag(descriptor, short_compact_count))));
+  ready = builder_.CreateAnd(
+      ready,
+      builder_.CreateAnd(builder_.CreateICmpUGE(values[instruction_remaining_value], span),
+                         builder_.CreateICmpUGE(values[cycle_remaining_value], span)));
+  if (owner_events_possible()) {
+    ready = builder_.CreateAnd(ready, builder_.CreateNot(owner_stop_pending()));
+  }
+  auto *terminal =
+      llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.short.tail", function_);
+  partial_[start].incoming(values, builder_.GetInsertBlock());
+  builder_.CreateCondBr(ready, terminal, partial_[start].block);
+  builder_.SetInsertPoint(terminal);
+  const auto &op = instructions_[start];
+  builder_.SetCurrentDebugLocation(
+      llvm::DILocation::get(module_.getContext(), op.address + 1, 0, function_->getSubprogram()));
+  // Fetch1 expires the count on the first of these buffered packets.
+  // Preserve the pop and interrupt shadow before issuing the rest.
+  instruction(values, op, false, builder_.getInt64(0), {.cache_admitted = true});
+  short_loop_counter(values, op.address, shape, descriptor);
+  for (unsigned turn = 1; turn < tail_turns; ++turn) {
+    instruction(values, op, false, builder_.getInt64(0), {.cache_admitted = true});
+  }
+  write_short(short_remaining, builder_.getInt64(0));
+  write_short(
+      short_descriptor,
+      builder_.CreateAnd(descriptor, builder_.getInt64(~(short_startup | short_call_exit))));
+  short_loop_observation(
+      values,
+      op,
+      shape,
+      {.left = builder_.getInt64(0), .old_status = values[status_value], .clocks = span});
+  credit(values, span, span, false);
+  readmit(values, next_pc(op));
+}
+
 void Lowering::finish_counted_turns(Values &values,
                                     const LoopFrame &frame,
                                     llvm::Value *count,
@@ -8652,12 +8713,18 @@ void Lowering::finish_counted_turns(Values &values,
   if (updated != nullptr) {
     builder_.CreateStore(updated, loop_cell(loop_counter_slot, frame.index));
   }
+  llvm::Value *remaining = nullptr;
   if (shape.short_body() && shape.counted()) {
     // At a steady header, a whole turn leaves FADDR and DADDR at the same body addresses.
-    write_short(short_remaining, builder_.CreateSub(short_word(short_remaining), retired));
+    remaining = builder_.CreateSub(short_word(short_remaining), retired);
+    write_short(short_remaining, remaining);
   }
   credit(values, retired, retired, false);
-  finish_counted_prefix(values, shape, updated);
+  if (can_group_short_counted_tail(shape)) {
+    finish_short_counted_tail(values, shape, updated, remaining);
+  } else {
+    finish_counted_prefix(values, shape, updated);
+  }
 }
 
 void Lowering::finish_counted_prefix(Values &values, const LoopShape &shape, llvm::Value *count) {
