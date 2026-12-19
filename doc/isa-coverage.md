@@ -609,6 +609,10 @@ Counted nesting and complete-turn LLVM grants for eligible counted,
 arithmetic and FOREVER bodies are exercised through the public interface. Tests cover zero
 count wrap, retained stack cells, exact instruction and cycle prefixes,
 cross-Core replay and fault attribution.
+Classic immediate MODIFY can stay within an eligible counted grant when
+ordinary index addition updates the same register in I0–I6 or I8–I14.
+The owned fixture checks 32-bit address wraparound, signed circular
+wraparound, guest clocks and exact snapshot replay at the turn boundary.
 
 Counted classic DO bodies of one through four words retain buffered
 instructions after the loop and PC stacks pop. The short-loop fixtures cover

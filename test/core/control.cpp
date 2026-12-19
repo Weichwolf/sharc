@@ -1177,6 +1177,59 @@ void cache_rejects_program_follower() {
         "a PM follower retired or changed the flush before the refused access");
 }
 
+void counted_turn_index_updates() {
+  constexpr std::uint64_t counted_do = 0x0c0007000006;
+  constexpr std::uint64_t modify_i0 = 0x160000000002;
+  constexpr std::uint64_t modify_i9 = 0x1641fffffffd;
+  constexpr std::uint64_t increment_r3 = 0x013e00029330;
+  constexpr std::array<std::uint64_t, 8> words{
+      counted_do, modify_i0, 0, increment_r3, modify_i9, 0, 0, 0};
+  constexpr unsigned prefix = 19;
+  constexpr unsigned remaining = 25;
+  constexpr unsigned raw_shift = 8;
+  constexpr std::uint32_t linear_start = 0xffff'fffc;
+  constexpr std::uint32_t ring_base = 100;
+  constexpr std::uint32_t ring_words = 7;
+  constexpr std::uint32_t ring_after_three_turns = 105;
+  fixture::Program program(words);
+  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  sharc::Core core(program.memory());
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.dag[0][0].index = linear_start;
+  initial.dag[0][9] = {.index = ring_base, .length = ring_words, .base = ring_base};
+  fixture::install(core, native, initial);
+  const auto start = core.save();
+  check(fixture::completed(core.run(prefix), prefix, prefix),
+        "counted MODIFY prefix lost a retirement or processor clock");
+  const auto interrupted = core.state();
+  check(interrupted.registers.dag[0][0].index == 2 &&
+            interrupted.registers.dag[0][9].index == ring_after_three_turns &&
+            interrupted.registers.pe[0].data[0][3] == (std::uint64_t{3} << raw_shift),
+        "grouped loop lost a wraparound or exposed a future index");
+  check(fixture::completed(core.run(remaining), remaining, remaining),
+        "counted MODIFY continuation lost a retirement or processor clock");
+  const auto final = core.state();
+  check(final.registers.dag[0][0].index == 10 && final.registers.dag[0][9].index == ring_base &&
+            final.registers.pe[0].data[0][3] == (std::uint64_t{7} << raw_shift) &&
+            final.registers.loop_address_depth == 0 && final.registers.loop_counter_depth == 0,
+        "counted MODIFY exit lost its last index or loop frame");
+  core.restore(start);
+  for (unsigned retired = 1; retired <= prefix + remaining; ++retired) {
+    check(fixture::completed(core.run(1), 1, 1), "scalar MODIFY fixture missed a retirement");
+    if (retired == prefix) {
+      check(core.state() == interrupted, "grouped MODIFY lost exact pipeline continuation");
+    }
+  }
+  check(core.state() == final, "grouped MODIFY differs from scalar execution at the exit");
+}
+
+void additional_sequencer_cases() {
+  cache_invalidation();
+  cache_rejects_program_follower();
+  counted_turn_index_updates();
+}
+
 constexpr auto parallel_return_entry = fixture::code_address;
 constexpr auto parallel_return_target = parallel_return_entry + 4;
 constexpr unsigned parallel_return_simd = 1U << 21;
@@ -7111,8 +7164,7 @@ int run_control_suite() {
     delayed_call_in_four_word_do();
     deferred_arithmetic_do_setup();
     deferred_delay_wake();
-    cache_invalidation();
-    cache_rejects_program_follower();
+    additional_sequencer_cases();
     for (const auto &arith : fixture::return_computations) {
       for (const bool slots : {false, true}) {
         visa_parallel_rts(slots, arith);
@@ -7223,7 +7275,9 @@ int main(int argc, char **argv) {
   return fixture::run_test([&] {
     check(argc == 2, "Expected one loop fixture option or no arguments");
     const std::string_view option(argv[1]);
-    if (option == "--visa-carry-loops") {
+    if (option == "--counted-index-updates") {
+      counted_turn_index_updates();
+    } else if (option == "--visa-carry-loops") {
       visa_carry_loops();
     } else if (option == "--visa-overflow-loops") {
       visa_overflow_loops();
