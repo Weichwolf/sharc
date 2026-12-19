@@ -4030,16 +4030,24 @@ void Lowering::write_accumulator(Values &values,
 llvm::Value *Lowering::product(const Values &values, const Compute &compute) {
   const bool signed_x = (compute.opcode & product_signed_x) != 0;
   const bool signed_y = (compute.opcode & product_signed_y) != 0;
+  const bool scalar = (context_ & simd_mode) == 0;
+  const auto lane_type = [&](unsigned bits) -> llvm::Type * {
+    return scalar ? static_cast<llvm::Type *>(builder_.getIntNTy(bits)) : vector_type(bits);
+  };
   const auto operand = [&](unsigned reg, bool is_signed) {
-    auto *word = builder_.CreateTrunc(
-        builder_.CreateLShr(values[reg], vector(64, raw_extension_bits)), vector_type(32));
-    return builder_.CreateIntCast(word, vector_type(64), is_signed);
+    auto *raw =
+        scalar ? builder_.CreateExtractElement(values[reg], builder_.getInt32(0)) : values[reg];
+    auto *word = builder_.CreateTrunc(builder_.CreateLShr(raw, raw_extension_bits), lane_type(32));
+    return builder_.CreateIntCast(word, lane_type(64), is_signed);
   };
   auto *narrow = builder_.CreateMul(operand(compute.inputs[0], signed_x),
                                     operand(compute.inputs[1], signed_y));
-  auto *wide = builder_.CreateIntCast(narrow, vector_type(accumulator_bits), signed_x || signed_y);
+  auto *wide = builder_.CreateIntCast(narrow, lane_type(accumulator_bits), signed_x || signed_y);
   if (signed_x && signed_y && (compute.opcode & fractional_product) != 0) {
-    wide = builder_.CreateShl(wide, vector(accumulator_bits, 1));
+    wide = builder_.CreateShl(wide, 1);
+  }
+  if (scalar) {
+    return pair(wide, llvm::Constant::getNullValue(lane_type(accumulator_bits)), accumulator_bits);
   }
   return wide;
 }
