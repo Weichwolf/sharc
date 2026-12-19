@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <optional>
 #include <sharc/core.hpp>
 #include <stdexcept>
 #include <string_view>
@@ -26,22 +27,26 @@ constexpr std::uint32_t px1 = 6;
 constexpr std::uint32_t px2 = 2;
 
 struct Fixture {
-  unsigned register_code;
+  std::optional<unsigned> register_code;
   std::uint32_t count;
 };
 
-// Programming Reference 2.4, Type 12a and Table 10-2.
-constexpr std::array cases{Fixture{.register_code = 0x68, .count = lcntr},
+// Programming Reference 2.4, Type 12a, Type 13a and Table 10-2.
+constexpr std::array cases{Fixture{.register_code = std::nullopt, .count = lcntr},
+                           Fixture{.register_code = 0x68, .count = lcntr},
                            Fixture{.register_code = 0x6e, .count = tperiod},
                            Fixture{.register_code = 0x6f, .count = tcount},
                            Fixture{.register_code = 0x6c, .count = px1},
                            Fixture{.register_code = 0x6d, .count = px2}};
 
-constexpr auto instructions(unsigned source, std::uint32_t units) {
+constexpr auto instructions(Fixture input, std::uint32_t units) {
   constexpr std::uint64_t register_count = 0x0d0000000000;
+  constexpr std::uint64_t do_until_lce = 0x0e1e00000000;
   constexpr unsigned source_shift = 32;
-  const auto setup = register_count | (std::uint64_t{source} << source_shift) |
-                     (std::uint64_t{body_instructions} * units);
+  const auto operation =
+      input.register_code ? register_count | (std::uint64_t{*input.register_code} << source_shift)
+                          : do_until_lce;
+  const auto setup = operation | (std::uint64_t{body_instructions} * units);
   return std::array<std::uint64_t, body_instructions + 2>{setup, fixture::add(0, 0, 1)};
 }
 
@@ -79,7 +84,7 @@ void check_setup(const sharc::Registers &registers, Entry entry, std::uint32_t c
             registers.loop_counter_depth == 1 && registers.pc_stack_pointer == 1 &&
             registers.loop_address_stack[0] == (counted_loop | entry.end()) &&
             registers.loop_counter_stack[0] == count && registers.pc_stack[0] == head,
-        "The Type 12a setup did not capture the named source in both loop counters");
+        "The counted setup did not capture the source value in both loop counters");
 }
 
 void idle_timer_case(fixture::Program &program,
@@ -90,7 +95,7 @@ void idle_timer_case(fixture::Program &program,
   sharc::Core core(program.memory(), mode);
   seed(core, image, entry, false);
   const auto initial_px = core.registers().px;
-  check(completed(core.run(1), 1, 1), "The Type 12a setup did not retire in one clock");
+  check(completed(core.run(1), 1, 1), "The counted setup did not retire in one clock");
   check_setup(core.registers(), entry, count);
   const auto saved = core.save();
   const auto body = body_instructions * count;
@@ -141,9 +146,9 @@ void wide_period_case(fixture::Program &program,
 }
 
 void run(Fixture input, sharc::ExecutionMode mode, bool prepare_only) {
-  fixture::Program program(instructions(input.register_code, 1));
+  fixture::Program program(instructions(input, 1));
   sharc::CodeSpan visa;
-  for (auto word : instructions(input.register_code, visa_units)) { fixture::append(visa, word); }
+  for (auto word : instructions(input, visa_units)) { fixture::append(visa, word); }
   fixture::add_visa_code(program, visa_entry, visa.parcels);
   program.code.variants.front().entries.push_back(visa_entry);
   const auto image = fixture::compile(program.code, mode);
@@ -301,7 +306,7 @@ int main(int argc, char **argv) try {
     for (const auto &one : cases) { run(one, mode, prepare_only); }
     nested_visa(mode, prepare_only);
   }
-  std::cout << "Type 12a count sources and separated VISA loops "
+  std::cout << "Type 12a and 13a count sources and separated VISA loops "
             << (prepare_only ? "prepared" : "verified") << '\n';
 } catch (const std::exception &error) {
 

@@ -1466,7 +1466,8 @@ bool visa_classic_lowering(const Instruction &op) {
   const auto base_condition = term & condition_without_complement;
   const auto displacement = op.word & maximum_pc;
   const bool supported_term = base_condition <= shifter_zero || base_condition == test_flag ||
-                              base_condition == fifo_full || term == true_condition;
+                              base_condition == fifo_full || term == loop_counter_expired ||
+                              term == true_condition;
   const bool forward_status =
       supported_term && displacement >= word_parcels && displacement <= maximum_pc / 2;
   return (op.type == conditional_loop_type && (flag_condition(term) || forward_status)) ||

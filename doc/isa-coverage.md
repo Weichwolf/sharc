@@ -114,6 +114,9 @@ complements. Installed mixed-width loops check opposing status samples on
 adjacent instructions, grouped clocks and snapshot replay in both numerical
 modes. A forward DO FOREVER repeats with an inactive FLAG and exits through
 an explicit early FLAG abort with the correct branch refill.
+Forward full-width VISA Type 13a `DO UNTIL LCE` uses the existing `LCNTR`.
+The installed Classic and VISA fixtures check count capture, both loop stacks,
+the PC stack, exact retirement and saved-state replay in both numerical modes.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction
