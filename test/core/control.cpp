@@ -3125,28 +3125,53 @@ void visa_overflow_loops() {
   }
 }
 
-void visa_shifter_loop(sharc::ExecutionMode mode, bool complement, bool mixed_width) {
+struct VisaShifterSample {
+  std::uint64_t condition;
+  std::uint32_t astat_mask;
+  std::uint64_t sampled;
+  std::uint64_t competing;
+  std::array<std::int32_t, 2> results;
+};
+
+constexpr VisaShifterSample zero_sample{
+    .condition = 8,
+    .astat_mask = 0x1000,
+    .sampled = 0x013e00200536,   // R5 = LSHIFT R3 BY R6.
+    .competing = 0x013e00200726, // R7 = LSHIFT R2 BY R6.
+    .results = {0, 1},
+};
+
+// PRM 2.4 p. 11-82. LEFTZ yields 32 and sets SV on zero, and yields
+// 31 with SV clear when the low bit is set.
+constexpr VisaShifterSample overflow_sample{
+    .condition = 7,
+    .astat_mask = 0x800,
+    .sampled = 0x013e00288530,   // R5 = LEFTZ R3.
+    .competing = 0x013e00288720, // R7 = LEFTZ R2.
+    .results = {32, 31},
+};
+
+void visa_shifter_loop(sharc::ExecutionMode mode,
+                       VisaShifterSample sample,
+                       bool complement,
+                       bool mixed_width) {
   constexpr std::uint32_t entry = 0x120940;
   constexpr std::uint64_t loop = 0x0e000000000c;
   constexpr unsigned int condition_shift = 33;
-  constexpr std::uint64_t sz = 8;
-  constexpr std::uint64_t not_sz = 24;
-  constexpr std::uint32_t astat_sz = 0x1000;
+  constexpr std::uint64_t complement_bit = 16;
   constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
-  constexpr std::uint64_t sample_shift = 0x013e00200536;    // R5 = LSHIFT R3 BY R6.
-  constexpr std::uint64_t competing_shift = 0x013e00200726; // R7 = LSHIFT R2 BY R6.
   const auto prefix_parcels = mixed_width ? 3U : 0U;
   const auto prefix_instructions = mixed_width ? 2U : 0U;
-  const auto condition = complement ? not_sz : sz;
+  const auto condition = sample.condition | (complement ? complement_bit : 0U);
   sharc::CodeSpan span;
   fixture::append(span, (loop + prefix_parcels) | (condition << condition_shift));
   if (mixed_width) {
     fixture::append(span, compact_nop, fixture::Width::short_word);
     fixture::append(span, compact_immediate, fixture::Width::wide_word);
   }
-  fixture::append(span, sample_shift);
-  fixture::append(span, competing_shift);
+  fixture::append(span, sample.sampled);
+  fixture::append(span, sample.competing);
   fixture::append(span, fixture::add(3, 3, 4));
   fixture::append(span, 0);
   fixture::append(span, compact_nop, fixture::Width::short_word);
@@ -3161,9 +3186,10 @@ void visa_shifter_loop(sharc::ExecutionMode mode, bool complement, bool mixed_wi
   core.reset(entry, sharc::InstructionSet::visa);
   auto initial = core.registers();
   const auto raw = visa_forward_arithmetic::raw;
-  const auto competing = raw(complement ? 0 : 1);
-  initial.pe[0].data[0][2] = competing;
-  initial.pe[0].data[0][3] = raw(complement ? 0 : 1);
+  const auto initial_source = complement ? 0 : 1;
+  const auto competing = raw(sample.results.at(static_cast<std::size_t>(initial_source)));
+  initial.pe[0].data[0][2] = raw(initial_source);
+  initial.pe[0].data[0][3] = raw(initial_source);
   initial.pe[0].data[0][4] = raw(complement ? 1 : -1);
   fixture::install(core, image, initial);
 
@@ -3171,29 +3197,31 @@ void visa_shifter_loop(sharc::ExecutionMode mode, bool complement, bool mixed_wi
   const auto first_turn = 5 + prefix_instructions;
   check(fixture::completed(core.run(first_turn), first_turn, first_turn) &&
             core.registers().pc == entry + 3 && core.registers().loop_address_depth == 1 &&
-            core.registers().pe[0].data[0][5] == raw(complement ? 0 : 1),
-        "VISA shifter loop did not repeat after the first SZ sample");
+            core.registers().pe[0].data[0][5] == competing,
+        "VISA shifter loop did not repeat after the first status sample");
   const auto before_sample = 1 + prefix_instructions;
   const auto continuation = entry + 15 + prefix_parcels;
-  const auto result = raw(complement ? 1 : 0);
+  const auto result = raw(sample.results.at(static_cast<std::size_t>(1 - initial_source)));
   check(fixture::completed(core.run(before_sample), before_sample, before_sample) &&
             core.registers().pc == entry + 6 + prefix_parcels &&
             core.registers().loop_address_depth == 1 &&
             core.registers().pe[0].data[0][5] == result &&
-            (core.registers().pe[0].astat & astat_sz) == (complement ? 0 : astat_sz),
-        "VISA shifter loop did not retain the second LSHIFT result before sampling");
+            (core.registers().pe[0].astat & sample.astat_mask) ==
+                (complement ? 0 : sample.astat_mask),
+        "VISA shifter loop did not retain the second result before sampling");
   const auto sampled = core.save();
   // PRM 2.4 Table 4-15 samples on the third-to-last instruction. The
-  // preceding shift supplies SZ while this instruction writes its opposite.
+  // preceding operation supplies the flag while this one writes its opposite.
   check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == entry + 9 + prefix_parcels,
         "VISA shifter loop did not issue the competing shift in one clock");
   check(core.registers().loop_address_depth == 0,
-        "VISA shifter loop did not terminate using the preceding SZ sample");
+        "VISA shifter loop did not terminate using the preceding status sample");
   check(core.registers().faddr == continuation,
         "VISA shifter loop did not redirect Fetch1 to the compact continuation");
   check(core.registers().pe[0].data[0][7] == competing &&
-            (core.registers().pe[0].astat & astat_sz) == (complement ? astat_sz : 0),
-        "The competing LSHIFT did not write the opposite SZ after the sample");
+            (core.registers().pe[0].astat & sample.astat_mask) ==
+                (complement ? sample.astat_mask : 0),
+        "The competing instruction did not write the opposite flag after the sample");
   check(fixture::completed(core.run(2), 2, 4) && core.registers().pc == continuation &&
             core.registers().pc_stack_pointer == 0 &&
             core.registers().pe[0].data[0][3] == raw(complement ? 2 : -1),
@@ -3210,11 +3238,11 @@ void visa_shifter_loop(sharc::ExecutionMode mode, bool complement, bool mixed_wi
         "Grouped retirement changed the VISA shifter loop");
 }
 
-void visa_shifter_loops() {
+void visa_shifter_loops(VisaShifterSample sample) {
   for (const auto mode : fixture::numeric_modes) {
     for (const bool complement : {false, true}) {
-      visa_shifter_loop(mode, complement, false);
-      visa_shifter_loop(mode, complement, true);
+      visa_shifter_loop(mode, sample, complement, false);
+      visa_shifter_loop(mode, sample, complement, true);
     }
   }
 }
@@ -7187,7 +7215,8 @@ int main(int argc, char **argv) {
     const auto loop_conditions = fixture::run_test([] {
       visa_carry_loops();
       visa_overflow_loops();
-      visa_shifter_loops();
+      visa_shifter_loops(zero_sample);
+      visa_shifter_loops(overflow_sample);
     });
     return loop_conditions == 0 ? run_control_suite() : loop_conditions;
   }
@@ -7198,9 +7227,11 @@ int main(int argc, char **argv) {
       visa_carry_loops();
     } else if (option == "--visa-overflow-loops") {
       visa_overflow_loops();
+    } else if (option == "--visa-shifter-overflow-loops") {
+      visa_shifter_loops(overflow_sample);
     } else {
       check(option == "--visa-shifter-loops", "Unknown loop fixture option");
-      visa_shifter_loops();
+      visa_shifter_loops(zero_sample);
     }
   });
 }
