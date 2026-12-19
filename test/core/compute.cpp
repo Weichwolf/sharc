@@ -11,6 +11,7 @@
 #include <sharc/core.hpp>
 #include <sstream>
 #include <string_view>
+#include <vector>
 
 namespace {
 struct Case {
@@ -164,6 +165,91 @@ void fixed_multiplier() {
         fixture::check(fixture::completed(core.run_until(deadline), 1, 1) &&
                            core.registers() == expected,
                        test.name);
+      }
+    }
+  }
+}
+
+constexpr std::uint32_t srcu_mode = 1U << 2;
+constexpr std::uint32_t simd_mode = 1U << 21;
+constexpr std::uint32_t visa_swap_entry = 0x120000;
+constexpr std::uint64_t mr0f = 0x013e00400000;
+constexpr std::uint64_t set_swap = 0x140200000000 | srcu_mode;
+constexpr std::uint64_t clear_swap = 0x142200000000 | srcu_mode;
+constexpr std::array swap_words{
+    set_swap, mr0f, mr0f | 0x100, clear_swap, mr0f | 0x200, mr0f | 0x300};
+constexpr std::array<std::array<std::uint32_t, 2>, 2> multiplier_low{{{5, 19}, {37, 83}}};
+constexpr unsigned mr_raw_shift = 8;
+
+void check_multiplier_banks(const sharc::Registers &initial, const sharc::Registers &final) {
+  for (std::size_t lane = 0; lane < multiplier_low.size(); ++lane) {
+    const bool active = initial.mode1 == simd_mode || lane == 0;
+    const auto normal = active ? multiplier_low[lane][0] << mr_raw_shift : 0U;
+    const auto swapped = active ? multiplier_low[lane][1] << mr_raw_shift : 0U;
+    const auto &data = final.pe[lane].data[0];
+    fixture::check(data[0] == normal && data[1] == swapped && data[2] == swapped &&
+                       data[3] == normal &&
+                       final.pe[lane].multiplier == initial.pe[lane].multiplier,
+                   "SRCU did not preserve the old naming for just one transfer");
+  }
+}
+
+void verify_multiplier_swap(sharc::Core &core, sharc::InstructionSet set, std::uint32_t mode1) {
+  const auto entry = set == sharc::InstructionSet::isa ? fixture::code_address : visa_swap_entry;
+  const auto stride = set == sharc::InstructionSet::isa ? 1U : 3U;
+  constexpr unsigned first_read_clock = 3;
+  constexpr unsigned total_clocks = 8;
+  core.reset(entry, set);
+  auto registers = core.registers();
+  registers.mode1 = mode1;
+  for (std::size_t lane = 0; lane < multiplier_low.size(); ++lane) {
+    registers.pe[lane].multiplier[0].low = multiplier_low[lane][0];
+    registers.pe[lane].multiplier[1].low = multiplier_low[lane][1];
+  }
+  core.set_registers(registers);
+  const auto initial = core.save();
+  fixture::check(fixture::completed(core.run(1), 1, 1) &&
+                     core.registers().mode1 == (mode1 | srcu_mode) &&
+                     core.registers().pc == entry + stride,
+                 "The SRCU set refused its decoded MR0F successor");
+  const auto pending = core.save();
+  fixture::check(fixture::completed(core.run_until(first_read_clock), 1, 2) &&
+                     core.registers().pe[0].data[0][0] == (multiplier_low[0][0] << mr_raw_shift),
+                 "The held MR0F transfer used the new bank or lost its Decode hold");
+  fixture::check(fixture::completed(core.run_until(total_clocks), swap_words.size() - 2, 5),
+                 "The SRCU continuation failed to finish on its expected clock");
+  const auto final = core.state();
+  fixture::check(final.registers.mode1 == mode1 &&
+                     final.registers.pc == entry + stride * swap_words.size(),
+                 "Clearing SRCU lost the mode value or instruction width");
+  check_multiplier_banks(registers, final.registers);
+  core.restore(pending);
+  fixture::check(fixture::completed(core.run_until(total_clocks), swap_words.size() - 1, 7) &&
+                     core.state() == final,
+                 "The restored pending SRCU change selected a different bank");
+  core.restore(initial);
+  fixture::check(fixture::completed(core.run(swap_words.size()), swap_words.size(), total_clocks) &&
+                     core.state() == final,
+                 "Grouped SRCU retirement changed data or clock progression");
+}
+
+void multiplier_swap_successor() {
+  fixture::Program program(swap_words);
+  sharc::CodeSpan parcels;
+  for (const auto word : swap_words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa_swap_entry, parcels.parcels);
+  program.code.variants.front().entries.push_back(visa_swap_entry);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = sharc::Core::compile(
+        program.code,
+        {.mode = mode,
+         .callbacks = {},
+         .mode1_contexts = std::vector{0U, srcu_mode, simd_mode, simd_mode | srcu_mode}});
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      for (const auto mode1 : {0U, simd_mode}) {
+        sharc::Core core(program.memory(), mode);
+        static_cast<void>(core.install(native, fixture::Program::variant_id));
+        verify_multiplier_swap(core, set, mode1);
       }
     }
   }
@@ -327,11 +413,16 @@ void accumulator_continuation() {
 }
 } // namespace
 
-int main() {
-  return fixture::run_test([] {
+int main(int argc, char **argv) {
+  return fixture::run_test([&] {
+    if (argc == 2 && std::string_view(argv[1]) == "--srcu-only") {
+      multiplier_swap_successor();
+      return;
+    }
     computations();
     shifts();
     fixed_multiplier();
+    multiplier_swap_successor();
     fixed_multifunction();
     multifunction_returns();
     accumulator_continuation();

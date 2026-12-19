@@ -830,6 +830,10 @@ std::uint32_t mode_write_successor_mask(const Instruction &op) {
       op.compute.kind == ComputeKind::none) {
     return supported_mode_data_bits;
   }
+  if (op.type == conditional_compute_type && op.compute.kind == ComputeKind::mr_transfer &&
+      branch_condition(op) == true_condition) {
+    return multiplier_swap_mode;
+  }
   // Literal register writes and absolute transfers do not use ALU saturation.
   // Other MODE1 bits can still select banks, lanes or transfer widths.
   if (op.type == immediate_move_type) { return saturation_mode; }
@@ -3004,7 +3008,7 @@ void Lowering::write_mode(const Values &values,
     auto *pending = load(64, delayed_target_slot);
     const auto next = addresses_.find(next_pc(op));
     if (next != addresses_.end()) {
-      // The already decoded successor must be independent of the older mode.
+      // The successor either ignores the change or has an explicit issue context.
       const auto &successor = instructions_[next->second];
       const auto compatible = mode_write_successor_mask(successor);
       if (compatible != 0) {

@@ -445,6 +445,13 @@ saturation, clear, and MR0/MR1/MR2 transfers. Native code carries both logical
 `test/core/compute.cpp` checks generated independent expectations in Strict and
 FastFP32, with SISD, SIMD, and both bank selections. A multiply-accumulate sequence
 also checks conditional write suppression and snapshot replay across owner bounds.
+When MODE1 changes SRCU, an immediately following unconditional Classic or
+full-width VISA MR transfer uses the old bank names through the Decode hold.
+The next instruction uses the new names. Installed tests verify both swap
+directions, physical accumulator preservation, SISD/SIMD and snapshot replay.
+The old naming is independently observed in the
+[CCES ADSP-21489 simulator probe](https://raw.githubusercontent.com/ymatrix1/nd-matrix-1/main/docs/research/sharc-core-facts-probes.md).
+The Decode hold follows the Programming Reference rev. 2.4, p. A-34.
 The fixed multifunction packets from Programming Reference Table 12-12 include
 multiply or accumulate with ADD, SUB or AVG, plus the multiply/ADD/SUB
 butterfly. Installed-image expectations check both lanes and numerical modes,
