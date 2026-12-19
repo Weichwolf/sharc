@@ -1137,6 +1137,9 @@ word's parity and clears the discarded bits. Signed saturation tests whether
 the truncated word sign-extends to the original 80-bit value, then clamps an
 out-of-range value according to its wide sign. The numeric fixtures cover
 ties, saturation boundaries and accumulator continuation.
+SISD fixed-point products widen the active lane's operands and multiply them
+as scalars. The product extends to 80 bits before fractional scaling and the
+normal accumulator and flag updates.
 
 `test/isa/fixed.cpp` obtains 116 paired-lane expectations from the independent
 Python reference and executes them under both numerical identities, both register
