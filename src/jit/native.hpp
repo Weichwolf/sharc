@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <sharc/core.hpp>
+#include <sharc/memory.hpp>
 #include <span>
 #include <string>
 #include <string_view>
@@ -255,7 +256,8 @@ enum class NativeExit : std::uint8_t {
   unsupported_lirptl_write,
   unsupported_status_stack,
   owner_io,
-  unsupported_pipeline_address
+  unsupported_pipeline_address,
+  unsupported_pc_pop
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

@@ -411,6 +411,13 @@ counts, snapshots and precise refusal at the stack limits. The instructions
 may include FLUSH CACHE. The flush starts only after the stack operation
 retires. Other combined stack opcodes and hardware overflow effects remain open.
 
+Classic and full-width VISA Type 20a POP PCSTK move the PC stack pointer
+and retain the stored cells. POP PCSTK with FLUSH CACHE retires both
+operations together. Installed tests check an immediately following PCSTK
+read, full and empty status, internal and external cache effect clocks,
+and exact replay. An empty stack or an owned interrupt continuation
+refuses the explicit pop before changing either operation's state.
+
 Classic and full-width VISA Type 20a FLUSH CACHE invalidate the tracked cache
 after one processor clock from internal RAM or two from external memory. The
 next retired instruction cannot use the program data bus. Snapshots retain

@@ -160,6 +160,7 @@ constexpr std::uint64_t flush_cache_bit = std::uint64_t{1} << 33;
 constexpr std::uint64_t flush_cache_word = 0x170200000000;
 constexpr std::uint64_t push_status_word = 0x172000000000;
 constexpr std::uint64_t pop_status_word = 0x171000000000;
+constexpr std::uint64_t pop_pc_word = 0x170400000000;
 constexpr unsigned direct_branch_type = 8;
 constexpr unsigned computed_branch_type = 9;
 constexpr unsigned return_branch_type = 11;
@@ -594,6 +595,10 @@ bool status_stack_operation(const Instruction &op) {
   return op.type == stack_cache_type && (word == push_status_word || word == pop_status_word);
 }
 
+bool pops_pc(const Instruction &op) {
+  return op.type == stack_cache_type && (op.word & ~flush_cache_bit) == pop_pc_word;
+}
+
 bool pops_status(const Instruction &op) {
   return op.type == stack_cache_type && (op.word & ~flush_cache_bit) == pop_status_word;
 }
@@ -730,7 +735,7 @@ bool inactive_emulator_idle(const Instruction &op) {
 bool flush_cache(const Instruction &op) {
   return op.type == stack_cache_type &&
          (op.word == flush_cache_word ||
-          ((op.word & flush_cache_bit) != 0 && status_stack_operation(op)));
+          ((op.word & flush_cache_bit) != 0 && (status_stack_operation(op) || pops_pc(op))));
 }
 
 bool program_data_access(const Instruction &op) {
@@ -1463,13 +1468,13 @@ bool visa_classic_lowering(const Instruction &op) {
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
          op.type == immediate_move_type || op.type == index_modify_type ||
          op.type == immediate_shift_type || op.type == system_bit_type || op.type == nop_type ||
-         status_stack_operation(op) || flush_cache(op);
+         status_stack_operation(op) || pops_pc(op) || flush_cache(op);
 }
 
 void validate_classic_fields(const Instruction &instruction, std::string_view identity) {
   if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction) ||
       inactive_emulator_idle(instruction) || flush_cache(instruction) ||
-      status_stack_operation(instruction)) {
+      (status_stack_operation(instruction) || pops_pc(instruction))) {
     return;
   }
   if (instruction.type == index_modify_type) { return; }
@@ -2464,6 +2469,7 @@ private:
   void apply_pc_stack_pointer(Values &values, llvm::Value *enabled);
   void apply_pc_stack_stall(Values &values, llvm::Value *stall);
   void guard_pc_stack_write(const Values &values, const Instruction &op, bool partial);
+  void explicit_pc_pop(Values &values, const Instruction &op, bool partial);
   void guard_pc_stack_pointer_write(const Values &values,
                                     const Instruction &op,
                                     llvm::Value *enabled,
@@ -4303,6 +4309,10 @@ void Lowering::instruction(Values &values,
     return;
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
+  if (pops_pc(op)) {
+    explicit_pc_pop(values, op, partial);
+    return;
+  }
   if (status_stack_operation(op)) {
     status_stack_instruction(values, op, partial, stall);
     return;
@@ -5319,6 +5329,18 @@ void Lowering::guard_pc_stack_write(const Values &values, const Instruction &op,
   auto *refused = builder_.CreateAnd(selected, builder_.CreateAnd(occupied, owned));
   instruction_guard(
       values, op, builder_.CreateNot(refused), partial, NativeExit::unsupported_pc_stack_write);
+}
+
+void Lowering::explicit_pc_pop(Values &values, const Instruction &op, bool partial) {
+  auto *depth = pc_stack_depth(values);
+  auto *valid = pc_stack_top_present(depth);
+  if (stack_pointer_effects_) {
+    valid = builder_.CreateAnd(valid, builder_.CreateIsNull(pending_pc_stack(values)));
+  }
+  instruction_guard(values, op, valid, partial, NativeExit::unsupported_pc_pop);
+  guard_pc_stack_write(values, op, partial);
+  values[pc_stack_depth_value] = builder_.CreateSub(depth, builder_.getInt32(1));
+  stack_status(values);
 }
 
 void Lowering::guard_loop_counter_write(const Values &values, const Instruction &op, bool partial) {
@@ -8969,7 +8991,7 @@ void Lowering::emit() {
                    !loop_tests_.empty() || !jump_refills_.empty() ||
                    std::ranges::any_of(instructions_, [this](const auto &op) {
                      return op.type == return_branch_type || call_branch_instruction(op) ||
-                            loop_return_at(op.address, reentry_calls_) != nullptr;
+                            pops_pc(op) || loop_return_at(op.address, reentry_calls_) != nullptr;
                    });
   costs_ = block_costs();
   plan_loops();
@@ -9210,11 +9232,11 @@ DelayPlan plan_delay_slots(const InstructionMap &code, std::string_view identity
       if (loop_setup(instruction)) {
         reject(instruction, identity, FaultReason::unsupported_instruction, "DO in a delay slot");
       }
-      if (flush_cache(instruction)) {
+      if (flush_cache(instruction) || pops_pc(instruction)) {
         reject(instruction,
                identity,
                FaultReason::unsupported_instruction,
-               "FLUSH CACHE in a delay slot is not lowered");
+               "FLUSH CACHE or POP PCSTK in a delay slot is not lowered");
       }
       if (branch(instruction) && (i != 1 || !complementary_jumps(op, instruction))) {
         reject(instruction, identity, FaultReason::invalid_encoding, "branch in a delay slot");

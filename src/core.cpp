@@ -716,6 +716,9 @@ struct Core::Impl {
         result = fail(FaultReason::unsupported_feature,
                       "PC stack underflow, overflow or tagged continuation is not implemented");
         break;
+      case detail::NativeExit::unsupported_pc_pop:
+        result = encoded_failure(control, "PC stack pop requires an occupied, settled pointer");
+        break;
       case detail::NativeExit::unsupported_status_stack:
         result = encoded_failure(control, "status stack overflow or underflow");
         break;

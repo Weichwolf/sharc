@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "../support/check.hpp"
+#include "../support/isa.hpp"
+
+#include <array>
+#include <cstdint>
+#include <sharc/core.hpp>
+#include <sharc/memory.hpp>
+#include <string_view>
+
+namespace {
+
+using fixture::check;
+using fixture::completed;
+constexpr std::uint64_t pop = 0x170400000000;
+constexpr std::uint64_t pop_and_flush = 0x170600000000;
+constexpr std::uint64_t nop = 0;
+constexpr std::uint64_t read_pcstk = 0x767e00000000; // R0 = PCSTK.
+constexpr std::uint32_t internal = 0x88000;
+constexpr std::uint32_t external_visa = 0x240000;
+constexpr std::uint32_t cache_cell = 0x94000;
+constexpr std::uint64_t pm_load = 0x120000000000 | cache_cell;
+constexpr std::uint32_t pc_empty = 1U << 22;
+constexpr std::uint32_t pc_full = 1U << 21;
+constexpr std::uint32_t call_tag = 1U << 24;
+constexpr std::uint32_t untouched_sticky = 1U << 12;
+constexpr std::uint32_t sticky_mask = pc_empty | pc_full | untouched_sticky;
+constexpr std::uint8_t full = sharc::Registers::pc_stack_capacity;
+constexpr sharc::InterruptRequest irq{.source = 4, .vector = 0x8c010};
+constexpr std::uint32_t enable_interrupts = 1U << 12;
+constexpr std::uint32_t mask_irq = 1U << 4;
+
+struct Entry {
+  std::uint32_t pc;
+  sharc::InstructionSet set;
+  unsigned width;
+};
+
+constexpr Entry classic{.pc = internal, .set = sharc::InstructionSet::isa, .width = 1};
+constexpr Entry visa{.pc = external_visa, .set = sharc::InstructionSet::visa, .width = 3};
+
+fixture::Program program() {
+  constexpr std::array words{pop, read_pcstk, pop, nop, pm_load, pop_and_flush, nop, nop, pm_load};
+  fixture::Program result(words, internal);
+  result.add_span(irq.vector, std::array{pop, nop});
+  sharc::CodeSpan span;
+  for (const auto word : words) { fixture::append(span, word); }
+  fixture::add_visa_code(result, external_visa, span.parcels);
+  auto &variant = result.code.variants.front();
+  variant.interrupt_vectors = {irq};
+  variant.entries.insert(variant.entries.end(),
+                         {internal + 4, external_visa, external_visa + (4 * visa.width)});
+  variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
+                                    .first = cache_cell,
+                                    .count = 1,
+                                    .storage_id = fixture::Program::storage_id,
+                                    .byte_stride = fixture::Program::word_bytes,
+                                    .writable = false,
+                                    .initialized = true});
+  return result;
+}
+
+sharc::Registers initialize(sharc::Core &core, Entry entry, std::uint8_t depth) {
+  core.reset(entry.pc, entry.set);
+  auto registers = core.registers();
+  registers.pc_stack_pointer = depth;
+  constexpr std::uint32_t oldest = 0x1234;
+  constexpr std::uint32_t previous = 0x1578;
+  constexpr std::uint32_t newest = 0x1abc;
+  registers.pc_stack[0] = call_tag | oldest;
+  registers.pc_stack[full - 2] = call_tag | previous;
+  registers.pc_stack[full - 1] = call_tag | newest;
+  registers.pe[0].stky = untouched_sticky | (depth == full ? pc_full : 0);
+  core.set_registers(registers);
+  return core.registers();
+}
+
+void plain_pop(sharc::Core &core, Entry entry, std::uint8_t depth) {
+  const auto before = initialize(core, entry, depth);
+  const auto start = core.save();
+  check(completed(core.run_until(core.state().progress.base_cycles + 1), 1, 1) &&
+            core.registers().pc == entry.pc + entry.width &&
+            core.registers().pc_stack_pointer == depth - 1 &&
+            core.registers().pc_stack == before.pc_stack,
+        "The explicit pop changed storage, missed the deadline, or redirected execution");
+  const auto popped = core.registers();
+  const auto flags = untouched_sticky | (depth == 1 ? pc_empty : 0);
+  check((popped.pe[0].stky & sticky_mask) == flags && popped.pe[1] == before.pe[1] &&
+            popped.status_depth == before.status_depth && popped.irptl == before.irptl,
+        "Explicit PC stack pop changed unrelated state or retained a stale full/empty bit");
+  const auto expected_word = depth == 1 ? 0x3ffffffU : before.pc_stack[depth - 2];
+  check(completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][0] == (std::uint64_t{expected_word} << 8),
+        "An immediate PCSTK read did not see the new top");
+  const auto final = core.state();
+  core.restore(start);
+  check(completed(core.run(2), 2, 2) && core.state() == final,
+        "Grouped execution or replay changed the explicit pop");
+}
+
+void pop_flush(sharc::Core &core, Entry entry) {
+  entry.pc += 4 * entry.width;
+  const auto before = initialize(core, entry, 1);
+  check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+        "The program read did not mark cache validity unknown");
+  check(completed(core.run(1), 1, 1) && core.registers().pc_stack_pointer == 0 &&
+            core.registers().pc_stack == before.pc_stack &&
+            core.instruction_cache().invalidation_pending,
+        "POP PCSTK and FLUSH CACHE did not retire together");
+  const auto pending = core.save();
+  const bool internal_clock = entry.set == sharc::InstructionSet::isa;
+  check(completed(core.run(1), 1, 1) && core.instruction_cache().known_empty == internal_clock,
+        "The combined cache operation changed the first effect clock");
+  check(completed(core.run(1), 1, 1) && core.instruction_cache().known_empty,
+        "The combined cache operation missed the second effect clock");
+  const auto settled = core.state();
+  core.restore(pending);
+  check(completed(core.run(2), 2, 2) && core.state() == settled &&
+            core.instruction_cache().known_empty,
+        "The saved combined operation lost its cache deadline");
+}
+
+void empty_pop(sharc::Core &core, Entry entry) {
+  entry.pc += 4 * entry.width;
+  const auto before = initialize(core, entry, 0);
+  check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+        "The refusal fixture did not reach the explicit pop");
+  const auto progress = core.state().progress;
+  const auto result = core.run(1);
+  check(result.has_fault && result.progress == sharc::Progress{} &&
+            result.fault.address == entry.pc + entry.width &&
+            result.fault.instruction == pop_and_flush && core.state().progress == progress &&
+            core.registers().pc_stack == before.pc_stack &&
+            core.registers().pc_stack_pointer == 0 &&
+            !core.instruction_cache().invalidation_pending,
+        "An empty pop changed architectural state or issued its combined flush");
+}
+
+void interrupt_pop(sharc::Core &core) {
+  auto registers = initialize(core, classic, 0);
+  registers.mode1 |= enable_interrupts;
+  registers.imask |= mask_irq;
+  core.set_registers(registers);
+  core.latch_interrupt(irq.source);
+  check(core.interrupt_ready(irq), "The handler's interrupt could not enter");
+  core.interrupt(irq);
+  const auto entered = core.registers();
+  const auto progress = core.state().progress;
+  const auto result = core.run(1);
+  check(entered.pc_stack_pointer == 1 && result.has_fault && result.fault.address == irq.vector &&
+            result.fault.instruction == pop && core.registers() == entered &&
+            core.state().progress == progress,
+        "An explicit pop consumed an active interrupt continuation");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  return fixture::run_test([&] {
+    const bool prepare_only = argc == 2 && std::string_view(argv[1]) == "--prepare-only";
+    check(argc == 1 || prepare_only, "Expected optional --prepare-only");
+    auto test = program();
+    for (const auto mode : fixture::numeric_modes) {
+      if (prepare_only) {
+        static_cast<void>(sharc::Core::lower(test.code, {.mode = mode, .callbacks = {}}));
+        continue;
+      }
+      const auto native = fixture::compile(test.code, mode);
+      sharc::Core core(test.memory(), mode);
+      static_cast<void>(core.install(native, fixture::Program::variant_id));
+      for (const auto entry : {classic, visa}) {
+        plain_pop(core, entry, 1);
+        plain_pop(core, entry, full);
+        pop_flush(core, entry);
+        empty_pop(core, entry);
+      }
+      interrupt_pop(core);
+    }
+  });
+}
