@@ -360,6 +360,13 @@ IndexModify index_modify(const Instruction &instruction) {
           .reverse = (instruction.word & reverse) != 0};
 }
 
+bool counted_turn_index_update(const Instruction &op) {
+  if (op.type != index_modify_type) { return false; }
+  const auto modify = index_modify(op);
+  // I7 and I15 can publish a circular-buffer interrupt.
+  return modify.source == modify.destination && !modify.reverse && (modify.source & 7) != 7;
+}
+
 struct PipelineEffects {
   llvm::Value *stall{}, *tag{};
 };
@@ -8196,7 +8203,8 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
                   overlapping_short_tail(shape, fetch->second) ||
                   (shape.counted() && fetch->second.counted() &&
                    overlapping_tail(shape, fetch->second))) &&
-                 !modifies_index(op) && !dag_register(loaded_register(op)) && !writes_astat(op) &&
+                 (!modifies_index(op) || (shape.counted() && counted_turn_index_update(op))) &&
+                 !dag_register(loaded_register(op)) && !writes_astat(op) &&
                  !stack_register(loaded_register(op)) && !reads_emuclk(op) &&
                  !stack_register(data_source_register(op)) && !shift::fifo_transfer(op.compute);
         })) {
