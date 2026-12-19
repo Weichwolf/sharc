@@ -161,6 +161,7 @@ constexpr std::uint64_t flush_cache_word = 0x170200000000;
 constexpr std::uint64_t push_status_word = 0x172000000000;
 constexpr std::uint64_t pop_status_word = 0x171000000000;
 constexpr std::uint64_t pop_pc_word = 0x170400000000;
+constexpr auto pop_pc_status_word = pop_pc_word | pop_status_word;
 constexpr unsigned direct_branch_type = 8;
 constexpr unsigned computed_branch_type = 9;
 constexpr unsigned return_branch_type = 11;
@@ -592,15 +593,18 @@ bool loads_mode_from_memory(const Instruction &op) {
 
 bool status_stack_operation(const Instruction &op) {
   const auto word = op.word & ~flush_cache_bit;
-  return op.type == stack_cache_type && (word == push_status_word || word == pop_status_word);
+  return op.type == stack_cache_type &&
+         (word == push_status_word || word == pop_status_word || word == pop_pc_status_word);
 }
 
 bool pops_pc(const Instruction &op) {
-  return op.type == stack_cache_type && (op.word & ~flush_cache_bit) == pop_pc_word;
+  const auto word = op.word & ~flush_cache_bit;
+  return op.type == stack_cache_type && (word == pop_pc_word || word == pop_pc_status_word);
 }
 
 bool pops_status(const Instruction &op) {
-  return op.type == stack_cache_type && (op.word & ~flush_cache_bit) == pop_status_word;
+  const auto word = op.word & ~flush_cache_bit;
+  return op.type == stack_cache_type && (word == pop_status_word || word == pop_pc_status_word);
 }
 
 bool writes_mode(const Instruction &op) {
@@ -2473,7 +2477,7 @@ private:
   void apply_pc_stack_pointer(Values &values, llvm::Value *enabled);
   void apply_pc_stack_stall(Values &values, llvm::Value *stall);
   void guard_pc_stack_write(const Values &values, const Instruction &op, bool partial);
-  void explicit_pc_pop(Values &values, const Instruction &op, bool partial);
+  llvm::Value *guard_explicit_pc_pop(const Values &values, const Instruction &op, bool partial);
   void guard_pc_stack_pointer_write(const Values &values,
                                     const Instruction &op,
                                     llvm::Value *enabled,
@@ -4314,7 +4318,10 @@ void Lowering::instruction(Values &values,
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
   if (pops_pc(op)) {
-    explicit_pc_pop(values, op, partial);
+    auto *depth = guard_explicit_pc_pop(values, op, partial);
+    if (pops_status(op)) { status_stack_instruction(values, op, partial, stall); }
+    values[pc_stack_depth_value] = builder_.CreateSub(depth, builder_.getInt32(1));
+    stack_status(values);
     return;
   }
   if (status_stack_operation(op)) {
@@ -5335,7 +5342,8 @@ void Lowering::guard_pc_stack_write(const Values &values, const Instruction &op,
       values, op, builder_.CreateNot(refused), partial, NativeExit::unsupported_pc_stack_write);
 }
 
-void Lowering::explicit_pc_pop(Values &values, const Instruction &op, bool partial) {
+llvm::Value *
+Lowering::guard_explicit_pc_pop(const Values &values, const Instruction &op, bool partial) {
   auto *depth = pc_stack_depth(values);
   auto *valid = pc_stack_top_present(depth);
   if (stack_pointer_effects_) {
@@ -5343,8 +5351,7 @@ void Lowering::explicit_pc_pop(Values &values, const Instruction &op, bool parti
   }
   instruction_guard(values, op, valid, partial, NativeExit::unsupported_pc_pop);
   guard_pc_stack_write(values, op, partial);
-  values[pc_stack_depth_value] = builder_.CreateSub(depth, builder_.getInt32(1));
-  stack_status(values);
+  return depth;
 }
 
 void Lowering::guard_loop_counter_write(const Values &values, const Instruction &op, bool partial) {
