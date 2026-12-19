@@ -290,11 +290,15 @@ struct LoopPipeline {
   std::uint64_t interrupt_deadline{};
 
   [[nodiscard]] bool active() const {
+    return has_pending_effects() ||
+           std::ranges::any_of(frames, [](auto frame) { return frame != 0; });
+  }
+
+  [[nodiscard]] bool has_pending_effects() const {
     return short_loop[detail::short_remaining] != 0 ||
            short_loop[detail::short_parent_remaining] != 0 || refill != 0 ||
            short_counted_tail != 0 || short_parent_tail != 0 || return_tail != 0 ||
            std::ranges::any_of(counted_tails, [](auto tail) { return tail != 0; }) ||
-           std::ranges::any_of(frames, [](auto frame) { return frame != 0; }) ||
            std::ranges::any_of(calls, [](auto call) { return call != 0; });
   }
 
@@ -968,6 +972,7 @@ struct Core::Impl {
   void observe_pipeline(Progress retired);
   void observe_cache(const detail::ControlWords &control, Progress retired);
   [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
+  [[nodiscard]] bool visa_loop_blocks_interrupt() const noexcept;
   [[nodiscard]] bool interrupt_ready(const InterruptRequest &request) const noexcept;
   void latch_interrupt(std::uint8_t source) noexcept;
   [[nodiscard]] bool timer_interrupt_latched() const noexcept;
@@ -1426,6 +1431,42 @@ bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
   return impl_->interrupt_ready(request);
 }
 
+bool Core::Impl::visa_loop_blocks_interrupt() const noexcept {
+  if (state.instruction_set != InstructionSet::visa) { return false; }
+  const auto &registers = state.registers;
+  const auto depth = registers.loop_address_depth;
+  if (depth == 0) { return loops.active(); }
+  constexpr auto counted_long = 0xef000000U;
+  constexpr auto units = detail::fetch_address_units(InstructionSet::visa);
+  const auto loop = registers.loop_address_stack.front();
+  const auto frame = loops.frames.front();
+  const auto pc_slot = frame & detail::loop_pc_index_mask;
+  if (depth != 1 || registers.loop_counter_depth != 1 ||
+      (frame & ~detail::loop_pc_index_mask) != detail::loop_frame_live ||
+      (loop & ~detail::maximum_pc) != counted_long || pc_slot + 1 != registers.pc_stack_pointer ||
+      has_stack_pointer_history() || loops.retarget != 0 || loops.has_pending_effects()) {
+    return true;
+  }
+  const auto first = registers.pc_stack[pc_slot];
+  const auto last = loop & detail::maximum_pc;
+  const auto pc = registers.pc;
+  // A linear full-width prefix has the nominal parcel stride through Fetch1.
+  // A loop setup or endpoint already in that pipeline needs its own timing.
+  if (pc <= first || last < pc || last - pc <= units * detail::loop_fetch_distance ||
+      (last - first) % units != 0 || (pc - first) % units != 0) {
+    return true;
+  }
+  const auto packets = 1 + ((last - first) / units);
+  const auto &steps = installed->register_steps;
+  const auto key = instruction_key(variant, first);
+  const auto begin = std::ranges::partition_point(
+      steps, [key](const RegisterStep &step) { return step.address < key; });
+  if (begin == steps.end() || begin->address != key || begin->prefix < packets) { return true; }
+  return !std::ranges::all_of(std::span(begin, packets), [](const RegisterStep &step) {
+    return step.set == InstructionSet::visa && step.width == units;
+  });
+}
+
 bool Core::Impl::interrupt_ready(const InterruptRequest &request) const noexcept {
   constexpr unsigned first_maskable = 2;
   const auto &registers = state.registers;
@@ -1438,10 +1479,9 @@ bool Core::Impl::interrupt_ready(const InterruptRequest &request) const noexcept
   const auto sample = p1i_at_deferred_start && now != 0 ? now - 1 : now;
   const auto imask = interrupt_mask_effect.value(sample, registers.imask);
   const auto mode1 = interrupt_mode_effect.value(sample, registers.mode1);
-  const bool live_visa_loop = state.instruction_set == InstructionSet::visa &&
-                              (registers.loop_address_depth != 0 || loops.active());
-  if (executing || !installed || state.has_fault || live_visa_loop || sample < lirptl_mask_effect ||
-      delayed_target != 0 || loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
+  if (executing || !installed || state.has_fault || visa_loop_blocks_interrupt() ||
+      sample < lirptl_mask_effect || delayed_target != 0 ||
+      loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
       state.progress.base_cycles < loops.interrupt_deadline || transfer ||
       request.source < first_maskable || request.source == reserved_interrupt_source ||
       request.source >= detail::interrupt_source_count || (mode1 & interrupt_enable) == 0 ||
