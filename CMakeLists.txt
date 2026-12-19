@@ -3,6 +3,9 @@ cmake_minimum_required(VERSION 3.25)
 project(sharc VERSION 0.1.0 LANGUAGES C CXX)
 
 find_package(LLVM 19.1 REQUIRED CONFIG)
+if(APPLE)
+  include(cmake/LLVM19Darwin.cmake)
+endif()
 if(NOT LLVM_VERSION_MAJOR EQUAL 19)
   message(FATAL_ERROR "SHARC requires LLVM 19")
 endif()
@@ -23,7 +26,8 @@ option(SHARC_POISON_NATIVE_STATE "Check stale pinned fields during native execut
 # The preparation identity follows source contents, including uncommitted edits.
 set(identity_input "${LLVM_PACKAGE_VERSION};${CMAKE_CXX_COMPILER_ID};${CMAKE_CXX_COMPILER_VERSION};${CMAKE_C_COMPILER_ID};${CMAKE_C_COMPILER_VERSION};${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_PROCESSOR};${CMAKE_SIZEOF_VOID_P};${SHARC_POISON_NATIVE_STATE}")
 file(GLOB_RECURSE identity_sources CONFIGURE_DEPENDS src/*.cpp src/*.hpp src/*.c src/*.h include/*.hpp)
-list(APPEND identity_sources "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
+list(APPEND identity_sources "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/LLVM19Darwin.cmake")
 foreach(source IN LISTS identity_sources)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
   file(SHA256 "${source}" source_hash)
@@ -57,7 +61,11 @@ target_include_directories(sharc_core PUBLIC
   "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
   PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(sharc_core SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-llvm_map_components_to_libnames(llvm_libraries Support Core BitReader BitWriter OrcJIT native nativecodegen Passes Object DebugInfoDWARF)
+if(APPLE AND TARGET LLVM)
+  set(llvm_libraries LLVM)
+else()
+  llvm_map_components_to_libnames(llvm_libraries Support Core BitReader BitWriter OrcJIT native nativecodegen Passes Object DebugInfoDWARF)
+endif()
 target_link_libraries(sharc_core PRIVATE ${llvm_libraries})
 target_compile_options(sharc_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
 
