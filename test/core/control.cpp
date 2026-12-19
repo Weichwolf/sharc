@@ -2010,7 +2010,136 @@ void outer_fractional_range() {
   }
 }
 
+constexpr unsigned short_outer_taps = 8;
+constexpr unsigned short_outer_turns = 3;
+constexpr unsigned short_outer_instructions = 19;
+constexpr unsigned short_outer_redirect = 3;
+constexpr unsigned short_outer_first = 1 + short_outer_instructions;
+constexpr unsigned short_outer_first_clocks = short_outer_first + 1 + short_outer_redirect;
+constexpr unsigned short_outer_total = 2 + (short_outer_turns * short_outer_instructions);
+constexpr unsigned short_outer_clocks =
+    short_outer_total + short_outer_turns + ((short_outer_turns - 1) * short_outer_redirect);
+constexpr std::uint32_t short_outer_input = 0x90000;
+constexpr std::uint32_t short_outer_output = 0xa0000;
+constexpr std::uint32_t short_outer_coefficients = 0xd0000;
+constexpr auto short_outer_mode = fractional_outer_mode | (1U << 12);
+
+fixture::Program short_outer_mac_program() {
+  constexpr std::array<std::uint64_t, 15> words{
+      fixture::immediate(7, short_outer_turns),
+      0x713e09000000, // I2 = I0
+      0x160000000001, // MODIFY(I0,1)
+      0x013e00114000, // MRF = 0
+      0x248092000000, // R0 = DM(I2,M2), R4 = PM(I10,M10)
+      0x0c0007000001, // DO seven body packets
+      0x2480921bc004, // MRF = MRF + R0 * R4 (SSF), with both next operands
+      0x013e001bc004, // MRF = MRF + R0 * R4 (SSF)
+      0x013e0011d000, // MRF = RND MRF (SF)
+      0x013e00109300, // R3 = SAT MRF (SF)
+      0xa30300000000, // DM(0,I1) = R3
+      0x013e0002a770, // R7 = R7 - 1
+      0x160100000001, // MODIFY(I1,1)
+      0x072000fffff4, // IF NE JUMP to I2 = I0
+      0x008000000000, // IDLE
+  };
+  fixture::Program program(words);
+  constexpr std::uint64_t rti = 0x0b3e00000000;
+  program.add_span(outer_fixture_irq.vector, std::array{rti});
+  auto &variant = program.code.variants.front();
+  variant.interrupt_vectors.push_back(outer_fixture_irq);
+  variant.layout.ordinary_regions = true;
+  variant.layout.regions.push_back(
+      fixture::normal_region(0, fixture::word_count, outer_fixture_dm));
+  auto coefficients = fixture::normal_region(0, fixture::word_count, outer_fixture_pm);
+  coefficients.space = sharc::MemorySpace::program;
+  coefficients.writable = false;
+  variant.layout.regions.push_back(coefficients);
+  return program;
+}
+
+void fill_short_outer_coefficients(const fixture::Mapping &pm, std::uint32_t value) {
+  for (unsigned tap = 0; tap < short_outer_taps; ++tap) {
+    fixture::put_word(fractional_word(pm, short_outer_coefficients + tap), value);
+  }
+}
+
+sharc::Registers short_outer_registers() {
+  sharc::Registers state;
+  state.pc = fixture::code_address;
+  state.mode1 = short_outer_mode;
+  state.imask = 1U << outer_fixture_irq.source;
+  state.dag[0][0].index = short_outer_input + short_outer_taps - 1;
+  state.dag[0][1].index = short_outer_output;
+  state.dag[0][2].modifier = std::numeric_limits<std::uint32_t>::max();
+  state.dag[0][10] = {.index = short_outer_coefficients,
+                      .modifier = 1,
+                      .length = short_outer_taps,
+                      .base = short_outer_coefficients};
+  constexpr sharc::Accumulator inactive{.low = 0x10203040, .middle = 0x50607080, .high = 0xabcd};
+  state.pe[1].multiplier[0] = inactive;
+  return state;
+}
+
+void short_outer_mac() {
+  constexpr std::uint32_t half = 0x40000000;
+  constexpr std::uint32_t coefficient = 0x04000000;
+  constexpr std::uint32_t expected = 0x10000000;
+  constexpr std::uint32_t maximum = 0x7fffffff;
+  constexpr unsigned irq_pc = fixture::code_address + 1;
+  constexpr auto remaining = short_outer_total - short_outer_first;
+  constexpr auto remaining_clocks = short_outer_clocks - short_outer_first_clocks;
+  auto program = short_outer_mac_program();
+  const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  const fixture::Mapping pm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  for (unsigned word = 0; word < short_outer_taps + short_outer_turns - 1; ++word) {
+    fixture::put_word(fractional_word(dm, short_outer_input + word), half);
+  }
+  fill_short_outer_coefficients(pm, coefficient);
+  auto memory = program.memory(outer_fixture_dm, dm.bytes());
+  memory.regions.push_back({.storage_id = outer_fixture_pm, .bytes = pm.bytes(), .generation = 1});
+  const auto image =
+      sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = short_outer_mode});
+  sharc::Core core(memory);
+  const auto initial = short_outer_registers();
+  fixture::install(core, image, initial);
+  const auto start = core.save();
+  check(fixture::completed(core.run(short_outer_total), short_outer_total, short_outer_clocks),
+        "Short outer MAC changed instruction or clock totals");
+  const auto end = core.state();
+  check(end.registers.pe[1] == initial.pe[1], "The scalar MAC modified the inactive PE");
+  for (unsigned sample = 0; sample < short_outer_turns; ++sample) {
+    check(fixture::get_word(fractional_word(dm, short_outer_output + sample)) == expected,
+          "The short outer MAC produced an incorrect Q31 output");
+  }
+  core.restore(start);
+  for (unsigned step = 0; step < short_outer_total; ++step) {
+    const auto result = core.run(1);
+    check(!result.has_fault && result.progress.instructions == 1, "Scalar short MAC issue failed");
+  }
+  check(core.state() == end, "Short outer MAC disagrees with scalar register and clock state");
+  core.restore(start);
+  check(fixture::completed(core.run_until(short_outer_first_clocks),
+                           short_outer_first,
+                           short_outer_first_clocks) &&
+            core.registers().pc == irq_pc && core.interrupt_ready(outer_fixture_irq),
+        "The short outer MAC missed the first IRQ boundary");
+  const auto boundary = core.save();
+  core.interrupt(outer_fixture_irq);
+  check(!core.run(1).has_fault && core.registers().pc == irq_pc,
+        "Short outer MAC IRQ did not return to the original PC");
+  core.restore(boundary);
+  fill_short_outer_coefficients(pm, maximum);
+  check(fixture::completed(core.run(remaining), remaining, remaining_clocks),
+        "The wide path after the owner coefficient update changed guest progress");
+  for (unsigned sample = 0; sample < short_outer_turns; ++sample) {
+    const auto output = sample == 0 ? expected : maximum;
+    check(fixture::get_word(fractional_word(dm, short_outer_output + sample)) == output,
+          "The next native run did not observe the new coefficient words");
+  }
+}
+
 void additional_sequencer_cases() {
+  short_outer_mac();
   outer_counted_ring(false);
   outer_counted_ring(true);
   outer_fractional_range();
@@ -8078,6 +8207,8 @@ int main(int argc, char **argv) {
     } else if (option == "--outer-counted-ring") {
       outer_counted_ring(false);
       outer_counted_ring(true);
+    } else if (option == "--short-outer-mac") {
+      short_outer_mac();
     } else if (option == "--outer-fractional-range") {
       outer_fractional_range();
     } else if (option == "--mac-reduction") {

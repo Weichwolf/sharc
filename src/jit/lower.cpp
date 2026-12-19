@@ -1664,6 +1664,8 @@ struct OuterCountedLoop {
   const Instruction *backedge{};
   const LoopShape *body{};
   bool program_invariant{};
+  const Instruction *short_preload{};
+  unsigned input_index{}, input_step{};
 };
 
 struct CountedDagRing {
@@ -2392,6 +2394,10 @@ private:
                            const LoopShape &parent,
                            llvm::Value *done = nullptr);
   void loop_pop(Values &values, const LoopFrame &frame);
+  void project_counted_stack(Values &values,
+                             const LoopShape &shape,
+                             unsigned initial_count,
+                             unsigned terminal_count);
   void
   guard_loop_abort(const Values &values, const Instruction &op, llvm::Value *lanes, bool partial);
   void retire_loop_abort(Values &values, const LoopShape &shape);
@@ -2670,6 +2676,20 @@ private:
   [[nodiscard]] std::optional<OuterCountedLoop> outer_counted_loop(std::size_t first,
                                                                    std::size_t last) const;
   [[nodiscard]] bool outer_counted_packet(const Instruction &op) const;
+  [[nodiscard]] std::optional<OuterCountedLoop> outer_short_mac(std::size_t first,
+                                                                std::size_t last) const;
+  [[nodiscard]] bool outer_short_mac_tail(std::span<const Instruction> tail,
+                                          const Instruction &packet,
+                                          unsigned input_index) const;
+  void admit_outer_short_mac(const Values &values,
+                             const Instruction &start,
+                             const OuterCountedLoop &outer);
+  void emit_outer_short_mac(const Node &body,
+                            const Instruction &start,
+                            const OuterCountedLoop &outer,
+                            BlockCost cost,
+                            unsigned count,
+                            llvm::Value *coefficients);
   llvm::Value *complete_counted_ready(const Values &values);
   void admit_outer_counted(const Values &values,
                            const Instruction &start,
@@ -2681,6 +2701,12 @@ private:
                           BlockCost cost,
                           std::span<const MemoryRead> program_reads,
                           bool narrow_q31);
+  void finish_outer_counted(Values values,
+                            const Instruction &start,
+                            const OuterCountedLoop &outer,
+                            BlockCost cost,
+                            llvm::Value *taken,
+                            std::size_t interrupt_offset = 0);
   bool issue_complete_long_counted(Values &values,
                                    const Instruction &setup,
                                    const LoopShape &shape,
@@ -7926,6 +7952,23 @@ void Lowering::loop_pop(Values &values, const LoopFrame &frame) {
   loop_status(values, frame.index);
 }
 
+void Lowering::project_counted_stack(Values &values,
+                                     const LoopShape &shape,
+                                     unsigned initial_count,
+                                     unsigned terminal_count) {
+  auto *frame = builder_.getInt32(0);
+  auto *pc_depth = values[pc_stack_depth_value];
+  store(builder_.getInt32(initial_count), lcntr_slot);
+  builder_.CreateStore(builder_.getInt32(shape.address_word()),
+                       loop_cell(loop_address_slot, frame));
+  builder_.CreateStore(builder_.getInt32(terminal_count), loop_cell(loop_counter_slot, frame));
+  builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_frames_slot, frame));
+  push_pc(values, builder_.getInt32(shape.start));
+  values[pc_stack_depth_value] = pc_depth;
+  stack_status(values);
+  loop_status(values, frame);
+}
+
 std::size_t Lowering::counted_tail_slot_for(const LoopShape &shape) const {
   if (shape.short_body()) {
     return short_parent_tails_.contains(shape.end) ? short_parent_tail_slot
@@ -9791,8 +9834,90 @@ bool Lowering::outer_counted_packet(const Instruction &op) const {
          });
 }
 
+std::optional<OuterCountedLoop> Lowering::outer_short_mac(std::size_t first,
+                                                          std::size_t last) const {
+  constexpr unsigned prefix_words = 4;
+  if (last - first <= prefix_words + 2) { return std::nullopt; }
+  const auto &copy = instructions_[first];
+  const auto &advance = instructions_[first + 1];
+  const auto &clear = instructions_[first + 2];
+  const auto &preload = instructions_[first + 3];
+  const auto &setup = instructions_[first + prefix_words];
+  const auto *shape = complete_short_mac_shape(setup);
+  if (shape == nullptr || !outer_counted_packet(clear) || copy.type != register_move_type ||
+      copy.compute.kind != ComputeKind::none || branch_condition(copy) != true_condition ||
+      sequencer_boundary(copy.address) || !counted_turn_index_update(advance) ||
+      sequencer_boundary(advance.address)) {
+    return std::nullopt;
+  }
+  const auto &packet = instructions_[addresses_.at(shape->start)];
+  const auto [data, program] = memory_moves(packet).transfers;
+  const auto copy_registers = register_move(copy);
+  constexpr unsigned first_index_register = 0x10;
+  const auto origin_register = copy_registers.source;
+  if (origin_register < first_index_register || origin_register >= first_index_register + 16 ||
+      copy_registers.destination != first_index_register + data.index) {
+    return std::nullopt;
+  }
+  const auto origin = origin_register - first_index_register;
+  const auto step = static_cast<std::uint32_t>(advance.word);
+  if (origin == data.index || origin == program.index || index_modify(advance).source != origin ||
+      step == 0 || step > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
+      !immutable_outer_program()) {
+    return std::nullopt;
+  }
+  const auto bank = packet.compute.opcode & background_mr;
+  constexpr unsigned compute_bits = 23;
+  const auto tail_index = addresses_.at(shape->end) + 1;
+  if (tail_index + 2 >= last || clear.compute.kind != ComputeKind::multiplier ||
+      clear.compute.opcode != (clear_mrf_opcode | bank) || preload.type != parallel_memory_type ||
+      preload.compute.kind != ComputeKind::none || sequencer_boundary(preload.address) ||
+      (preload.word >> compute_bits) != (packet.word >> compute_bits)) {
+    return std::nullopt;
+  }
+  for (auto index = first; index < last; ++index) {
+    if (next_pc(instructions_[index]) != instructions_[index + 1].address) { return std::nullopt; }
+  }
+  const auto tail = std::span(instructions_).subspan(tail_index, last - tail_index);
+  if (!outer_short_mac_tail(tail, packet, origin)) { return std::nullopt; }
+  return OuterCountedLoop{.setup = &setup,
+                          .backedge = &instructions_[last],
+                          .body = shape,
+                          .short_preload = &preload,
+                          .input_index = origin,
+                          .input_step = step};
+}
+
+bool Lowering::outer_short_mac_tail(std::span<const Instruction> tail,
+                                    const Instruction &packet,
+                                    unsigned input_index) const {
+  const auto &last_mac = tail.front();
+  if (last_mac.type != conditional_compute_type || last_mac.compute.raw != packet.compute.raw ||
+      branch_condition(last_mac) != true_condition || sequencer_boundary(last_mac.address)) {
+    return false;
+  }
+  const auto bank = packet.compute.opcode & background_mr;
+  constexpr unsigned round_to_mr = round_mr_opcode | destination_mr | 1U;
+  constexpr unsigned saturate_signed_fraction = fractional_product | 1U;
+  const auto matches = [&](const Instruction &op, unsigned opcode) {
+    return op.type == conditional_compute_type && op.compute.kind == ComputeKind::multiplier &&
+           op.compute.opcode == (opcode | bank) && branch_condition(op) == true_condition;
+  };
+  if (!matches(tail[1], round_to_mr) || !matches(tail[2], saturate_signed_fraction)) {
+    return false;
+  }
+  const auto [data, program] = memory_moves(packet).transfers;
+  return std::ranges::all_of(tail.subspan(1), [&](const Instruction &op) {
+    if (!outer_counted_packet(op)) { return false; }
+    if (!modifies_index(op)) { return true; }
+    const auto destination = index_modify(op).destination;
+    return destination != input_index && destination != data.index && destination != program.index;
+  });
+}
+
 std::optional<OuterCountedLoop> Lowering::outer_counted_loop(std::size_t first,
                                                              std::size_t last) const {
+  if (const auto short_mac = outer_short_mac(first, last)) { return short_mac; }
   OuterCountedLoop outer{.backedge = &instructions_[last]};
   std::set<unsigned> outside_indices;
   for (auto index = first; index < last; ++index) {
@@ -9833,7 +9958,10 @@ std::optional<OuterCountedLoop> Lowering::outer_counted_loop(std::size_t first,
 }
 
 void Lowering::plan_outer_counted_loops() {
-  if (code_transitions_ || runtime_io_ || !variant_.layout.ordinary_regions) { return; }
+  if (code_transitions_ || runtime_io_ || !variant_.layout.ordinary_regions ||
+      memory_mode_ != CompileOptions::MemoryMode::exact) {
+    return;
+  }
   constexpr std::size_t maximum_outer_words = 64;
   for (const auto &branch : instructions_) {
     if (branch.type != direct_branch_type || !jump_instruction(branch) || delayed(branch) ||
@@ -9880,6 +10008,10 @@ llvm::Value *Lowering::complete_counted_ready(const Values &values) {
 void Lowering::admit_outer_counted(const Values &values,
                                    const Instruction &start,
                                    const OuterCountedLoop &outer) {
+  if (outer.short_preload != nullptr) {
+    admit_outer_short_mac(values, start, outer);
+    return;
+  }
   const auto count =
       static_cast<unsigned>(static_cast<std::uint16_t>(outer.setup->word >> immediate_count_shift));
   const auto words = addresses_.at(outer.backedge->address) - addresses_.at(start.address) + 1;
@@ -9920,6 +10052,166 @@ void Lowering::admit_outer_counted(const Values &values,
     emit_outer_counted(wide, start, outer, ring, cost, {}, false);
   }
   builder_.SetInsertPoint(fallback);
+}
+
+void Lowering::admit_outer_short_mac(const Values &values,
+                                     const Instruction &start,
+                                     const OuterCountedLoop &outer) {
+  const auto count =
+      static_cast<unsigned>(static_cast<std::uint16_t>(outer.setup->word >> immediate_count_shift));
+  const auto taps = count + 1;
+  constexpr unsigned maximum_taps = 256;
+  if (taps > maximum_taps) { return; }
+  const auto words = addresses_.at(outer.backedge->address) - addresses_.at(start.address) + 1;
+  const auto issued = words + count - 1;
+  const BlockCost cost{.instructions = issued, .cycles = issued + branch_penalty + 1};
+  auto *instructions = builder_.CreateUDiv(values[instruction_remaining_value],
+                                           builder_.getInt64(cost.instructions));
+  auto *clocks = builder_.CreateUDiv(values[cycle_remaining_value], builder_.getInt64(cost.cycles));
+  const auto &op = instructions_[addresses_.at(outer.body->start)];
+  const auto [data, program] = memory_moves(op).transfers;
+  const auto wide = [&](llvm::Value *value) {
+    return builder_.CreateZExt(value, builder_.getInt64Ty());
+  };
+  auto *first = values[index_value + outer.input_index];
+  auto *coefficients = values[index_value + program.index];
+  auto *last_address = builder_.getInt64(std::numeric_limits<std::uint32_t>::max());
+  auto *span = builder_.CreateSub(last_address, wide(first));
+  auto *input_turns = builder_.CreateUDiv(span, builder_.getInt64(outer.input_step));
+  auto *limits = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, instructions, clocks);
+  auto *turns = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, limits, input_turns);
+  auto *admitted = complete_counted_ready(values);
+  const auto require = [&](llvm::Value *condition) {
+    admitted = builder_.CreateAnd(admitted, condition);
+  };
+  require(builder_.CreateIsNotNull(turns));
+  require(builder_.CreateICmpUGE(first, builder_.getInt32(taps - 1)));
+  require(builder_.CreateIsNull(values[length_value + outer.input_index]));
+  require(builder_.CreateIsNull(values[length_value + data.index]));
+  require(builder_.CreateICmpEQ(coefficients, values[base_value + program.index]));
+  require(builder_.CreateICmpEQ(values[length_value + program.index], builder_.getInt32(taps)));
+  auto *last_coefficient = builder_.CreateAdd(wide(coefficients), builder_.getInt64(taps - 1));
+  require(builder_.CreateICmpULE(last_coefficient, last_address));
+  const auto stride = [&](const MemoryMove &move) {
+    return move.modifier ? values[modifier_value + *move.modifier]
+                         : builder_.getInt32(move.address_operand);
+  };
+  require(builder_.CreateICmpEQ(stride(data), builder_.getInt32(-1U)));
+  require(builder_.CreateICmpEQ(stride(program), builder_.getInt32(1)));
+  auto &context = module_.getContext();
+  auto *check = llvm::BasicBlock::Create(context, "outer.mac.coefficients", function_);
+  auto *fallback = llvm::BasicBlock::Create(context, "outer.mac.exact", function_);
+  const auto body = node("outer.mac.turn");
+  builder_.CreateCondBr(admitted, check, fallback);
+  builder_.SetInsertPoint(check);
+  const auto &plan = memory_plan_.at({op.address, MemorySpace::program});
+  auto *coeff_base =
+      builder_.CreateGEP(builder_.getInt32Ty(), plan.pointers[0], wide(coefficients));
+  auto *lanes = llvm::FixedVectorType::get(builder_.getInt32Ty(), taps);
+  auto *coefficients_read = builder_.CreateAlignedLoad(lanes, coeff_base, llvm::Align(1));
+  auto *magnitudes =
+      builder_.CreateBinaryIntrinsic(llvm::Intrinsic::abs, coefficients_read, builder_.getFalse());
+  auto *peak = builder_.CreateIntMaxReduce(magnitudes);
+  std::vector<int> reversed;
+  reversed.reserve(taps);
+  for (unsigned tap = 0; tap < taps; ++tap) {
+    reversed.push_back(static_cast<int>(taps - tap - 1));
+  }
+  auto *ascending = builder_.CreateShuffleVector(coefficients_read, reversed);
+  auto *extended =
+      builder_.CreateSExt(ascending, llvm::FixedVectorType::get(builder_.getInt64Ty(), taps));
+  // With a cleared MR, this limits every signed unscaled partial sum to
+  // 2^62 - 2^31 in magnitude. The fractional doubling and rounding fit,
+  // so projecting the final SAT flags keeps the original sticky bits.
+  constexpr auto signed_limit = std::numeric_limits<std::int32_t>::max();
+  auto *safe =
+      builder_.CreateICmpULE(peak, builder_.getInt32(static_cast<unsigned>(signed_limit) / taps));
+  auto initial = values;
+  initial[loop_grant_value] = turns;
+  initial[loop_remaining_value] = turns;
+  body.incoming(initial, builder_.GetInsertBlock());
+  builder_.CreateCondBr(safe, body.block, fallback);
+  emit_outer_short_mac(body, start, outer, cost, count, extended);
+  builder_.SetInsertPoint(fallback);
+}
+
+void Lowering::emit_outer_short_mac(const Node &body,
+                                    const Instruction &start,
+                                    const OuterCountedLoop &outer,
+                                    BlockCost cost,
+                                    unsigned count,
+                                    llvm::Value *coefficients) {
+  builder_.SetInsertPoint(body.block);
+  mark_outer_memory_ = true;
+  auto values = body.values();
+  const auto begin = addresses_.at(start.address);
+  const auto preload = addresses_.at(outer.short_preload->address);
+  const auto tail = addresses_.at(outer.body->end) + 1;
+  const auto end = addresses_.at(outer.backedge->address);
+  auto *input = values[index_value + outer.input_index];
+  values[index_value + outer.input_index] =
+      builder_.CreateAdd(input, builder_.getInt32(outer.input_step));
+  const auto &op = instructions_[addresses_.at(outer.body->start)];
+  const auto [data, program] = memory_moves(op).transfers;
+  const auto wide = [&](llvm::Value *value) {
+    return builder_.CreateZExt(value, builder_.getInt64Ty());
+  };
+  const auto taps = count + 1;
+  const auto &plan = memory_plan_.at({op.address, MemorySpace::data});
+  auto *first_sample = builder_.CreateSub(wide(input), builder_.getInt64(taps - 1));
+  auto *samples_start = builder_.CreateGEP(builder_.getInt32Ty(), plan.pointers[0], first_sample);
+  auto *lane_type = llvm::FixedVectorType::get(builder_.getInt32Ty(), taps);
+  auto *loaded = builder_.CreateAlignedLoad(lane_type, samples_start, llvm::Align(1));
+  auto *samples = builder_.CreateSExt(loaded, coefficients->getType());
+  auto *dot = builder_.CreateAddReduce(builder_.CreateMul(samples, coefficients));
+  auto *left = builder_.CreateSub(values[loop_remaining_value], builder_.getInt64(1));
+  values[loop_remaining_value] = left;
+  // The admitted PM traversal wraps back to its start. The last data and
+  // PM registers contain the first lanes of the chronological vectors.
+  values[index_value + data.index] = builder_.CreateSub(input, builder_.getInt32(taps));
+  auto *selected = condition(values, true_condition);
+  const auto publish = [&](unsigned reg, llvm::Value *word) {
+    auto *scalar = builder_.CreateZExtOrTrunc(word, builder_.getInt64Ty());
+    auto *raw = builder_.CreateShl(
+        builder_.CreateAnd(scalar, builder_.getInt64(std::numeric_limits<std::uint32_t>::max())),
+        raw_extension_bits);
+    write_register(values, reg, pair(raw, builder_.getInt64(0), 64), selected);
+  };
+  publish(data.reg, builder_.CreateExtractElement(loaded, builder_.getInt32(0)));
+  publish(program.reg, builder_.CreateExtractElement(coefficients, builder_.getInt32(0)));
+  auto *rounded = round_q31(dot);
+  const auto bank = unsigned{(op.compute.opcode & background_mr) != 0};
+  write_accumulator(values, bank, q31_accumulator(rounded), selected);
+  const auto result = q31_result(values, rounded, true);
+  values[status_value] = result.status;
+  const auto &sat = instructions_[tail + 2];
+  write_register(values, sat.compute.outputs[0], result.raw, selected);
+  values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(sat));
+  values[astat_written_value] = builder_.getFalse();
+  values[dag_history_value] = builder_.getInt32(0);
+  values[extra_cycles_value] = builder_.getInt64(0);
+  for (auto index = tail + 3; index < end; ++index) {
+    instruction(values, instructions_[index], false, builder_.getInt64(0));
+  }
+  mark_outer_memory_ = false;
+  auto *taken = branch_taken(condition(values, *outer.backedge));
+  values[hazard_value] = builder_.getIntN(hazard_bits, 0);
+  auto &context = module_.getContext();
+  auto *account = llvm::BasicBlock::Create(context, "outer.mac.account", function_);
+  body.incoming(values, builder_.GetInsertBlock());
+  builder_.CreateCondBr(
+      builder_.CreateAnd(taken, builder_.CreateIsNotNull(left)), body.block, account);
+  builder_.SetInsertPoint(account);
+  observe_program_cache_access();
+  project_counted_stack(values, *outer.body, count, outer.body->short_threshold() - 1);
+  write_short(short_fetch_progress, builder_.getInt64(0));
+  write_short(short_remaining, builder_.getInt64(0));
+  write_short(short_descriptor, builder_.getInt64(outer.body->end));
+  // The preload precedes DO. Fetch1 samples in the buffered tail after
+  // the DO issue, startup hold and all earlier MAC packets.
+  const auto from_start = (preload - begin) + 1 + count + 2 - (outer.body->short_threshold() + 1);
+  finish_outer_counted(
+      values, start, outer, cost, taken, from_start + loop_interrupt_shadow_clocks);
 }
 
 void Lowering::emit_outer_counted(const Node &body,
@@ -9967,23 +10259,28 @@ void Lowering::emit_outer_counted(const Node &body,
   // cells written by the last DO and the latch caused by its PC stack push.
   const auto count =
       static_cast<unsigned>(static_cast<std::uint16_t>(outer.setup->word >> immediate_count_shift));
-  auto *frame = builder_.getInt32(0);
-  auto *pc_depth = values[pc_stack_depth_value];
-  store(builder_.getInt32(count), lcntr_slot);
-  builder_.CreateStore(builder_.getInt32(outer.body->address_word()),
-                       loop_cell(loop_address_slot, frame));
-  builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_counter_slot, frame));
-  builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_frames_slot, frame));
-  push_pc(values, builder_.getInt32(outer.body->start));
-  values[pc_stack_depth_value] = pc_depth;
-  stack_status(values);
-  loop_status(values, frame);
-  auto *turns = builder_.CreateSub(values[loop_grant_value], left);
+  project_counted_stack(values, *outer.body, count, 0);
+  finish_outer_counted(values, start, outer, cost, taken);
+}
+
+void Lowering::finish_outer_counted(Values values,
+                                    const Instruction &start,
+                                    const OuterCountedLoop &outer,
+                                    BlockCost cost,
+                                    llvm::Value *taken,
+                                    std::size_t interrupt_offset) {
+  auto *turns = builder_.CreateSub(values[loop_grant_value], values[loop_remaining_value]);
   auto *retired = builder_.CreateMul(turns, builder_.getInt64(cost.instructions));
   auto *all_taken = builder_.CreateMul(turns, builder_.getInt64(cost.cycles));
+  if (interrupt_offset != 0) {
+    auto *start_last = builder_.CreateSub(all_taken, builder_.getInt64(cost.cycles));
+    auto *eligible = builder_.CreateAdd(start_last, builder_.getInt64(interrupt_offset));
+    block_interrupt_after_loop_sample(values, eligible);
+  }
   auto *issue = builder_.CreateSub(all_taken, builder_.getInt64(branch_penalty));
   auto *cycles = builder_.CreateSelect(taken, all_taken, issue);
   credit(values, retired, cycles, false, issue);
+  auto &context = module_.getContext();
   auto *again = llvm::BasicBlock::Create(context, "outer.counted.head", function_);
   auto *done = llvm::BasicBlock::Create(context, "outer.counted.exit", function_);
   builder_.CreateCondBr(taken, again, done);
@@ -10428,9 +10725,9 @@ void Lowering::emit() {
                    });
   costs_ = block_costs();
   plan_loops();
-  plan_outer_counted_loops();
   builder_.SetInsertPoint(entry);
   plan_memory();
+  plan_outer_counted_loops();
   const auto grants = unit_costs();
   Values initial{};
   for (unsigned reg = 0; reg < 16; ++reg) {
