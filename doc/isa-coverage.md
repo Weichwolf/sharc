@@ -1119,6 +1119,11 @@ multiplier path. The counted-loop fixture checks exact deadline and final
 states, the last loaded words, the inactive processing element and sticky
 overflow after cancellation.
 
+An eligible long counted loop can issue the fixed-cost prefix of its terminal
+pass within the remaining instruction and cycle budgets. The exact sequencer
+handles the Fetch1 count sample, frame pop and remaining words. The fixture
+checks full snapshots immediately before and after Fetch1 against scalar issue.
+
 `test/isa/fixed.cpp` obtains 116 paired-lane expectations from the independent
 Python reference and executes them under both numerical identities, both register
 halves, four physical bank selections and SISD/SIMD. It compares complete visible
