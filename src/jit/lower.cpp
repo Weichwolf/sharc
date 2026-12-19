@@ -1658,6 +1658,11 @@ struct MemoryPlan {
   std::uint64_t stride{};
 };
 
+struct HardwareTurnPlan {
+  bool cache_admitted{};
+  bool linear_dag{};
+};
+
 struct MemoryWord {
   llvm::Value *address{}, *host{}, *view{}, *code_event{};
 };
@@ -2113,10 +2118,19 @@ private:
                            llvm::Value *x,
                            llvm::Value *y,
                            unsigned opcode);
-  void instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
+  void instruction(Values &values,
+                   const Instruction &op,
+                   bool partial,
+                   llvm::Value *stall,
+                   HardwareTurnPlan plan = {});
   void memory_instruction(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
-  void data_transfer(Values &values, const Instruction &op, bool partial, llvm::Value *stall);
-  void parallel_memory_instruction(Values &values, const Instruction &op, bool partial);
+  void data_transfer(Values &values,
+                     const Instruction &op,
+                     bool partial,
+                     llvm::Value *stall,
+                     HardwareTurnPlan plan);
+  void
+  parallel_memory_instruction(Values &values, const Instruction &op, bool partial, bool linear_dag);
   void modify_instruction(Values &values, const Instruction &op);
   void dag_modify(
       Values &values, IndexModify modify, llvm::Value *delta, bool circular, llvm::Value *selected);
@@ -2128,7 +2142,10 @@ private:
   llvm::Value *planned_pointer(const MemoryPlan &plan, llvm::Value *address, unsigned transfer);
   bool plan_changing_memory(const Instruction &op, const MemoryMove &move);
   llvm::Value *effective_address(const MemoryMove &move, llvm::Value *index, llvm::Value *delta);
-  void postmodify_memory(Values &values, const MemoryMove &move, llvm::Value *selected);
+  void postmodify_memory(Values &values,
+                         const MemoryMove &move,
+                         llvm::Value *selected,
+                         bool linear = false);
   void resolve_memory(const Values &values,
                       const Instruction &op,
                       const MemoryMove &move,
@@ -2264,10 +2281,14 @@ private:
   void plan_overlapping_loop_fetches(const LoopMap &shapes);
   void plan_hardware_grants(const LoopMap &shapes);
   void admit_hardware_turns(const Values &values, const LoopShape &shape);
+  [[nodiscard]] bool groups_program_cache_access(const LoopShape &shape) const;
+  [[nodiscard]] bool can_admit_linear_dag(const LoopShape &shape) const;
+  llvm::Value *linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
   void emit_hardware_turns(const Node &body,
                            const LoopFrame &frame,
                            llvm::Value *count,
-                           const LoopShape &shape);
+                           const LoopShape &shape,
+                           HardwareTurnPlan plan);
   void loop_push(Values &values, const Instruction &op, bool partial);
   [[nodiscard]] bool delayed_idle_jump(const Instruction &op) const;
   void guard_deferred_loop(const Values &values, const Instruction &op, bool partial);
@@ -4291,7 +4312,8 @@ void Lowering::system_instruction(Values &values,
 void Lowering::instruction(Values &values,
                            const Instruction &op,
                            bool partial,
-                           llvm::Value *stall) {
+                           llvm::Value *stall,
+                           HardwareTurnPlan plan) {
   values[astat_written_value] = builder_.getFalse();
   loop_count_written_ = nullptr;
   if (frame_jump(op)) {
@@ -4326,7 +4348,7 @@ void Lowering::instruction(Values &values,
     return;
   }
   if (single_memory_transfer(op) || conditional_memory(op) || op.type == parallel_memory_type) {
-    data_transfer(values, op, partial, stall);
+    data_transfer(values, op, partial, stall, plan);
     return;
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
@@ -4422,9 +4444,8 @@ void Lowering::dag_modify(
                                         builder_.CreateSExt(delta, extended));
     auto *wide_base = builder_.CreateZExt(base, extended);
     auto *end = builder_.CreateAdd(wide_base, builder_.CreateZExt(length, extended));
-    auto *wrapped = builder_.CreateSelect(negative,
-                                          builder_.CreateICmpSLT(wide_sum, wide_base),
-                                          builder_.CreateICmpSGE(wide_sum, end));
+    auto *limit = builder_.CreateSelect(negative, wide_base, end);
+    auto *wrapped = builder_.CreateXor(builder_.CreateICmpSGE(wide_sum, limit), negative);
     auto *nonempty = builder_.CreateICmpNE(length, builder_.getInt32(0));
     auto *adjusted = builder_.CreateSelect(
         negative, builder_.CreateAdd(sum, length), builder_.CreateSub(sum, length));
@@ -4592,8 +4613,9 @@ void Lowering::resolve_memory(const Values &values,
 void Lowering::data_transfer(Values &values,
                              const Instruction &op,
                              bool partial,
-                             llvm::Value *stall) {
-  const bool program = program_data_access(op);
+                             llvm::Value *stall,
+                             HardwareTurnPlan plan) {
+  const bool program = !plan.cache_admitted && program_data_access(op);
   if (program) {
     instruction_guard(values,
                       op,
@@ -4602,7 +4624,7 @@ void Lowering::data_transfer(Values &values,
                       NativeExit::invalid_cache_follower);
   }
   if (op.type == parallel_memory_type) {
-    parallel_memory_instruction(values, op, partial);
+    parallel_memory_instruction(values, op, partial, plan.linear_dag);
   } else {
     memory_instruction(values, op, partial, stall);
     values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
@@ -4675,7 +4697,10 @@ void Lowering::memory_instruction(Values &values,
   }
 }
 
-void Lowering::parallel_memory_instruction(Values &values, const Instruction &op, bool partial) {
+void Lowering::parallel_memory_instruction(Values &values,
+                                           const Instruction &op,
+                                           bool partial,
+                                           bool linear_dag) {
   const auto [data, program] = memory_moves(op).transfers;
   const auto data_operands = memory_operands(values, op, data, partial);
   const auto program_operands = memory_operands(values, op, program, partial);
@@ -4691,18 +4716,21 @@ void Lowering::parallel_memory_instruction(Values &values, const Instruction &op
   // Register priority is DAG1, DAG2, then the compute units.
   memory_writeback(values, program, program_operands, program_read);
   memory_writeback(values, data, data_operands, data_read);
-  postmodify_memory(values, data, builder_.getTrue());
-  postmodify_memory(values, program, builder_.getTrue());
+  postmodify_memory(values, data, builder_.getTrue(), linear_dag);
+  postmodify_memory(values, program, builder_.getTrue(), linear_dag);
   values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
 }
 
-void Lowering::postmodify_memory(Values &values, const MemoryMove &move, llvm::Value *selected) {
+void Lowering::postmodify_memory(Values &values,
+                                 const MemoryMove &move,
+                                 llvm::Value *selected,
+                                 bool linear) {
   auto *delta = move.modifier ? values[modifier_value + *move.modifier]
                               : builder_.getInt32(move.address_operand);
   dag_modify(values,
              {.source = move.index, .destination = move.index},
              delta,
-             (context_ & circular_mode) != 0,
+             !linear && (context_ & circular_mode) != 0,
              selected);
 }
 
@@ -8214,6 +8242,52 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
   }
 }
 
+bool Lowering::groups_program_cache_access(const LoopShape &shape) const {
+  if (!shape.counted() || shape.length != 1 || runtime_io_ ||
+      memory_mode_ != CompileOptions::MemoryMode::exact) {
+    return false;
+  }
+  const auto &op = instructions_[addresses_.at(shape.start)];
+  return op.type == parallel_memory_type && program_data_access(op) &&
+         std::ranges::none_of(memory_moves(op), &MemoryMove::write);
+}
+
+bool Lowering::can_admit_linear_dag(const LoopShape &shape) const {
+  if ((context_ & circular_mode) == 0 || !variant_.layout.ordinary_regions) { return false; }
+  const auto &op = instructions_[addresses_.at(shape.start)];
+  return std::ranges::all_of(memory_moves(op), [](const MemoryMove &move) {
+    return move.addressing == MemoryAddressing::postmodified && (move.index & 7) != 7;
+  });
+}
+
+llvm::Value *
+Lowering::linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns) {
+  const auto &op = instructions_[addresses_.at(shape.start)];
+  llvm::Value *linear = builder_.getTrue();
+  const auto wide = [&](llvm::Value *word) {
+    return builder_.CreateZExt(word, builder_.getInt64Ty());
+  };
+  for (const auto &move : memory_moves(op)) {
+    auto *initial = wide(values[index_value + move.index]);
+    auto *length = wide(values[length_value + move.index]);
+    auto *base = wide(values[base_value + move.index]);
+    auto *delta = move.modifier ? values[modifier_value + *move.modifier]
+                                : builder_.getInt32(move.address_operand);
+    // At most 2^32 - 1 counted turns with a signed 32-bit step fit in i64.
+    auto *distance = builder_.CreateMul(turns, builder_.CreateSExt(delta, builder_.getInt64Ty()));
+    auto *final = builder_.CreateAdd(initial, distance);
+    const auto in_buffer = [&](llvm::Value *index) {
+      return builder_.CreateICmpULT(builder_.CreateSub(index, base), length);
+    };
+    auto *fits_word =
+        builder_.CreateICmpULE(final, builder_.getInt64(std::numeric_limits<std::uint32_t>::max()));
+    auto *bounded =
+        builder_.CreateAnd(in_buffer(initial), builder_.CreateAnd(in_buffer(final), fits_word));
+    linear = builder_.CreateAnd(linear, builder_.CreateOr(builder_.CreateIsNull(length), bounded));
+  }
+  return linear;
+}
+
 void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape) {
   const auto frame = active_loop(values, shape);
   auto *length = builder_.getInt64(shape.length);
@@ -8253,27 +8327,46 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
       builder_.CreateAnd(frame.matches, clean),
       builder_.CreateAnd(memory_admitted_, builder_.CreateICmpNE(turns, builder_.getInt64(0))));
   admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_mode_write(values)));
+  const bool cache_admitted = groups_program_cache_access(shape);
+  if (cache_admitted) {
+    admitted = builder_.CreateAnd(admitted, builder_.CreateIsNull(load(8, cache_follower_slot)));
+  }
   auto body = node("hardware.loop.body");
   auto *fallback = llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.exact", function_);
   auto initial = values;
   initial[loop_grant_value] = turns;
   initial[loop_remaining_value] = turns;
-  body.incoming(initial, builder_.GetInsertBlock());
-  builder_.CreateCondBr(admitted, body.block, fallback);
-  emit_hardware_turns(body, frame, count, shape);
+  if (cache_admitted && can_admit_linear_dag(shape)) {
+    auto *select = llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.dag", function_);
+    builder_.CreateCondBr(admitted, select, fallback);
+    builder_.SetInsertPoint(select);
+    auto *linear = linear_dag_turns(values, shape, turns);
+    const auto linear_body = node("hardware.loop.linear");
+    linear_body.incoming(initial, builder_.GetInsertBlock());
+    body.incoming(initial, builder_.GetInsertBlock());
+    builder_.CreateCondBr(linear, linear_body.block, body.block);
+    emit_hardware_turns(
+        linear_body, frame, count, shape, {.cache_admitted = true, .linear_dag = true});
+  } else {
+    body.incoming(initial, builder_.GetInsertBlock());
+    builder_.CreateCondBr(admitted, body.block, fallback);
+  }
+  emit_hardware_turns(body, frame, count, shape, {.cache_admitted = cache_admitted});
   builder_.SetInsertPoint(fallback);
 }
 
 void Lowering::emit_hardware_turns(const Node &body,
                                    const LoopFrame &frame,
                                    llvm::Value *count,
-                                   const LoopShape &shape) {
+                                   const LoopShape &shape,
+                                   HardwareTurnPlan plan) {
   const auto start = addresses_.at(shape.start);
   builder_.SetInsertPoint(body.block);
   auto values = body.values();
   values[dag_history_value] = builder_.getInt32(0);
   values[extra_cycles_value] = builder_.getInt64(0);
   const auto words = std::span(instructions_).subspan(start, shape.length);
+  auto *const status_before_turn = values[status_value];
   llvm::Value *done = builder_.getFalse();
   for (const auto &op : words) {
     builder_.SetCurrentDebugLocation(
@@ -8281,17 +8374,27 @@ void Lowering::emit_hardware_turns(const Node &body,
     if (shape.arithmetic() && op.address == shape.condition_pc()) {
       done = branch_taken(condition(values, shape.term));
     }
-    instruction(values, op, false, builder_.getInt64(0));
+    instruction(values, op, false, builder_.getInt64(0), plan);
   }
   auto *left = builder_.CreateSub(values[loop_remaining_value], builder_.getInt64(1));
   values[loop_remaining_value] = left;
   auto *account =
       llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.account", function_);
-  body.incoming(values, builder_.GetInsertBlock());
+  auto next_turn = values;
+  if (plan.cache_admitted && fixed_multiplier(words.front().compute)) {
+    // This unconditional read-only packet overwrites ordinary multiplier
+    // flags without reading them. Keep sticky flags on every turn and the
+    // latest ordinary flags on the exit.
+    next_turn[status_value] = status_before_turn;
+  }
+  body.incoming(next_turn, builder_.GetInsertBlock());
   auto *again = builder_.CreateAnd(builder_.CreateNot(done),
                                    builder_.CreateICmpNE(left, builder_.getInt64(0)));
   builder_.CreateCondBr(again, body.block, account);
   builder_.SetInsertPoint(account);
+  // The exact read-only packet cannot change MODE2 or the cache follower
+  // latch. Publish its idempotent cache effect once for the admitted turns.
+  if (plan.cache_admitted) { observe_program_cache_access(); }
   auto *turns = builder_.CreateSub(values[loop_grant_value], left);
   auto *retired = builder_.CreateMul(turns, builder_.getInt64(shape.length));
   if (count != nullptr) {

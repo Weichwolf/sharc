@@ -1103,6 +1103,14 @@ cross-Core snapshots. Cached consumer-bound IR preserves circular mode and DAG
 bank metadata. The installed SDK also executes an index update and a subsequent
 load. These authored controls are not K5 measurements.
 
+Single-packet counted Classic loops with ordinary read-only DM/PM transfers
+group the program-cache check and possible fill. Fixed multiplier packets
+publish sticky overflow throughout the grant and ordinary multiplier flags
+from its final turn. In circular mode the linear DAG version proves both
+index trajectories before executing the grant. Short prefixes, positive and
+negative modifiers, wrapping, cache modes and final multiplier flags are
+checked against independent operands and scalar snapshots.
+
 `test/isa/fixed.cpp` obtains 116 paired-lane expectations from the independent
 Python reference and executes them under both numerical identities, both register
 halves, four physical bank selections and SISD/SIMD. It compares complete visible

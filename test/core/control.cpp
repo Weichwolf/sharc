@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "../support/check.hpp"
 #include "../support/isa.hpp"
+#include "../support/word_space.hpp"
+#include "../support/words.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/mman.h>
 #include <vector>
 
 namespace {
@@ -1224,9 +1227,212 @@ void counted_turn_index_updates() {
   check(core.state() == final, "grouped MODIFY differs from scalar execution at the exit");
 }
 
+struct LinearDagCase {
+  std::uint32_t base{};
+  std::uint32_t start{};
+  std::uint32_t step{};
+  std::uint32_t length{};
+  std::array<std::uint32_t, 9> indices;
+};
+
+void linear_dag_parallel_reads(const LinearDagCase &dm_case, const LinearDagCase &pm_case) {
+  constexpr std::uint64_t counted_do = 0x0c0008000001;
+  constexpr std::uint64_t parallel_read = 0x248092000000;
+  constexpr unsigned circular_mode = 1U << 24;
+  constexpr unsigned raw_shift = 8;
+  constexpr unsigned dm_id = 11;
+  constexpr unsigned pm_id = 12;
+  constexpr std::array<std::uint64_t, 3> words{counted_do, parallel_read, 0};
+  fixture::Program program(words);
+  auto &layout = program.code.variants.front().layout;
+  layout.ordinary_regions = true;
+  layout.regions.push_back(fixture::normal_region(0, fixture::word_count, dm_id));
+  auto pm_region = fixture::normal_region(0, fixture::word_count, pm_id);
+  pm_region.space = sharc::MemorySpace::program;
+  pm_region.writable = false;
+  layout.regions.push_back(pm_region);
+  const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  const fixture::Mapping pm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  constexpr std::uint32_t sample_mask = 0xf0b00000;
+  const auto sample = [](std::uint32_t index) { return index ^ sample_mask; };
+  for (const std::uint32_t index : dm_case.indices) {
+    fixture::put_word(dm.bytes().data() + (std::size_t{index} * 4), sample(index));
+  }
+  for (const std::uint32_t index : pm_case.indices) {
+    fixture::put_word(pm.bytes().data() + (std::size_t{index} * 4), sample(index));
+  }
+  pm.protect(0, fixture::word_space_bytes, PROT_READ);
+  auto memory = program.memory(dm_id, dm.bytes());
+  memory.regions.push_back({.storage_id = pm_id, .bytes = pm.bytes(), .generation = 1});
+  const auto native =
+      sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = circular_mode});
+  sharc::Core core(memory);
+  sharc::Registers initial;
+  initial.pc = fixture::code_address;
+  initial.mode1 = circular_mode;
+  initial.dag[0][2] = {.index = dm_case.start,
+                       .modifier = dm_case.step,
+                       .length = dm_case.length,
+                       .base = dm_case.base};
+  initial.dag[0][10] = {.index = pm_case.start,
+                        .modifier = pm_case.step,
+                        .length = pm_case.length,
+                        .base = pm_case.base};
+  fixture::install(core, native, initial);
+  const auto check_position = [&](unsigned retired_turns) {
+    const auto registers = core.registers();
+    check(registers.dag[0][2].index == dm_case.indices.at(retired_turns) &&
+              registers.dag[0][10].index == pm_case.indices.at(retired_turns) &&
+              registers.pe[0].data[0][0] ==
+                  (std::uint64_t{sample(dm_case.indices.at(retired_turns - 1))} << raw_shift) &&
+              registers.pe[0].data[0][4] ==
+                  (std::uint64_t{sample(pm_case.indices.at(retired_turns - 1))} << raw_shift),
+          "admitted or wrapping parallel DAG sequence changed its final addresses or operands");
+  };
+  const auto before = core.save();
+  check(fixture::completed(core.run(5), 5, 6), "linear DAG loop did not reach its exact prefix");
+  check_position(4);
+  const auto prefix = core.state();
+  check(fixture::completed(core.run(5), 5, 5), "linear DAG loop did not reach its exact tail");
+  check_position(8);
+  const auto end = core.state();
+  core.restore(before);
+  for (unsigned issue = 0; issue < 10; ++issue) {
+    check(fixture::completed(core.run(1), 1, issue == 1 ? 2 : 1), "scalar DAG clock changed");
+    if (issue == 4) { check(core.state() == prefix, "DAG prefix differs from scalar execution"); }
+  }
+  check(core.state() == end, "DAG tail differs from scalar execution");
+}
+
+void linear_dag_parallel_loop_grants() {
+  constexpr std::uint32_t max = std::numeric_limits<std::uint32_t>::max();
+  linear_dag_parallel_reads(
+      {.base = 0, .start = 1, .step = 2, .length = 16, .indices = {1, 3, 5, 7, 9, 11, 13, 15, 1}},
+      {.base = 0,
+       .start = 14,
+       .step = max - 1,
+       .length = 16,
+       .indices = {14, 12, 10, 8, 6, 4, 2, 0, 14}});
+  linear_dag_parallel_reads(
+      {.base = 0, .start = 5, .step = 1, .length = 6, .indices = {5, 0, 1, 2, 3, 4, 5, 0, 1}},
+      {.base = 0, .start = 0, .step = max, .length = 6, .indices = {0, 5, 4, 3, 2, 1, 0, 5, 4}});
+  constexpr std::array<std::uint32_t, 9> wraps_word{max - 1, max, 0, 1, 2, 3, 4, 5, 6};
+  linear_dag_parallel_reads(
+      {.base = 0, .start = max - 1, .step = 1, .length = 0, .indices = wraps_word},
+      {.base = max - 3, .start = max - 1, .step = 1, .length = 8, .indices = wraps_word});
+}
+
+void cache_observes_grouped_parallel_reads(bool multiply = false) {
+  constexpr std::uint64_t counted_do = 0x0c0008000001;
+  constexpr std::uint64_t parallel_read = 0x248092000000;
+  constexpr std::uint64_t multiply_accumulate = 0x1bc004;
+  constexpr unsigned turns = 8;
+  constexpr unsigned first_grant = 5;
+  constexpr unsigned last_grant = turns + 2 - first_grant;
+  constexpr unsigned dm_index = 2;
+  constexpr unsigned pm_index = 10;
+  constexpr unsigned dm_id = 11;
+  constexpr unsigned pm_id = 12;
+  constexpr std::uint32_t dm_address = 0x90000;
+  constexpr std::uint32_t pm_address = 0xd0000;
+  constexpr std::uint32_t dm_word = 0x21330000;
+  constexpr std::uint32_t pm_word = 0xf1540000;
+  constexpr std::uint32_t cache_disabled = 1U << 4;
+  constexpr std::uint32_t cache_frozen = 1U << 19;
+  constexpr std::uint32_t minimum_word = 0x80000000;
+  constexpr std::uint32_t half_word = 0x40000000;
+  constexpr unsigned raw_shift = 8;
+  constexpr unsigned sticky_mv = 1U << 6;
+  constexpr unsigned multiplier_flags = 0x3c0;
+  constexpr unsigned mu = 1U << 8;
+  const std::array<std::uint64_t, 3> words{
+      counted_do, parallel_read | (multiply ? multiply_accumulate : 0), 0};
+  fixture::Program program(words);
+  auto &variant = program.code.variants.front();
+  variant.layout.ordinary_regions = true;
+  variant.layout.regions.push_back(fixture::normal_region(0, fixture::word_count, dm_id));
+  auto pm_region = fixture::normal_region(0, fixture::word_count, pm_id);
+  pm_region.space = sharc::MemorySpace::program;
+  pm_region.writable = false;
+  variant.layout.regions.push_back(pm_region);
+  const fixture::Mapping dm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  const fixture::Mapping pm(fixture::word_space_bytes, PROT_READ | PROT_WRITE);
+  constexpr std::array<std::uint32_t, turns> multiplied_dm{
+      minimum_word, minimum_word, 0, 0, 0, 0, 1, dm_word + turns - 1};
+  constexpr std::array<std::uint32_t, turns> multiplied_pm{
+      half_word, half_word, 0, 0, 0, 0, 1, pm_word + turns - 1};
+  for (std::uint32_t index = 0; index < turns; ++index) {
+    const auto dm_input = multiply ? multiplied_dm.at(index) : dm_word + index;
+    const auto pm_input = multiply ? multiplied_pm.at(index) : pm_word + index;
+    fixture::put_word(dm.bytes().data() + (std::size_t{dm_address + index} * 4), dm_input);
+    fixture::put_word(pm.bytes().data() + (std::size_t{pm_address + index} * 4), pm_input);
+  }
+  pm.protect(0, fixture::word_space_bytes, PROT_READ);
+  auto memory = program.memory(dm_id, dm.bytes());
+  memory.regions.push_back({.storage_id = pm_id, .bytes = pm.bytes(), .generation = 1});
+  const auto native = sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = 0});
+  for (const auto mode2 : {0U, cache_disabled, cache_frozen}) {
+    sharc::Core core(memory);
+    sharc::Registers initial;
+    initial.pc = fixture::code_address;
+    initial.mode2 = mode2;
+    initial.dag[0][dm_index] = {.index = dm_address, .modifier = 1};
+    initial.dag[0][pm_index] = {.index = pm_address, .modifier = 1};
+    if (multiply) {
+      initial.pe[0].data[0][0] = std::uint64_t{minimum_word} << raw_shift;
+      initial.pe[0].data[0][4] = std::uint64_t{minimum_word} << raw_shift;
+    }
+    fixture::install(core, native, initial);
+    const auto before = core.save();
+    check(core.instruction_cache().known_empty, "new core must start with an empty cache");
+    check(fixture::completed(core.run(first_grant), first_grant, first_grant + 1) &&
+              core.instruction_cache().known_empty == (mode2 != 0),
+          "grouped PM read did not preserve enabled, disabled and frozen cache behavior");
+    if (multiply) {
+      const auto &mid = core.state().registers.pe[0];
+      check(mid.multiplier[0] == sharc::Accumulator{} && (mid.astat & multiplier_flags) == 0 &&
+                (mid.stky & sticky_mv) != 0,
+            "cancelling products must clear ordinary MV and retain sticky overflow");
+    }
+    check(fixture::completed(core.run(last_grant), last_grant, last_grant),
+          "short counted PM loop lost its exact final clocks");
+    const auto state = core.state();
+    const auto cache = core.instruction_cache();
+    if (multiply) {
+      const auto &finished = state.registers.pe[0];
+      check(finished.multiplier[0] == sharc::Accumulator{.low = 2} &&
+                (finished.astat & multiplier_flags) == mu && (finished.stky & sticky_mv) != 0,
+            "last MAC must publish underflow while retaining the earlier sticky overflow");
+    }
+    check(
+        state.registers.dag[0][dm_index].index == dm_address + turns &&
+            state.registers.dag[0][pm_index].index == pm_address + turns &&
+            state.registers.pe[0].data[0][0] == (std::uint64_t{dm_word + turns - 1} << raw_shift) &&
+            state.registers.pe[0].data[0][4] == (std::uint64_t{pm_word + turns - 1} << raw_shift) &&
+            state.registers.loop_address_depth == 0,
+        "grouped cache publication changed a parallel read or loop exit");
+    core.restore(before);
+    for (unsigned issued = 0; issued < turns + 2; ++issued) {
+      // The first body retires with the startup hold. DO itself costs one clock.
+      const std::uint64_t clocks = issued == 1 ? 2U : 1U;
+      const auto read = core.run(1);
+      check(fixture::completed(read, 1, clocks),
+            "scalar PM loop issue " + std::to_string(issued) + " retired " +
+                std::to_string(read.progress.instructions) + " instructions in " +
+                std::to_string(read.progress.base_cycles) + " clocks at next PC " +
+                std::to_string(core.state().registers.pc));
+    }
+    check(core.state() == state && core.instruction_cache() == cache,
+          "grouped and scalar cache observations diverged");
+  }
+}
+
 void additional_sequencer_cases() {
   cache_invalidation();
   cache_rejects_program_follower();
+  cache_observes_grouped_parallel_reads();
+  cache_observes_grouped_parallel_reads(true);
+  linear_dag_parallel_loop_grants();
   counted_turn_index_updates();
 }
 
@@ -7277,6 +7483,11 @@ int main(int argc, char **argv) {
     const std::string_view option(argv[1]);
     if (option == "--counted-index-updates") {
       counted_turn_index_updates();
+    } else if (option == "--program-cache-grant") {
+      cache_observes_grouped_parallel_reads();
+      cache_observes_grouped_parallel_reads(true);
+      cache_rejects_program_follower();
+      linear_dag_parallel_loop_grants();
     } else if (option == "--visa-carry-loops") {
       visa_carry_loops();
     } else if (option == "--visa-overflow-loops") {
