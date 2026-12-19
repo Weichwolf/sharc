@@ -902,10 +902,9 @@ struct Core::Impl {
            loops.short_loop[detail::short_remaining] != 0;
   }
 
-  [[nodiscard]] std::optional<std::size_t> prepared_unit() const {
+  [[nodiscard]] std::optional<std::size_t> prepared_unit(std::uint32_t mode) const {
     const auto &units = installed->image->units;
     const auto entry = resume && continuing() ? resume->entry : state.registers.pc;
-    const auto mode = state.registers.mode1;
     if (selection && selection->entry == entry && selection->mode == mode) {
       return selection->index;
     }
@@ -973,7 +972,7 @@ struct Core::Impl {
   void latch_interrupt(std::uint8_t source) noexcept;
   [[nodiscard]] bool timer_interrupt_latched() const noexcept;
   [[nodiscard]] bool timer_interrupt_on_return(bool expired) const noexcept;
-  [[nodiscard]] bool needs_instruction_boundary() const noexcept;
+  [[nodiscard]] bool needs_instruction_boundary(std::uint32_t issue_mode) const noexcept;
   [[nodiscard]] bool quiet_execution() const;
   [[nodiscard]] bool control_effects_settled() const noexcept;
   [[nodiscard]] bool latch_timer_expiry() noexcept;
@@ -1283,7 +1282,8 @@ bool Core::Impl::quiet_execution() const {
   if (!installed || state.has_fault || state.execution != ExecutionState::stopped ||
       owner_events != 0 || transfer || delayed_target != 0 || loops.active() ||
       state.registers.loop_address_depth != 0 || has_stack_pointer_history() ||
-      needs_instruction_boundary() || !entry_allowed() || !prepared_unit() ||
+      needs_instruction_boundary(state.registers.mode1) || !entry_allowed() ||
+      !prepared_unit(state.registers.mode1) ||
       std::ranges::contains(installed_variant()->owner_boundaries, state.registers.pc)) {
     return false;
   }
@@ -1961,9 +1961,9 @@ bool Core::Impl::timer_interrupt_on_return(bool expired) const noexcept {
   });
 }
 
-bool Core::Impl::needs_instruction_boundary() const noexcept {
-  return cache.needs_step(state.progress.base_cycles) || timer.clocking() ||
-         timer_interrupt_latched();
+bool Core::Impl::needs_instruction_boundary(std::uint32_t issue_mode) const noexcept {
+  return issue_mode != state.registers.mode1 || cache.needs_step(state.progress.base_cycles) ||
+         timer.clocking() || timer_interrupt_latched();
 }
 
 bool Core::Impl::clock_timer(std::uint64_t edges) noexcept {
@@ -2032,12 +2032,18 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
     if (owner_events != 0) { return yield(progress); }
     const auto cycle_budget = cycles - std::min(cycles, progress.base_cycles);
     if (instructions == progress.instructions || cycle_budget == 0) { break; }
-    const auto index = prepared_unit();
+    const auto mode = registers.mode1;
+    const auto earlier = interrupt_mode_effect.value(state.progress.base_cycles, mode);
+    // The decoded successor still sees the old multiplier bank names. Stop
+    // after that instruction so subsequent packets use the new mapping.
+    constexpr auto swap = detail::multiplier_swap_mode;
+    const auto issue_mode = (mode & ~swap) | (earlier & swap);
+    const auto index = prepared_unit(issue_mode);
     if (!index) { return failure(FaultReason::unsupported_feature, "no prepared MODE1 context"); }
     selection =
-        UnitSelection{.index = *index, .entry = image.units[*index].entry, .mode = registers.mode1};
+        UnitSelection{.index = *index, .entry = image.units[*index].entry, .mode = issue_mode};
     detail::ControlWords control{};
-    const bool single_step = needs_instruction_boundary();
+    const bool single_step = needs_instruction_boundary(issue_mode);
     control[detail::instruction_budget] = single_step ? 1 : instructions - progress.instructions;
     control[detail::cycle_budget] = cycle_budget;
     control[detail::owner_boundary_mask] = owner_boundaries;
