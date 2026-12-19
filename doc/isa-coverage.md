@@ -1132,6 +1132,12 @@ interrupt shadow. The final continuation preserves all admitted words and
 clocks. The MAC fixture also checks IRQ2 eligibility on the expiry boundary
 and through snapshot restore.
 
+Accumulator rounding adds the exact half-word bias selected by the retained
+word's parity and clears the discarded bits. Signed saturation tests whether
+the truncated word sign-extends to the original 80-bit value, then clamps an
+out-of-range value according to its wide sign. The numeric fixtures cover
+ties, saturation boundaries and accumulator continuation.
+
 `test/isa/fixed.cpp` obtains 116 paired-lane expectations from the independent
 Python reference and executes them under both numerical identities, both register
 halves, four physical bank selections and SISD/SIMD. It compares complete visible
