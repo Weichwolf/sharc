@@ -1363,6 +1363,9 @@ in Strict and FastFP32.
 Floating average, absolute sum and absolute difference use the same port
 and predicate rules. Installed tests check each arithmetic result and
 sign in both lanes, including an aliased move and snapshot replay.
+Floating minimum, maximum and clipping retain the same Classic transfer
+priority. The installed cases compare both lane results and flags, the
+bounded pipeline sample and snapshot replay in both numerical modes.
 Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and

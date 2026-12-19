@@ -595,6 +595,9 @@ constexpr std::uint64_t decode_float_sub = read_decode | 0x82113; // IF EQ F1 = 
 constexpr std::uint64_t fetch_float_average = read_fetch | 0x89203;
 constexpr std::uint64_t fetch_absolute_sum = read_fetch | 0x91203;
 constexpr std::uint64_t decode_absolute_difference = read_decode | 0x92213;
+constexpr std::uint64_t fetch_float_minimum = read_fetch | 0xe1203;
+constexpr std::uint64_t decode_float_maximum = read_decode | 0xe2213;
+constexpr std::uint64_t fetch_float_clip = read_fetch | 0xe3203;
 constexpr std::uint32_t float_alu = 1U << 10;
 constexpr std::uint32_t negative = 1U << 2;
 
@@ -623,7 +626,18 @@ constexpr std::array floating_cases{
                      .destination2 = {0x4070000000, 0x4000000000}}, // 3.75, 2.
     FloatingParallel{.word = decode_absolute_difference,
                      .fetch = false,
-                     .destination2 = {0x3f40000000, 0x4000000000}}}; // 0.75, 2.
+                     .destination2 = {0x3f40000000, 0x4000000000}}, // 0.75, 2.
+    FloatingParallel{.word = fetch_float_minimum,
+                     .fetch = true,
+                     .destination2 = {0x3fc0000000, 0xc088000000}, // 1.5, -4.25.
+                     .negative_lanes = 2},
+    FloatingParallel{.word = decode_float_maximum,
+                     .fetch = false,
+                     .destination2 = {0x4010000000, 0x4088000000}}, // 2.25, 4.25.
+    FloatingParallel{.word = fetch_float_clip,
+                     .fetch = true,
+                     .destination2 = {0x3fc0000000, 0xc010000000}, // 1.5, -2.25.
+                     .negative_lanes = 2}};
 
 void verify_pipeline_float(sharc::Core &core, FloatingParallel form, LinearCase input) {
   core.reset(start);
