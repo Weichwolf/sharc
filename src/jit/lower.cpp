@@ -1119,7 +1119,8 @@ void validate_loop(const Instruction &op, std::string_view identity) {
     const auto reg = count_register(op);
     const bool reads_mode = reg == mode1_ureg || reg == mode_mask_ureg ||
                             reg == std::to_underlying(ControlRegister::mode2);
-    if (!ordinary_ureg(reg) && !direct_control_write_slot(reg) && !reads_mode) {
+    if (!ordinary_ureg(reg) && !direct_control_write_slot(reg) && !reads_mode &&
+        !clock_register(reg)) {
       reject(
           op, identity, FaultReason::unsupported_instruction, "DO count register is unqualified");
     }
