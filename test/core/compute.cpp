@@ -3,12 +3,14 @@
 #include "../support/isa.hpp"
 #include "fixed_cases.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <ios>
 #include <sharc/core.hpp>
+#include <span>
 #include <sstream>
 #include <string_view>
 #include <vector>
@@ -118,11 +120,36 @@ sharc::Accumulator accumulator(const std::array<std::uint32_t, 3> &limbs) {
   return {.low = limbs[0], .middle = limbs[1], .high = static_cast<std::uint16_t>(limbs[2])};
 }
 
+void seed_multiplier(sharc::Registers &initial,
+                     const fixture::MultiplierCase &test,
+                     unsigned bank) {
+  constexpr sharc::Accumulator other{.low = 0x89abcdef, .middle = 0x01234567, .high = 0xff80};
+  for (std::size_t lane = 0; lane < initial.pe.size(); ++lane) {
+    const auto &values = test.lanes[lane];
+    auto &pe = initial.pe[lane];
+    pe.data[0][0] = values.old_register;
+    pe.data[0][1] = values.left;
+    pe.data[0][2] = values.right;
+    pe.multiplier[bank] = accumulator(values.old_mr);
+    pe.multiplier[bank ^ 1U] = other;
+    pe.astat = values.old_astat;
+    pe.stky = values.old_stky;
+  }
+}
+
+void expect_multiplier(sharc::ProcessingElement &pe,
+                       const fixture::MultiplierLane &values,
+                       unsigned bank) {
+  pe.data[0][0] = values.result_register;
+  pe.multiplier[bank] = accumulator(values.result_mr);
+  pe.astat = values.astat;
+  pe.stky = values.stky;
+}
+
 void fixed_multiplier() {
   constexpr std::uint64_t compute_true = 0x013e00000000;
   constexpr std::uint32_t simd = 1U << 21;
   constexpr std::uint32_t swap = 1U << 2;
-  constexpr sharc::Accumulator other{.low = 0x89abcdef, .middle = 0x01234567, .high = 0xff80};
   std::array<std::uint64_t, fixture::multiplier_cases.size()> words{};
   for (std::size_t i = 0; i < words.size(); ++i) {
     words[i] = compute_true | fixture::multiplier_cases[i].field;
@@ -138,27 +165,12 @@ void fixed_multiplier() {
         const auto bank = test.bank ^ ((mode1 & swap) != 0 ? 1U : 0U);
         auto initial = core.registers();
         initial.mode1 = mode1;
-        for (std::size_t lane = 0; lane < initial.pe.size(); ++lane) {
-          const auto &values = test.lanes[lane];
-          auto &pe = initial.pe[lane];
-          pe.data[0][0] = values.old_register;
-          pe.data[0][1] = values.left;
-          pe.data[0][2] = values.right;
-          pe.multiplier[bank] = accumulator(values.old_mr);
-          pe.multiplier[bank ^ 1U] = other;
-          pe.astat = values.old_astat;
-          pe.stky = values.old_stky;
-        }
+        seed_multiplier(initial, test, bank);
         core.set_registers(initial);
         auto expected = initial;
         const auto active = (mode1 & simd) != 0 ? expected.pe.size() : 1U;
         for (std::size_t lane = 0; lane < active; ++lane) {
-          const auto &values = test.lanes[lane];
-          auto &pe = expected.pe[lane];
-          pe.data[0][0] = values.result_register;
-          pe.multiplier[bank] = accumulator(values.result_mr);
-          pe.astat = values.astat;
-          pe.stky = values.stky;
+          expect_multiplier(expected.pe[lane], test.lanes[lane], bank);
         }
         fixture::boundary(expected, {.pc = initial.pc + 1, .clock = initial.emuclk + 1});
         const auto deadline = core.state().progress.base_cycles + 1;
@@ -172,6 +184,165 @@ void fixed_multiplier() {
 
 constexpr std::uint32_t srcu_mode = 1U << 2;
 constexpr std::uint32_t simd_mode = 1U << 21;
+
+struct ReturnPredicate {
+  std::uint32_t mode1{};
+  bool otherwise{};
+  std::array<bool, 2> zero{};
+  bool taken{};
+  std::array<bool, 2> write{};
+};
+
+constexpr std::array return_predicates{
+    ReturnPredicate{.zero = {true, false}, .taken = true, .write = {true, false}},
+    ReturnPredicate{.write = {true, false}},
+    ReturnPredicate{.otherwise = true, .write = {true, false}},
+    ReturnPredicate{.mode1 = simd_mode, .zero = {true, true}, .taken = true, .write = {true, true}},
+    ReturnPredicate{.mode1 = simd_mode, .zero = {true, false}, .write = {true, false}},
+    ReturnPredicate{
+        .mode1 = simd_mode, .otherwise = true, .zero = {true, false}, .write = {false, true}},
+    ReturnPredicate{.mode1 = simd_mode, .otherwise = true, .zero = {true, true}, .taken = true},
+};
+constexpr std::uint32_t words_per_return_case = 4;
+
+void check_multiplier_return(sharc::Core &core,
+                             const fixture::MultiplierCase &test,
+                             const ReturnPredicate &predicate,
+                             bool swapped,
+                             std::uint32_t fallthrough) {
+  constexpr unsigned alu_zero = 1;
+  constexpr unsigned pc_empty = 1U << 22;
+  constexpr unsigned pc_full = 1U << 21;
+  constexpr auto target = fixture::code_address;
+  const auto before_set = core.state().instruction_set;
+  const auto bank = test.bank ^ (swapped ? 1U : 0U);
+  auto initial = core.registers();
+  initial.mode1 = predicate.mode1 | (swapped ? srcu_mode : 0U);
+  seed_multiplier(initial, test, bank);
+  initial.pc_stack[0] = target;
+  initial.pc_stack_pointer = 1;
+  for (std::size_t lane = 0; lane < initial.pe.size(); ++lane) {
+    auto &status = initial.pe[lane].astat;
+    status = (status & ~alu_zero) | (predicate.zero[lane] ? alu_zero : 0U);
+  }
+  core.set_registers(initial);
+  auto expected = initial.pe;
+  for (std::size_t lane = 0; lane < expected.size(); ++lane) {
+    if (predicate.write[lane]) {
+      expect_multiplier(expected[lane], test.lanes[lane], bank);
+      auto &status = expected[lane].astat;
+      status = (status & ~alu_zero) | (initial.pe[lane].astat & alu_zero);
+    }
+  }
+  if (predicate.taken) { expected[0].stky = (expected[0].stky & ~pc_full) | pc_empty; }
+  const auto clocks = predicate.taken ? 4U : 1U;
+  const auto deadline = core.state().progress.base_cycles + clocks;
+  const auto start = core.save();
+  fixture::check(fixture::completed(core.run(1), 1, clocks), "multiplier RTS did not retire");
+  const auto after = core.registers();
+  fixture::check(after.pe == expected, test.name);
+  fixture::check(after.pc == (predicate.taken ? target : fallthrough) &&
+                     core.state().instruction_set ==
+                         (predicate.taken ? sharc::InstructionSet::isa : before_set) &&
+                     after.pc_stack == initial.pc_stack &&
+                     after.pc_stack_pointer == (predicate.taken ? 0U : 1U),
+                 "multiplier RTS changed the return frame or continuation");
+  const auto result = core.state();
+  core.restore(start);
+  fixture::check(fixture::completed(core.run_until(deadline), 1, clocks) && core.state() == result,
+                 "multiplier RTS changed across exact bounds and snapshot replay");
+}
+
+void check_multiplier_returns(sharc::Core &core,
+                              sharc::InstructionSet set,
+                              std::uint32_t begin,
+                              std::uint32_t width,
+                              std::span<const fixture::MultiplierCase> tests) {
+  for (std::uint32_t index = 0; index < tests.size(); ++index) {
+    const auto &test = tests[index];
+    for (const auto &predicate : return_predicates) {
+      const auto word = (index * words_per_return_case) + (predicate.otherwise ? 2U : 0U);
+      const auto entry = begin + (word * width);
+      for (const auto swap : {false, true}) {
+        core.reset(entry, set);
+        check_multiplier_return(core, test, predicate, swap, entry + width);
+      }
+    }
+  }
+}
+
+void multiplier_returns(std::span<const fixture::MultiplierCase> tests) {
+  constexpr std::uint64_t if_eq_rts = 0x0a0000000000;
+  constexpr std::uint64_t else_compute = 1ULL << 25;
+  constexpr std::uint32_t isa = fixture::code_address + 1;
+  constexpr std::uint32_t visa = 0x120800;
+  constexpr std::uint32_t parcels_per_word = 3;
+  std::vector<std::uint64_t> words(tests.size() * words_per_return_case);
+  std::vector<std::uint16_t> parcels;
+  parcels.reserve(words.size() * parcels_per_word);
+  for (std::size_t index = 0; index < tests.size(); ++index) {
+    const auto word = if_eq_rts | tests[index].field;
+    words[index * words_per_return_case] = word;
+    words[(index * words_per_return_case) + 2] = word | else_compute;
+  }
+  for (const auto word : words) {
+    parcels.push_back(static_cast<std::uint16_t>(word >> 32));
+    parcels.push_back(static_cast<std::uint16_t>(word >> 16));
+    parcels.push_back(static_cast<std::uint16_t>(word));
+  }
+  fixture::Program program(std::array{std::uint64_t{0}});
+  program.add_span(isa, words);
+  fixture::add_visa_code(program, visa, parcels);
+  auto &entries = program.code.variants.front().entries;
+  for (std::uint32_t word = 0; word < words.size(); word += 2) {
+    entries.push_back(isa + word);
+    entries.push_back(visa + (word * parcels_per_word));
+  }
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    (void)core.install(image, fixture::Program::variant_id);
+    check_multiplier_returns(core, sharc::InstructionSet::isa, isa, 1, tests);
+    check_multiplier_returns(core, sharc::InstructionSet::visa, visa, parcels_per_word, tests);
+  }
+}
+
+void multiplier_return_cases(std::span<const fixture::MultiplierCase> tests) {
+  // Each indirect return reaches all declared entries in its image.
+  constexpr std::size_t cases_per_image = 4;
+  for (std::size_t first = 0; first < tests.size(); first += cases_per_image) {
+    multiplier_returns(tests.subspan(first, std::min(cases_per_image, tests.size() - first)));
+  }
+}
+
+void multiplier_returns() {
+  constexpr std::array fields{
+      0x174012U,
+      0x17f012U, // Signed integer and rounded fractional products to MR.
+      0x184012U,
+      0x1f6012U, // Multiply-accumulate and multiply-subtract.
+      0x10f000U,
+      0x100000U, // Saturation to MRB and to a data register.
+      0x11f000U,
+      0x119000U, // Rounding to MRB and to a data register.
+      0x114000U, // Accumulator clear.
+      0x400000U,
+      0x405000U,
+      0x402000U, // Reads of MR0, MR1 and MR2.
+      0x414000U,
+      0x411000U,
+      0x416000U, // Writes of MR0, MR1 and MR2.
+  };
+  std::array<fixture::MultiplierCase, fields.size()> selected{};
+  for (std::size_t index = 0; index < fields.size(); ++index) {
+    const auto *const found = std::ranges::find(
+        fixture::multiplier_cases, fields[index], &fixture::MultiplierCase::field);
+    fixture::check(found != fixture::multiplier_cases.end(), "Missing multiplier return oracle");
+    selected[index] = *found;
+  }
+  multiplier_return_cases(selected);
+}
+
 constexpr std::uint32_t visa_swap_entry = 0x120000;
 constexpr std::uint64_t mr0f = 0x013e00400000;
 constexpr std::uint64_t set_swap = 0x140200000000 | srcu_mode;
@@ -419,12 +590,17 @@ int main(int argc, char **argv) {
       multiplier_swap_successor();
       return;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--multiplier-return-only") {
+      multiplier_return_cases(fixture::multiplier_cases);
+      return;
+    }
     computations();
     shifts();
     fixed_multiplier();
     multiplier_swap_successor();
     fixed_multifunction();
     multifunction_returns();
+    multiplier_returns();
     accumulator_continuation();
   });
 }

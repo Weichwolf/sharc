@@ -1265,8 +1265,9 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   const bool qualified_shift =
       instruction.compute.kind == ComputeKind::shifter &&
       (std::ranges::contains(shift::count_ops, opcode) || leading_count || shift::field(opcode));
-  const bool qualified_product = multiplier_register_product(instruction.compute);
-  const bool qualified_compute = qualified_alu || qualified_shift || qualified_product ||
+  const bool qualified_multiplier = instruction.compute.kind == ComputeKind::multiplier ||
+                                    instruction.compute.kind == ComputeKind::mr_transfer;
+  const bool qualified_compute = qualified_alu || qualified_shift || qualified_multiplier ||
                                  instruction.compute.kind == ComputeKind::dual_alu ||
                                  fixed_multifunction(instruction.compute) ||
                                  floating_multifunction(instruction.compute);

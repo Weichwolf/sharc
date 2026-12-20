@@ -548,15 +548,18 @@ Fixed-point and floating-point dual ALU operations publish the sum and
 difference in the selected processing elements.
 Multifunction multiplication with one or two ALU operations uses the same
 register and accumulator writeback on computed returns.
-Integer, fractional and floating-point multiplication to a data register also
-execute in both formats. Immediate and delayed transfers use the same compute
-subset. The return tests the old flags. Without ELSE, SISD computes
+Single-function multiplication, MAC, MSUB, saturation, rounding,
+accumulator clear and MR0–MR2 transfers also execute in both
+formats. Immediate and delayed transfers use the same compute subset.
+The return tests the old flags. Without ELSE, SISD computes
 unconditionally and SIMD computes in lanes that satisfy the condition. ELSE
 selects active lanes with the inverse condition. A refused stack pop publishes
 no compute effect.
 Installed fixtures cover the lane predicates, old SZ and MV, split delays,
 snapshot replay, and a return from VISA to Classic with a short and a wide
-delay slot.
+delay slot. The single-function multiplier cases check the physical
+accumulators, SRCU, conditional and ELSE writeback, exact clock bounds,
+and the continuation in Strict and FastFP32.
 
 Type 11a RTI accepts the same compute subset in Classic and full-width VISA.
 Installed tests exercise IRQ2 status restore, P6 immediate and delayed
