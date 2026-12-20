@@ -746,6 +746,137 @@ void verify_pipeline_float_programs(const sharc::CompileOptions &options,
   }
 }
 
+struct FixedProduct {
+  std::uint64_t opcode;
+  std::array<std::uint64_t, 2> result;
+  std::array<std::uint32_t, 2> status;
+  std::array<std::uint32_t, 2> sticky;
+};
+
+constexpr std::array fixed_products{
+    FixedProduct{.opcode = 0x40,
+                 .result = {0x7000000100, 0xc000000000},
+                 .status = {0x080, 0x000},
+                 .sticky = {0x40, 0x00}}, // UUI
+    FixedProduct{.opcode = 0x60,
+                 .result = {0x7000000100, 0xc000000000},
+                 .status = {0x0c0, 0x080},
+                 .sticky = {0x40, 0x40}}, // USI
+    FixedProduct{.opcode = 0x50,
+                 .result = {0x7000000100, 0xc000000000},
+                 .status = {0x0c0, 0x080},
+                 .sticky = {0x40, 0x40}}, // SUI
+    FixedProduct{.opcode = 0x70,
+                 .result = {0x7000000100, 0xc000000000},
+                 .status = {0x080, 0x080},
+                 .sticky = {0x40, 0x40}}, // SSI
+    FixedProduct{.opcode = 0x48,
+                 .result = {0x7800000100, 0x0000000000},
+                 .status = {0x000, 0x100},
+                 .sticky = {0x00, 0x00}}, // UUF
+    FixedProduct{.opcode = 0x68,
+                 .result = {0x8800000000, 0x0000000000},
+                 .status = {0x040, 0x100},
+                 .sticky = {0x00, 0x00}}, // USF
+    FixedProduct{.opcode = 0x58,
+                 .result = {0xf800000000, 0x0000000000},
+                 .status = {0x040, 0x100},
+                 .sticky = {0x00, 0x00}}, // SUF
+    FixedProduct{.opcode = 0x78,
+                 .result = {0x0ffffffe00, 0x0000000100},
+                 .status = {0x000, 0x000},
+                 .sticky = {0x00, 0x00}}, // SSF
+    FixedProduct{.opcode = 0x49,
+                 .result = {0x7800000100, 0x0000000100},
+                 .status = {0x000, 0x000},
+                 .sticky = {0x00, 0x00}}, // UUFR
+    FixedProduct{.opcode = 0x69,
+                 .result = {0x8800000000, 0x0000000100},
+                 .status = {0x040, 0x000},
+                 .sticky = {0x00, 0x00}}, // USFR
+    FixedProduct{.opcode = 0x59,
+                 .result = {0xf800000000, 0x0000000100},
+                 .status = {0x040, 0x000},
+                 .sticky = {0x00, 0x00}}, // SUFR
+    FixedProduct{.opcode = 0x79,
+                 .result = {0x0fffffff00, 0x0000000200},
+                 .status = {0x000, 0x000},
+                 .sticky = {0x00, 0x00}}, // SSFR
+};
+
+void verify_pipeline_product(sharc::Core &core,
+                             const FixedProduct &form,
+                             bool fetch,
+                             LinearCase input) {
+  core.reset(start);
+  auto before = core.registers();
+  before.mode1 = input.mode;
+  constexpr std::array left{0xf0000001ULL, 0x00000003ULL};
+  constexpr std::array right{0x80000001ULL, 0x40000000ULL};
+  constexpr std::uint32_t preserved_sticky = 1U;
+  const unsigned destination = fetch ? 0U : 1U;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto &pe = before.pe[lane];
+    pe.astat = ((input.predicates & (1U << lane)) != 0 ? zero : 0U) | multiplier_negative;
+    pe.stky = preserved_sticky;
+    pe.data[0][destination] = (left.at(lane) << raw_bits) | initial;
+    pe.data[0][2] = initial;
+    pe.data[0][3] = (right.at(lane) << raw_bits) | initial;
+  }
+  core.set_registers(before);
+  const auto snapshot = core.save();
+  check(fixture::completed(core.run(1), 1, 1), "Parallel fixed product changed the issue clock");
+  const auto after = core.registers();
+  const auto address = std::uint64_t{start + (fetch ? 4U : 2U)} << raw_bits;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto wanted = before.pe[lane];
+    const bool active = lane == 0 || input.mode == simd;
+    const bool selected = active && (fetch || (input.predicates & (1U << lane)) != 0);
+    if (selected) {
+      wanted.data[0][destination] = address;
+      wanted.data[0][2] = form.result.at(lane);
+      wanted.astat = (wanted.astat & zero) | form.status.at(lane);
+      wanted.stky |= form.sticky.at(lane);
+    }
+    check(after.pe[lane] == wanted,
+          "Parallel fixed product changed old operands, flags, lane mask or transfer");
+  }
+  check(after.pc == start + 1 && fixture::completed(core.run(1), 1, 1),
+        "The continuation after the fixed product changed");
+  const auto exact = core.state();
+  core.restore(snapshot);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == exact,
+        "Parallel fixed product changed grouped replay");
+}
+
+void verify_pipeline_product_programs(const sharc::CompileOptions &options,
+                                      bool prepare_only,
+                                      bool install_only) {
+  constexpr auto multiplier = std::uint64_t{1} << 20;
+  constexpr unsigned opcode_shift = 12;
+  for (const bool fetch : {true, false}) {
+    const auto read = fetch ? read_fetch : read_decode;
+    const auto registers = fetch ? 0x203U : 0x213U;
+    for (const auto &form : fixed_products) {
+      const auto word = read | multiplier | (form.opcode << opcode_shift) | registers;
+      fixture::Program program(std::array{word, nop, nop, nop, nop});
+      if (prepare_only) {
+        static_cast<void>(sharc::Core::lower(program.code, options));
+        continue;
+      }
+      const auto image = sharc::Core::compile(program.code, options);
+      sharc::Core core(program.memory(), options.mode);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      if (install_only) { continue; }
+      for (const auto mode : {0U, simd}) {
+        for (unsigned mask = 0; mask < 4; ++mask) {
+          verify_pipeline_product(core, form, fetch, {.mode = mode, .predicates = mask});
+        }
+      }
+    }
+  }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
@@ -753,6 +884,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_pipeline_shift_programs(options, prepare_only, install_only);
   verify_pipeline_float_programs(options, prepare_only, install_only);
+  verify_pipeline_product_programs(options, prepare_only, install_only);
   verify_dm_programs(options, prepare_only, install_only);
   verify_dm_delayed_programs(options, prepare_only, install_only);
   verify_register_delay_programs(options, prepare_only, install_only);

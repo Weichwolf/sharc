@@ -1492,6 +1492,11 @@ COPYSIGN. Installed cases check the old operands, selected lane results,
 sign and input-sign flags, address transfer and snapshot replay.
 A parallel floating product preserves the earlier ALU flags and sets the
 multiplier sign according to the old operand values.
+Parallel fixed products to a data register accept all twelve integer,
+fractional and rounded fractional sign combinations. The installed cases
+check the old operand of the aliased FADDR or DADDR transfer, selected lane
+products, multiplier status and sticky overflow, and stepped/grouped replay
+in both numerical modes.
 Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and

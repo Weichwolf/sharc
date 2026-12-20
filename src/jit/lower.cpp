@@ -256,6 +256,13 @@ bool fixed_multiplier(const Compute &compute) {
   return compute.kind == ComputeKind::multiplier && compute.opcode != float_multiply_opcode;
 }
 
+bool multiplier_register_product(const Compute &compute) {
+  const auto opcode = compute.opcode;
+  return compute.kind == ComputeKind::multiplier &&
+         (opcode == float_multiply_opcode ||
+          (opcode >= product_opcode && opcode < mac_opcode && (opcode & destination_mr) == 0));
+}
+
 bool floating_compute(const Compute &compute) {
   return (compute.kind == ComputeKind::alu && floating_alu(compute.opcode)) ||
          (compute.kind == ComputeKind::multiplier && compute.opcode == float_multiply_opcode) ||
@@ -1215,7 +1222,7 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
       (compute.kind == ComputeKind::alu &&
        (std::ranges::contains(fixed_operations, compute.opcode) || floating_arithmetic(floating) ||
         std::ranges::contains(pipeline_float_operations, floating))) ||
-      (compute.kind == ComputeKind::multiplier && compute.opcode == float_multiply_opcode) ||
+      multiplier_register_product(compute) ||
       (compute.kind == ComputeKind::shifter &&
        std::ranges::contains(pipeline_shifts, compute.opcode));
   const bool pipeline_read = pipeline_address_register(move.source) &&
@@ -1251,10 +1258,7 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   const bool qualified_shift =
       instruction.compute.kind == ComputeKind::shifter &&
       (std::ranges::contains(shift::count_ops, opcode) || leading_count || shift::field(opcode));
-  const bool register_product =
-      opcode >= product_opcode && opcode < mac_opcode && (opcode & destination_mr) == 0;
-  const bool qualified_product = instruction.compute.kind == ComputeKind::multiplier &&
-                                 (opcode == float_multiply_opcode || register_product);
+  const bool qualified_product = multiplier_register_product(instruction.compute);
   const bool qualified_compute = qualified_alu || qualified_shift || qualified_product ||
                                  instruction.compute.kind == ComputeKind::dual_alu ||
                                  fixed_multifunction(instruction.compute) ||
