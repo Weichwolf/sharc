@@ -182,7 +182,8 @@ struct CodeVariant {
   VariantLayout layout;
   // A two-word type-0 loop already established by guest code.
   std::optional<DeferredArithmeticLoop> deferred_loop = std::nullopt;
-  // Instruction addresses where a fenced grant returns to the owner.
+  // Fenced execution returns at these addresses. A boundary outside the
+  // executable spans gives the owner a chance to install the next image.
   std::vector<std::uint32_t> owner_boundaries;
 };
 

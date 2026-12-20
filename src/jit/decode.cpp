@@ -507,7 +507,14 @@ public:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto &code_span : code.spans) { span(code_span, code.id, ranges); }
     for (const auto address : code.entries) { entry(code.id, address); }
-    for (const auto address : code.owner_boundaries) { entry(code.id, address); }
+    for (const auto address : code.owner_boundaries) {
+      const auto within_span = [address](const auto &range) {
+        return address >= range.first && address < range.second;
+      };
+      if (address > maximum_pc || std::ranges::any_of(ranges, within_span)) {
+        entry(code.id, address);
+      }
+    }
     std::set<std::uint8_t> sources;
     for (const auto &vector : code.interrupt_vectors) {
       if (vector.source >= interrupt_source_count || !sources.insert(vector.source).second) {

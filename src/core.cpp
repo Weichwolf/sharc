@@ -841,6 +841,18 @@ struct Core::Impl {
            resume->address == state.registers.pc;
   }
 
+  [[nodiscard]] bool owner_handoff(const detail::ControlWords &control) const {
+    return (control[detail::owner_boundary_mask] & detail::declared_owner_boundary) != 0 &&
+           control[detail::retired_instructions] != 0 &&
+           std::ranges::contains(owner_handoffs, state.registers.pc);
+  }
+
+  [[nodiscard]] RunResult yield_owner_boundary(Progress progress) {
+    auto result = yield(progress);
+    result.before_owner_io = true;
+    return result;
+  }
+
   [[nodiscard]] const CodeVariant *installed_variant() const noexcept {
     const auto &variants = installed->image->code.variants;
     const auto code = std::ranges::find(variants, variant, &CodeVariant::id);
@@ -1028,6 +1040,7 @@ struct Core::Impl {
   CacheControl cache;
   detail::CoreTimer timer;
   std::shared_ptr<const NativeImage::Impl> installed;
+  std::vector<std::uint32_t> owner_handoffs;
 
   struct UnitSelection {
     std::size_t index;
@@ -1233,6 +1246,13 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
   }
   impl_->installed = image.impl_;
   impl_->variant = variant;
+  impl_->owner_handoffs.clear();
+  for (const auto address : target->owner_boundaries) {
+    const auto in_span = [address](const CodeSpan &span) {
+      return address >= span.address && address - span.address < detail::code_extent(span);
+    };
+    if (std::ranges::none_of(target->spans, in_span)) { impl_->owner_handoffs.push_back(address); }
+  }
   impl_->has_visa = std::ranges::any_of(target->spans, [](const CodeSpan &span) {
     return span.instruction_set == InstructionSet::visa;
   });
@@ -2036,11 +2056,7 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
   }
   const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
   switch (reason) {
-    case detail::NativeExit::owner_io: {
-      auto result = yield(progress);
-      result.before_owner_io = true;
-      return result;
-    }
+    case detail::NativeExit::owner_io: return yield_owner_boundary(progress);
     case detail::NativeExit::bound:
     case detail::NativeExit::cache_flush:
     case detail::NativeExit::mode_transition:
@@ -2064,7 +2080,13 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
       break;
     default: break;
   }
-  return native_failure(control, progress);
+  if (reason == detail::NativeExit::undeclared && owner_handoff(control)) {
+    return yield_owner_boundary(progress);
+  }
+  if (const auto failure = native_failure(control, progress)) { return failure; }
+  if (reason == detail::NativeExit::sleeping || !owner_handoff(control)) { return {}; }
+  static_cast<void>(continue_after(reason));
+  return yield_owner_boundary(progress);
 }
 
 void Core::Impl::observe_cache(const detail::ControlWords &control, Progress retired) {
