@@ -156,11 +156,17 @@ inline void verify_branch_fields(std::uint64_t opcode, std::span<const unsigned>
               fault.address == code_address,
           "reserved branch lost fault reason, instruction or location");
   }
-  for (const auto bit : {24U, 26U}) {
-    const auto word = opcode | (std::uint64_t{1} << bit);
-    (void)refusal(image(sharc::InstructionSet::isa, word),
-                  "unimplemented branch modifier was accepted");
-  }
+  constexpr auto delayed = 1ULL << 26;
+  constexpr auto clear_interrupt = 1ULL << 24;
+  constexpr auto call = 1ULL << 39;
+  (void)refusal(image(sharc::InstructionSet::isa, opcode | delayed),
+                "a delayed transfer without slots was accepted");
+  const auto ci_call = opcode | call | clear_interrupt;
+  const auto illegal_call =
+      refusal(image(sharc::InstructionSet::isa, ci_call), "CALL (CI) was accepted");
+  check(illegal_call.reason == sharc::FaultReason::invalid_encoding &&
+            illegal_call.instruction == ci_call && illegal_call.address == code_address,
+        "CALL (CI) lost fault reason, instruction or location");
   constexpr auto loop_abort = 1ULL << 38;
   const auto word = opcode | loop_abort;
   const auto fault = refusal(image(sharc::InstructionSet::isa, word), "LA outside DO was accepted");

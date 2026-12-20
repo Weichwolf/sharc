@@ -384,6 +384,11 @@ struct DelayedPipelineRead {
   std::uint32_t value;
 };
 
+struct BranchTarget {
+  llvm::Value *address{};
+  llvm::Value *reduced_interrupt{};
+};
+
 struct InstructionCompletion {
   PipelineEffects pipeline;
   llvm::Value *old_status{}, *prior_stalls{};
@@ -785,6 +790,11 @@ bool loop_abort(const Instruction &op) {
          (op.word & abort_branch) != 0;
 }
 
+bool interrupt_clear(const Instruction &op) {
+  return (op.type == direct_branch_type || op.type == computed_branch_type) &&
+         (op.word & clear_interrupt_branch) != 0;
+}
+
 bool indirect_branch(const Instruction &op) {
   constexpr auto pc_relative_branch_memory = std::uint64_t{1} << 45;
   return (op.type == computed_branch_type && (op.word & relative_branch) == 0) ||
@@ -1142,9 +1152,12 @@ void validate_loop(const Instruction &op, std::string_view identity) {
   }
 }
 
-void validate_loop_abort_modifier(const Instruction &op, std::string_view identity) {
+void validate_jump_modifiers(const Instruction &op, std::string_view identity) {
   if (loop_abort(op) && (op.word & (call_branch | clear_interrupt_branch)) != 0) {
     reject(op, identity, FaultReason::invalid_encoding, "LA requires a jump without CI");
+  }
+  if (interrupt_clear(op) && call_branch_instruction(op)) {
+    reject(op, identity, FaultReason::invalid_encoding, "CI requires a jump");
   }
 }
 
@@ -1156,13 +1169,7 @@ void validate_branch(const Instruction &instruction, std::string_view identity) 
   if ((instruction.word & ~allowed) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved direct-branch bits");
   }
-  validate_loop_abort_modifier(instruction, identity);
-  if ((instruction.word & clear_interrupt_branch) != 0) {
-    reject(instruction,
-           identity,
-           FaultReason::unsupported_instruction,
-           "interrupt-clear branch is not lowered");
-  }
+  validate_jump_modifiers(instruction, identity);
   validate_condition(instruction, identity);
 }
 
@@ -1188,8 +1195,8 @@ void validate_computed_branch(const Instruction &instruction, std::string_view i
   if ((instruction.word & reserved) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved computed-branch bit");
   }
-  validate_loop_abort_modifier(instruction, identity);
-  if ((instruction.word & clear_interrupt_branch) != 0 || !supported_compute(instruction.compute)) {
+  validate_jump_modifiers(instruction, identity);
+  if (!supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
@@ -2361,6 +2368,10 @@ private:
                 const InstructionCompletion &completion);
   void
   delayed_slot(const Values &values, const Instruction &op, bool partial, llvm::Value *old_status);
+  void leave_delay_start(const Values &values,
+                         const Instruction &op,
+                         bool partial,
+                         llvm::Value *pending);
   void redirect(Values values, const Instruction &op, llvm::Value *target, bool partial);
   void plan_jump_refills();
   [[nodiscard]] bool prepared_jump_target(const Instruction &op, std::uint32_t target) const;
@@ -2597,7 +2608,12 @@ private:
                                   const LoopShape &shape,
                                   std::uint32_t pc,
                                   llvm::Value *payload);
-  llvm::Value *pop(Values &values, const Instruction &op, bool partial);
+  BranchTarget pop(Values &values, const Instruction &op, bool partial);
+  void guard_interrupt_clear(const Values &values,
+                             const Instruction &op,
+                             llvm::Value *lanes,
+                             bool partial);
+  void leave_reduced_interrupt(const Values &values, BranchTarget target);
   llvm::Value *plain_short_return(llvm::Value *payload);
   llvm::Value *check_loop_return(const Values &values,
                                  const Instruction &op,
@@ -6255,13 +6271,15 @@ void Lowering::transfer_call_state(llvm::Value *depth, bool saving) {
   }
 }
 
-llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) {
+BranchTarget Lowering::pop(Values &values, const Instruction &op, bool partial) {
   auto *depth = values[pc_stack_depth_value];
   if (interrupt_return(op)) {
     auto *guard = load(32, interrupt_frame_slot);
     auto *pc_depth = builder_.CreateAnd(guard, builder_.getInt32(loop_pc_index_mask));
-    auto *has_frame = builder_.CreateAnd(builder_.CreateICmpEQ(depth, pc_depth),
-                                         builder_.CreateICmpNE(depth, builder_.getInt32(0)));
+    auto *active = builder_.CreateIsNull(
+        builder_.CreateAnd(guard, builder_.getInt32(interrupt_reduced_frame)));
+    auto *matches = builder_.CreateAnd(builder_.CreateICmpEQ(depth, pc_depth), active);
+    auto *has_frame = builder_.CreateAnd(matches, builder_.CreateIsNotNull(depth));
     auto *status_bit = builder_.CreateAnd(guard, builder_.getInt32(interrupt_status_frame));
     auto *pops_status = builder_.CreateICmpNE(status_bit, builder_.getInt32(0));
     auto *status_ready = delayed(op)
@@ -6284,7 +6302,7 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
                       NativeExit::invalid_interrupt_return);
     values[pc_stack_depth_value] = popped_depth;
     stack_status(values);
-    return builder_.CreateAnd(top, builder_.getInt32(maximum_pc));
+    return {.address = builder_.CreateAnd(top, builder_.getInt32(maximum_pc))};
   }
   instruction_guard(values,
                     op,
@@ -6310,10 +6328,15 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
                                        builder_.getInt32(0));
   auto *allowed = builder_.CreateNot(tagged);
   const bool reentry = return_reenters_loop(op);
+  llvm::Value *reduced = nullptr;
   if (reentry) {
     auto *call = builder_.CreateICmpNE(builder_.CreateAnd(top, builder_.getInt32(pc_call_tag)),
                                        builder_.getInt32(0));
-    allowed = builder_.CreateOr(allowed, call);
+    auto *guard = load(32, interrupt_frame_slot);
+    auto *reduced_depth = builder_.CreateOr(depth, builder_.getInt32(interrupt_reduced_frame));
+    reduced = builder_.CreateAnd(builder_.CreateICmpEQ(guard, reduced_depth),
+                                 builder_.CreateAnd(tagged, builder_.CreateNot(call)));
+    allowed = builder_.CreateOr(builder_.CreateOr(allowed, call), reduced);
   }
   auto *payload =
       reentry_calls_.empty() ? nullptr : check_loop_return(values, op, popped_depth, partial);
@@ -6325,7 +6348,52 @@ llvm::Value *Lowering::pop(Values &values, const Instruction &op, bool partial) 
   }
   values[pc_stack_depth_value] = popped_depth;
   stack_status(values);
-  return builder_.CreateAnd(top, builder_.getInt32(maximum_pc));
+  return {.address = builder_.CreateAnd(top, builder_.getInt32(maximum_pc)),
+          .reduced_interrupt = reduced};
+}
+
+void Lowering::guard_interrupt_clear(const Values &values,
+                                     const Instruction &op,
+                                     llvm::Value *lanes,
+                                     bool partial) {
+  auto *frame = load(32, interrupt_frame_slot);
+  auto *depth = builder_.CreateAnd(frame, builder_.getInt32(loop_pc_index_mask));
+  auto *index = builder_.CreateSub(depth, builder_.getInt32(1));
+  auto *bounded = builder_.CreateICmpULT(index, builder_.getInt32(Registers::pc_stack_capacity));
+  auto *safe_index = builder_.CreateSelect(bounded, index, builder_.getInt32(0));
+  auto *top = builder_.CreateLoad(builder_.getInt32Ty(), stack_cell(safe_index));
+  auto *tag = builder_.CreateAnd(top, builder_.getInt32(pc_call_tag | pc_sequencer_tag));
+  auto *active =
+      builder_.CreateIsNull(builder_.CreateAnd(frame, builder_.getInt32(interrupt_reduced_frame)));
+  auto *pops_status = builder_.CreateIsNotNull(
+      builder_.CreateAnd(frame, builder_.getInt32(interrupt_status_frame)));
+  // Programming Reference 2.4, p. 4-15 excludes DB when the IRQ or
+  // timer entry automatically saved a status frame.
+  auto *status_ready =
+      delayed(op) ? builder_.CreateNot(pops_status)
+                  : builder_.CreateOr(builder_.CreateNot(pops_status),
+                                      builder_.CreateIsNotNull(load(8, status_depth_slot)));
+  auto *owned =
+      builder_.CreateAnd(bounded, builder_.CreateICmpULE(depth, forwarded_pc_stack_depth(values)));
+  auto *valid = builder_.CreateAnd(
+      builder_.CreateAnd(active, owned),
+      builder_.CreateAnd(status_ready,
+                         builder_.CreateICmpEQ(tag, builder_.getInt32(pc_sequencer_tag))));
+  instruction_guard(values,
+                    op,
+                    builder_.CreateOr(builder_.CreateNot(branch_taken(lanes)), valid),
+                    partial,
+                    NativeExit::invalid_interrupt_clear);
+}
+
+void Lowering::leave_reduced_interrupt(const Values &values, BranchTarget target) {
+  if (target.reduced_interrupt == nullptr) { return; }
+  auto *resume = llvm::BasicBlock::Create(module_.getContext(), "reduced.irq.return", function_);
+  auto *ordinary = llvm::BasicBlock::Create(module_.getContext(), "ordinary.return", function_);
+  builder_.CreateCondBr(target.reduced_interrupt, resume, ordinary);
+  builder_.SetInsertPoint(resume);
+  exit(values, target.address, NativeExit::reduced_interrupt_return);
+  builder_.SetInsertPoint(ordinary);
 }
 
 llvm::Value *Lowering::plain_short_return(llvm::Value *payload) {
@@ -6892,6 +6960,7 @@ llvm::Value *Lowering::branch_lanes(const Values &values, const Instruction &op,
         values, op, builder_.CreateNot(invalid), partial, NativeExit::invalid_short_loop_call);
   }
   if (loop_abort(op)) { guard_loop_abort(values, op, lanes, partial); }
+  if (interrupt_clear(op)) { guard_interrupt_clear(values, op, lanes, partial); }
   return lanes;
 }
 
@@ -6936,7 +7005,7 @@ void Lowering::complete(Values values,
   if (loop_abort(op)) { retire_loop_abort(branch_values, aborts_.at(op.address)); }
   const bool parallel_return =
       op.type == return_branch_type && op.compute.kind != ComputeKind::none;
-  auto *target = op.type == return_branch_type ? pop(branch_values, op, partial) : nullptr;
+  auto target = op.type == return_branch_type ? pop(branch_values, op, partial) : BranchTarget{};
   if (parallel_return) {
     // Stack refusal leaves both compute lanes unchanged. Its successful pop
     // shares old operands with the computation, then publishes PC stack flags.
@@ -6945,29 +7014,32 @@ void Lowering::complete(Values values,
     stack_status(branch_values);
   }
   retire_short_observation(op.address);
-  if (indirect_branch(op)) { target = jump_target(values, op); }
+  if (indirect_branch(op)) { target.address = jump_target(values, op); }
   auto *cycles = builder_.CreateAdd(builder_.CreateAdd(count, branch_values[extra_cycles_value]),
                                     pipeline.stall);
   retire_pipeline(branch_values, pipeline);
   if (delayed(op)) {
-    if (target == nullptr) { target = builder_.getInt32(branch_target(op)); }
+    if (target.address == nullptr) { target.address = builder_.getInt32(branch_target(op)); }
     branch_values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
     credit(branch_values, count, cycles, partial, final_issue);
-    auto *fetch =
-        jump_refills_.contains(op.address)
-            ? jump_fetch(branch_values, target, op, target, {.clock = 0, .clocks_retired = 1})
-            : nullptr;
-    auto *pending = pack_delayed_target(target, before_first_delay_slot, fetch);
+    auto *fetch = jump_refills_.contains(op.address) ? jump_fetch(branch_values,
+                                                                  target.address,
+                                                                  op,
+                                                                  target.address,
+                                                                  {.clock = 0, .clocks_retired = 1})
+                                                     : nullptr;
+    auto *pending = pack_delayed_target(target.address, before_first_delay_slot, fetch);
     if (op.instruction_set == InstructionSet::visa) {
       const auto resume = std::uint64_t{delays_.at(op.address).resume} << delayed_fetch_shift;
       pending = builder_.CreateOr(pending, builder_.getInt64(resume | delayed_visa_resume_live));
     }
-    store(pending, delayed_target_slot);
-    if (interrupt_return(op)) {
-      exit(branch_values, builder_.getInt32(next), NativeExit::interrupt_return_slots);
-    } else {
-      finish(branch_values, next, partial);
+    if (target.reduced_interrupt != nullptr) {
+      auto *flag = builder_.CreateSelect(target.reduced_interrupt,
+                                         builder_.getInt64(delayed_reduced_return),
+                                         builder_.getInt64(0));
+      pending = builder_.CreateOr(pending, flag);
     }
+    leave_delay_start(branch_values, op, partial, pending);
   } else {
     branch_values[hazard_value] = builder_.getIntN(hazard_bits, 0);
     branch_values[dag_history_value] = builder_.getInt32(0);
@@ -6976,7 +7048,8 @@ void Lowering::complete(Values values,
            builder_.CreateAdd(cycles, builder_.getInt64(branch_penalty)),
            partial,
            final_issue);
-    redirect(branch_values, op, target, partial);
+    leave_reduced_interrupt(branch_values, target);
+    redirect(branch_values, op, target.address, partial);
   }
   builder_.SetInsertPoint(fallthrough);
   if (parallel_return) {
@@ -6993,6 +7066,21 @@ void Lowering::complete(Values values,
   credit(
       values, count, builder_.CreateAdd(count, values[extra_cycles_value]), partial, final_issue);
   finish(values, next, partial);
+}
+
+void Lowering::leave_delay_start(const Values &values,
+                                 const Instruction &op,
+                                 bool partial,
+                                 llvm::Value *pending) {
+  store(pending, delayed_target_slot);
+  const auto next = next_pc(op);
+  if (interrupt_return(op)) {
+    exit(values, builder_.getInt32(next), NativeExit::interrupt_return_slots);
+  } else if (interrupt_clear(op)) {
+    exit(values, builder_.getInt32(next), NativeExit::interrupt_clear);
+  } else {
+    finish(values, next, partial);
+  }
 }
 
 void Lowering::redirect(Values values, const Instruction &op, llvm::Value *target, bool partial) {
@@ -7014,7 +7102,13 @@ void Lowering::redirect(Values values, const Instruction &op, llvm::Value *targe
           {.clock = clock, .clocks_retired = loop_fetch_distance, .status = values[status_value]});
     }
   }
-  if (op.type == return_branch_type) {
+  if (!delayed(op) && interrupt_clear(op)) {
+    if (target == nullptr) {
+      exit(values, builder_.getInt32(branch_target(op)), NativeExit::interrupt_clear);
+    } else {
+      exit(values, target, NativeExit::interrupt_clear_indirect);
+    }
+  } else if (op.type == return_branch_type) {
     if (!reentry_calls_.empty() && (return_reenters_loop(op) || has_plain_loop_returns_)) {
       resume_loop_tail(values, target);
     }
@@ -7068,6 +7162,7 @@ void Lowering::delayed_slot(const Values &values,
   }
   auto *address = builder_.CreateTrunc(pending, builder_.getInt32Ty());
   auto *target = builder_.CreateAnd(address, builder_.getInt32(maximum_pc));
+  auto *reduced = builder_.CreateAnd(address, builder_.getInt32(delayed_reduced_return));
   auto *fetch = builder_.CreateTrunc(
       builder_.CreateLShr(pending, builder_.getInt64(delayed_fetch_shift)), builder_.getInt32Ty());
   const auto origin = delay_ends_.find(op.address);
@@ -7091,7 +7186,9 @@ void Lowering::delayed_slot(const Values &values,
     first_fetch = jump_fetch(
         first_values, target, *first_origin->second, fetch, {.clock = 1, .clocks_retired = 2});
   }
-  store(pack_delayed_target(target, before_second_delay_slot, first_fetch), delayed_target_slot);
+  auto *next_slot = pack_delayed_target(target, before_second_delay_slot, first_fetch);
+  store(builder_.CreateOr(next_slot, builder_.CreateZExt(reduced, builder_.getInt64Ty())),
+        delayed_target_slot);
   finish(first_values, next_pc(op), partial);
   if (last != nullptr) {
     builder_.SetInsertPoint(last);
@@ -7116,6 +7213,11 @@ void Lowering::delayed_slot(const Values &values,
                        {.clock = 3, .clocks_retired = 4, .status = retired[status_value]});
     }
     const auto destination = mode_write_jump_target(op);
+    if (return_reenters_loop(*origin->second) && !interrupt_return(*origin->second) &&
+        origin->second->type == return_branch_type) {
+      leave_reduced_interrupt(
+          retired, {.address = target, .reduced_interrupt = builder_.CreateIsNotNull(reduced)});
+    }
     if (destination && (unit_.mask & supported_mode_data_bits) != 0) {
       // The refill clock after the last slot also ages its MODE1 write.
       finish_mode_write(retired, *destination, partial);
@@ -10863,7 +10965,8 @@ void Lowering::build_instruction_nodes() {
         writes_mode(op) || writes_lirptl_bits(op) || writes_timer_enable(op)) {
       timed_control_writes_.insert(op.address);
     }
-    if (flush_cache(op) || (owner_io_boundaries_ && interrupt_return(op))) {
+    if (flush_cache(op) ||
+        (owner_io_boundaries_ && (interrupt_return(op) || interrupt_clear(op)))) {
       timed_control_writes_.insert(op.address);
     }
     unsigned control{};
