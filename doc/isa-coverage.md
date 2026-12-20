@@ -242,8 +242,9 @@ See Programming Reference rev. 2.4, 4-119 to 4-120, 9-73 to 9-74 and 10-28.
 VISA Type 2a retains its encoded predicate. Type 2b and Type 2c use the
 unconditional compute path with two- and one-parcel PC steps respectively
 (Programming Reference rev. 2.4, 9-10, 10-6 and 12-12). All sixteen Type 2c
-operations prepare. The installed-image fixture verifies compact bitwise
-results and lane selection in both SISD and SIMD.
+operations retire through installed images. Independent operands check integer
+and exact floating results, PEx and PEy lane selection, comparison history,
+one-parcel retirement and snapshot replay in Strict and FastFP32.
 The uncompressed Type 6a standalone immediate shifter uses the same operand
 validation and arithmetic as classic ISA. An installed VISA image checks
 its three-parcel step, mixed-width successor, logical left shift and signed
