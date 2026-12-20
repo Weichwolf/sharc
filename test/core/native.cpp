@@ -514,7 +514,7 @@ std::size_t native_body_blocks(const sharc::CodeImage &code) {
   return blocks;
 }
 
-void declared_direct_callee() {
+void declared_direct_callee(const sharc::NativeBuilder &builder) {
   constexpr std::uint64_t call = 0x06be00000000;
   constexpr std::uint64_t jump = 0x063e00000000;
   constexpr std::uint64_t rts = 0x0a3e00000000;
@@ -543,7 +543,8 @@ void declared_direct_callee() {
   entries.push_back(callee);
   check(native_body_blocks(program.code) < unpartitioned_blocks,
         "The two callers still duplicate the separately prepared body");
-  const auto partitioned = consumer_roundtrip(program.code);
+  const sharc::CompileOptions options{.callbacks = {}, .mode1_context = 0};
+  const auto partitioned = sharc::Core::compile(program.code, options, builder);
 
   sharc::Core whole(program.memory());
   sharc::Core split(program.memory());
@@ -894,7 +895,8 @@ int main() {
     cached_call(false, sharc::ExecutionMode::strict);
     cached_call(true, sharc::ExecutionMode::strict);
     cached_call(true, sharc::ExecutionMode::fast_fp32);
-    declared_direct_callee();
+    StreamedUnits partitioned(StreamedUnits::engine());
+    declared_direct_callee(partitioned.builder());
     cached_memory();
     cached_dag();
     cached_linked_io();
