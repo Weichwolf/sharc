@@ -152,6 +152,40 @@ void check_local_callbacks(sharc::ExecutionMode mode, sharc::InstructionSet isa)
         "A local grant moved an active core timer");
 }
 
+void check_external_owner_handoff() {
+  constexpr auto entry = fixture::code_address;
+  constexpr auto target = entry + 8;
+  constexpr std::uint64_t jump = 0x063e00000000 | target;
+  constexpr std::uint64_t branch_clocks = 4;
+  fixture::Program first(std::array{jump});
+  first.code.variants.front().owner_boundaries = {target};
+  const auto image =
+      sharc::Core::compile(first.code, {.callbacks = {}, .owner_io_boundaries = true});
+  sharc::Core core(first.memory());
+  core.reset(entry);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  const auto initial = core.save();
+  const auto ordinary = core.run_until(deadline);
+  check(ordinary.has_fault && ordinary.fault.reason == sharc::FaultReason::undeclared_entry,
+        "An ordinary run accepted an external owner handoff");
+  core.restore(initial);
+
+  const auto handoff = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(handoff.before_owner_io && fixture::completed(handoff, 1, branch_clocks) &&
+            handoff.last_instruction_start == 0 && core.registers().pc == target,
+        "The owner did not receive the retired jump before fetching the new image");
+
+  fixture::Program successor(std::array{nop});
+  successor.add_span(target, std::array{nop});
+  successor.code.variants.front().entries = {target};
+  const auto next = sharc::Core::compile(successor.code);
+  core.set_memory(successor.memory());
+  static_cast<void>(core.install(next, fixture::Program::variant_id));
+  check(fixture::completed(core.run_until(branch_clocks + 1), 1, 1) &&
+            core.registers().pc == target + 1,
+        "The next prepared image did not continue from the handoff");
+}
+
 void check_branch_retirement_clock() {
   constexpr auto target = fixture::code_address + 2;
   constexpr std::uint64_t jump = 0x063e00000000 | target;
@@ -353,6 +387,7 @@ int main(int argc, char **argv) try {
   check_interrupt_return_boundary(prepare_only);
   if (prepare_only) { return 0; }
   check_branch_retirement_clock();
+  check_external_owner_handoff();
   for (const auto mode : fixture::numeric_modes) {
     for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
       check_local_callbacks(mode, isa);
