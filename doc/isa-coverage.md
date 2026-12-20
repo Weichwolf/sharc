@@ -1482,6 +1482,11 @@ sign in both lanes, including an aliased move and snapshot replay.
 Floating minimum, maximum and clipping retain the same Classic transfer
 priority. The installed cases compare both lane results and flags, the
 bounded pipeline sample and snapshot replay in both numerical modes.
+Classic Type 5a pairs these address reads with floating PASS, NEG, ABS and
+COPYSIGN. Installed cases check the old operands, selected lane results,
+sign and input-sign flags, address transfer and snapshot replay.
+A parallel floating product preserves the earlier ALU flags and sets the
+multiplier sign according to the old operand values.
 Absolute and post-modified Classic DM stores also sample both
 registers in 32-bit normal word views. Installed fixtures cover the distinct
 stage values, SISD and SIMD lanes, predicates, the exact postmodify and
