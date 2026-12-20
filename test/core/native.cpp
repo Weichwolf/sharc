@@ -500,6 +500,86 @@ void cached_call(bool indirect, sharc::ExecutionMode mode) {
                  : "cached consumer-bound CALL/RTS lost architectural stack or bound state");
 }
 
+std::size_t native_body_blocks(const sharc::CodeImage &code) {
+  const auto image = sharc::Core::lower(code);
+  const auto bitcode = image.bitcode();
+  llvm::LLVMContext context;
+  const llvm::StringRef bytes(reinterpret_cast<const char *>(bitcode.data()), bitcode.size());
+  auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "partitioned-calls"), context);
+  if (!module) { throw std::runtime_error(llvm::toString(module.takeError())); }
+  std::size_t blocks{};
+  for (const auto &function : **module) {
+    if (function.getName().ends_with(".unit")) { blocks += function.size(); }
+  }
+  return blocks;
+}
+
+void declared_direct_callee(const sharc::NativeBuilder &builder) {
+  constexpr std::uint64_t call = 0x06be00000000;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  constexpr std::uint64_t rts = 0x0a3e00000000;
+  constexpr auto base = fixture::code_address;
+  constexpr auto callee = base + 4;
+  constexpr unsigned additions = 32;
+  constexpr auto returned = callee + additions;
+  constexpr auto done = returned + 1;
+  constexpr auto second_call = done + 1;
+  constexpr unsigned cycles_per_transfer = 4;
+  constexpr auto total_cycles = additions + (3 * cycles_per_transfer) + 2;
+  constexpr auto total_instructions = additions + 5;
+  constexpr unsigned source = 7;
+  constexpr unsigned other = 2;
+  constexpr unsigned initial_value = 3;
+  std::vector words{
+      fixture::immediate(8, initial_value), call | callee, fixture::add(9, 8, 1), jump | done};
+  words.insert(words.end(), additions, fixture::add(8, 8, 0));
+  words.insert(words.end(), {rts, 0, call | callee, jump | done});
+
+  fixture::Program program(words);
+  auto &entries = program.code.variants[0].entries;
+  entries.push_back(second_call);
+  const auto unpartitioned_blocks = native_body_blocks(program.code);
+  const auto reference = sharc::Core::compile(program.code);
+  entries.push_back(callee);
+  check(native_body_blocks(program.code) < unpartitioned_blocks,
+        "The two callers still duplicate the separately prepared body");
+  const sharc::CompileOptions options{.callbacks = {}, .mode1_context = 0};
+  const auto partitioned = sharc::Core::compile(program.code, options, builder);
+
+  sharc::Core whole(program.memory());
+  sharc::Core split(program.memory());
+  auto initial = initial_registers();
+  initial.pe[0].data[0][0] = source << byte_shift;
+  initial.pe[0].data[0][1] = other << byte_shift;
+  fixture::install(whole, reference, initial);
+  fixture::install(split, partitioned, initial);
+  check(fixture::completed(whole.run(total_instructions), total_instructions, total_cycles),
+        "The authored CALL program did not reach its expected end");
+  const auto expected = whole.registers();
+  const auto result = split.run_until(total_cycles);
+  check(fixture::completed(result, total_instructions, total_cycles) &&
+            split.registers() == expected && expected.pc == done &&
+            expected.pe[0].data[0][9] == (initial_value + additions * source + other) << byte_shift,
+        "The native callee changed exact retirement or a live register");
+
+  whole.set_registers(initial);
+  split.set_registers(initial);
+  for (unsigned step = 0; step < total_instructions; ++step) {
+    const auto exact = whole.run(1);
+    const auto cut = split.run(1);
+    check(fixture::completed(cut, 1, exact.progress.base_cycles) &&
+              split.registers() == whole.registers(),
+          "A CALL or RTS cut changed the one-instruction boundary");
+  }
+  initial.pc = second_call;
+  split.set_registers(initial);
+  const auto second = split.run(additions + 3);
+  check(fixture::completed(second, additions + 3, additions + (3 * cycles_per_transfer)) &&
+            split.registers().pc == done &&
+            split.registers().pe[0].data[0][8] == (additions * source) << byte_shift,
+        "The shared callee did not return to its second caller");
+}
+
 void cached_memory() {
   constexpr std::uint64_t load = 0xa20000000000;
   constexpr std::uint32_t ram_address = 0x90000;
@@ -649,7 +729,7 @@ private:
   std::size_t emitted_{};
 };
 
-const sharc::CompileOptions streamed_options{.callbacks = {}, .mode1_context = 0};
+constexpr sharc::CompileOptions streamed_options{.callbacks = {}, .mode1_context = 0};
 
 void check_reused_units(fixture::Program &program,
                         StreamedUnits::Objects objects,
@@ -815,6 +895,8 @@ int main() {
     cached_call(false, sharc::ExecutionMode::strict);
     cached_call(true, sharc::ExecutionMode::strict);
     cached_call(true, sharc::ExecutionMode::fast_fp32);
+    StreamedUnits partitioned(StreamedUnits::engine());
+    declared_direct_callee(partitioned.builder());
     cached_memory();
     cached_dag();
     cached_linked_io();
