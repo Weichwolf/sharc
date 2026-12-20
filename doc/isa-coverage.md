@@ -81,6 +81,10 @@ timer edge and exact snapshot replay. Classic and full-width VISA Type 12a
 also sample MODE1, MMASK and MODE2. Installed cases preserve all three
 registers across entry, verify the exact first Fetch1 decrement and replay
 the sampled count in both numerical modes.
+Type 12a also samples EMUCLK and EMUCLK2 just before the retiring clock
+in Classic and full-width VISA. Installed fixtures span low-word rollover,
+check the sampled count and first Fetch1 decrement, and compare grouped
+execution and snapshot replay in both numerical modes.
 Full-width one-, two- and three-instruction forward VISA arithmetic DO with
 EQ, LT, LE, NE, GE or GT use the short-loop pipeline. The one-instruction
 fixtures check all six predicates. The two-instruction EQ, LT and GE fixtures

@@ -145,12 +145,17 @@ void wide_period_case(fixture::Program &program,
   check_setup(core.registers(), entry, wide_count);
 }
 
-void run(Fixture input, sharc::ExecutionMode mode, bool prepare_only) {
+fixture::Program count_program(Fixture input) {
   fixture::Program program(instructions(input, 1));
   sharc::CodeSpan visa;
   for (auto word : instructions(input, visa_units)) { fixture::append(visa, word); }
   fixture::add_visa_code(program, visa_entry, visa.parcels);
   program.code.variants.front().entries.push_back(visa_entry);
+  return program;
+}
+
+void run(Fixture input, sharc::ExecutionMode mode, bool prepare_only) {
+  auto program = count_program(input);
   const auto image = fixture::compile(program.code, mode);
   if (prepare_only) { return; }
   for (auto entry : entries) {
@@ -204,14 +209,52 @@ void mode_count_sources(sharc::ExecutionMode mode, bool prepare_only) {
                                 Fixture{.register_code = 0x73, .count = mode_mask_count},
                                 Fixture{.register_code = 0x74, .count = mode2_count}};
   for (const auto input : controls) {
-    fixture::Program program(instructions(input, 1));
-    sharc::CodeSpan visa;
-    for (auto word : instructions(input, visa_units)) { fixture::append(visa, word); }
-    fixture::add_visa_code(program, visa_entry, visa.parcels);
-    program.code.variants.front().entries.push_back(visa_entry);
+    auto program = count_program(input);
     const auto image = fixture::compile(program.code, mode);
     if (prepare_only) { continue; }
     for (auto entry : entries) { verify_mode_count(program, image, mode, entry, input.count); }
+  }
+}
+
+void verify_clock_count(fixture::Program &program,
+                        const sharc::NativeImage &image,
+                        sharc::ExecutionMode mode,
+                        Entry entry,
+                        std::uint32_t count) {
+  constexpr std::uint64_t rollover = 0x0000000800000000ULL;
+  sharc::Core core(program.memory(), mode);
+  seed(core, image, entry, false);
+  auto registers = core.registers();
+  registers.emuclk = rollover - 1;
+  core.set_registers(registers);
+  const auto initial = core.save();
+  check(completed(core.run_until(1), 1, 1), "The clock-sourced DO lost its issue boundary");
+  check_setup(core.registers(), entry, count);
+  check(core.registers().emuclk == rollover, "The DO retiring clock lost the EMUCLK2 carry");
+  const auto entered = core.save();
+  check(completed(core.run(1), 1, 1), "The first body instruction missed the clock after rollover");
+  const auto after = core.state();
+  check(after.registers.emuclk == rollover + 1 && after.registers.lcntr == count &&
+            after.registers.loop_counter_stack[0] == count - 1 &&
+            after.registers.pe[0].data[0][0] == raw_one,
+        "The body resampled the clock count instead of decrementing the saved loop counter");
+  core.restore(entered);
+  check(completed(core.run_until(2), 1, 1) && core.state() == after,
+        "Restoring across EMUCLK rollover changed the sampled loop count");
+  core.restore(initial);
+  check(completed(core.run_until(2), 2, 2) && core.state() == after,
+        "Grouping the DO and its first body instruction changed the clock sample");
+}
+
+void clock_count_sources(sharc::ExecutionMode mode, bool prepare_only) {
+  // Programming Reference 2.4, Type 12a, Table 10-2 and Emulation Counter Registers.
+  constexpr std::array clocks{Fixture{.register_code = 0x69, .count = 0xffffffffU},
+                              Fixture{.register_code = 0x6a, .count = 7}};
+  for (const auto clock : clocks) {
+    auto program = count_program(clock);
+    const auto image = fixture::compile(program.code, mode);
+    if (prepare_only) { continue; }
+    for (auto entry : entries) { verify_clock_count(program, image, mode, entry, clock.count); }
   }
 }
 
@@ -450,6 +493,7 @@ int main(int argc, char **argv) try {
     if (!interrupt_only) {
       for (const auto &one : cases) { run(one, mode, prepare_only); }
       mode_count_sources(mode, prepare_only);
+      clock_count_sources(mode, prepare_only);
       nested_visa(mode, prepare_only);
     }
     interrupt_linear_visa_loop(mode, prepare_only);
