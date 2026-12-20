@@ -104,9 +104,12 @@ These rules come from whole-instrument measurements of the Blofeld emulator
    retired arithmetically up to the run bound; keep the lowering able to prove a
    pass is a fixed point (blofeld-src #35).
 
-A unit has one declared entry into connected control flow. Known calls and
-returns, loop setup/body/end and both conditional successors belong in that
-flow; bounds, events and indirect transfers leave through cold exits. Counted
+A unit has one declared entry into connected control flow. Ordinary direct
+calls to distinct declared callees can share the callee unit through the
+native dispatcher. Keep delay slots, active loop bodies and their call
+continuations in the same flow. The call partition requires stable MODE1 data
+context and loop addresses in the variant. Bounds and owner events leave
+through cold exits. Counted
 loops with a proved fixed iteration cost should obtain a whole-iteration grant
 from the remaining bound and account at the exit. Guard returns against an
 altered architectural return address. These requirements also apply as calls
