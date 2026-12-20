@@ -3,11 +3,13 @@
 #include "../support/isa.hpp"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <sharc/core.hpp>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -157,12 +159,153 @@ void check_mode(sharc::ExecutionMode mode, bool prepare_only) {
   check_grouped_sequence(grouped_core, native, reference);
 }
 
+constexpr std::uint32_t short_compute_entry = 0x120c00;
+constexpr unsigned int simd_enable = 1U << 21;
+constexpr std::array<std::uint16_t, 17> short_compute_words{
+    0xc012,
+    0xc112,
+    0xc212,
+    0xc312,
+    0xc412,
+    0xc512,
+    0xc612,
+    0xc712,
+    0xc812,
+    0xc912,
+    0xca12,
+    0xcb12,
+    0xcc12,
+    0xcd12,
+    0xce12,
+    0xcf12,
+    0x0001 // Compact successor.
+};
+
+struct ShortOperands {
+  std::uint32_t left;
+  std::uint32_t right;
+  std::uint32_t result;
+};
+
+struct ShortResult {
+  ShortOperands x;
+  ShortOperands y;
+  bool compare{};
+};
+
+constexpr std::uint32_t fp32(float value) {
+  return std::bit_cast<std::uint32_t>(value);
+}
+
+// Programming Reference 2.4, page 12-12. Results use exact integer or binary fractions.
+constexpr std::array short_results{
+    ShortResult{.x = {.left = 7, .right = 3, .result = 10},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 0xfffffff7}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 4},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 0xffffffff}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 3},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 0xfffffffc}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 7},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 0xfffffffb},
+                .compare = true},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 0xfffffffc},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 3}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 4},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 0xfffffffd}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 2},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 0xfffffffb}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 21},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 20}},
+    ShortResult{.x = {.left = fp32(3.0F), .right = fp32(1.25F), .result = fp32(4.25F)},
+                .y = {.left = fp32(-2.0F), .right = fp32(0.5F), .result = fp32(-1.5F)}},
+    ShortResult{.x = {.left = fp32(3.0F), .right = fp32(1.25F), .result = fp32(1.75F)},
+                .y = {.left = fp32(-2.0F), .right = fp32(0.5F), .result = fp32(-2.5F)}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = fp32(3.0F)},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = fp32(-4.0F)}},
+    ShortResult{.x = {.left = fp32(3.0F), .right = fp32(1.25F), .result = fp32(3.0F)},
+                .y = {.left = fp32(-2.0F), .right = fp32(0.5F), .result = fp32(-2.0F)},
+                .compare = true},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 3},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 0xfffffff8}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 7},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 0xffffffff}},
+    ShortResult{.x = {.left = 7, .right = 3, .result = 4},
+                .y = {.left = 0xfffffffb, .right = 0xfffffffc, .result = 7}},
+    ShortResult{.x = {.left = fp32(3.0F), .right = fp32(1.25F), .result = fp32(3.75F)},
+                .y = {.left = fp32(-2.0F), .right = fp32(0.5F), .result = fp32(-1.0F)}}};
+
+constexpr std::uint64_t raw(std::uint32_t value) {
+  constexpr unsigned int extension_bits = 8;
+  return std::uint64_t{value} << extension_bits;
+}
+
+void check_short_result(sharc::Core &core, std::uint32_t pc, const ShortResult &result, bool simd) {
+  constexpr std::uint32_t history_mask = 0xff000000;
+  constexpr std::uint32_t seeded_history = 0x8c000000;
+  constexpr std::array comparison_history{0xc6000000U, 0x46000000U};
+  core.reset(pc, InstructionSet::visa);
+  auto initial = core.registers();
+  initial.mode1 = simd ? simd_enable : 0;
+  const std::array operands{result.x, result.y};
+  for (std::size_t lane = 0; lane < operands.size(); ++lane) {
+    initial.pe[lane].data[0][1] = raw(operands[lane].left);
+    initial.pe[lane].data[0][2] = raw(operands[lane].right);
+    initial.pe[lane].astat = seeded_history;
+  }
+  core.set_registers(initial);
+  const auto before = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == pc + 1 &&
+            core.state().instruction_set == InstructionSet::visa,
+        "Type 2c changed its one-parcel retirement boundary");
+  const auto &after = core.registers();
+  for (std::size_t lane = 0; lane < operands.size(); ++lane) {
+    const auto &pe = after.pe[lane];
+    const auto &input = operands[lane];
+    const bool active = lane == 0 || simd;
+    check(pe.data[0][1] == raw(active ? input.result : input.left) &&
+              pe.data[0][2] == raw(input.right),
+          "Type 2c changed an independently expected result or source operand");
+    if (result.compare) {
+      const auto history = active ? comparison_history[lane] : seeded_history;
+      check((pe.astat & history_mask) == history, "Type 2c COMP lost its lane comparison history");
+    }
+  }
+  const auto completed = core.state();
+  core.restore(before);
+  check(fixture::completed(core.run(1), 1, 1) && core.state() == completed,
+        "Type 2c changed after restoring the issue boundary");
+}
+
+void verify_short_compute(sharc::ExecutionMode mode, bool prepare_only) {
+  static_assert(short_results.size() + 1 == short_compute_words.size());
+  fixture::Program program(std::array<std::uint64_t, 1>{0});
+  fixture::add_visa_code(program, short_compute_entry, short_compute_words);
+  auto &entries = program.code.variants.front().entries;
+  for (std::uint32_t offset = 0; offset < short_results.size(); ++offset) {
+    entries.push_back(short_compute_entry + offset);
+  }
+  const auto native = sharc::Core::compile(
+      program.code,
+      {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd_enable}});
+  if (prepare_only) { return; }
+  sharc::Core core(program.memory(), mode);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  for (std::uint32_t offset = 0; offset < short_results.size(); ++offset) {
+    for (const bool simd : {false, true}) {
+      check_short_result(core, short_compute_entry + offset, short_results[offset], simd);
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   return fixture::run_test([&] {
     const bool prepare_only = argc == 2 && std::string_view(argv[1]) == "--prepare-only";
     check(prepare_only || argc == 1, "Expected --prepare-only or no arguments");
-    for (const auto mode : fixture::numeric_modes) { check_mode(mode, prepare_only); }
+    for (const auto mode : fixture::numeric_modes) {
+      check_mode(mode, prepare_only);
+      verify_short_compute(mode, prepare_only);
+    }
   });
 }
