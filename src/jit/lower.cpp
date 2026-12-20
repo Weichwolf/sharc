@@ -4888,6 +4888,28 @@ void Lowering::resolve_memory(const Values &values,
     packed = builder_.CreateAnd(packed,
                                 builder_.CreateICmpEQ(word.view, view_tag(MemoryView::packed_48)));
   }
+  // All regions of this operand share its address, direction and pre-issue
+  // state. Check permissions per region before joining equivalent paths.
+  std::map<NativeExit, llvm::BasicBlock *> failures;
+  std::map<MemoryView, llvm::BasicBlock *> callbacks;
+  const auto block_for = [this](auto &blocks, auto key, const char *name) {
+    auto *&block = blocks[key];
+    if (block == nullptr) {
+      block = llvm::BasicBlock::Create(module_.getContext(), name, function_);
+    }
+    return block;
+  };
+  const auto failure = [&](NativeExit reason) {
+    return block_for(failures, reason, "cold.memory.fault");
+  };
+  const auto check_view = [&](MemoryView view) {
+    if (word.view == nullptr) { return; }
+    auto *matched = llvm::BasicBlock::Create(module_.getContext(), "memory.view", function_);
+    builder_.CreateCondBr(builder_.CreateICmpEQ(word.view, view_tag(view)),
+                          matched,
+                          failure(NativeExit::access_fault));
+    builder_.SetInsertPoint(matched);
+  };
   const auto &regions = variant_.layout.regions;
   for (std::size_t i = 0; i < regions.size(); ++i) {
     const auto &layout = regions[i];
@@ -4896,7 +4918,6 @@ void Lowering::resolve_memory(const Values &values,
         (packed_layout && !selects_packed_view(move))) {
       continue;
     }
-    auto *hit = llvm::BasicBlock::Create(module_.getContext(), "memory.region", function_);
     auto *next = llvm::BasicBlock::Create(module_.getContext(), "memory.next", function_);
     auto *index = builder_.CreateSub(address, builder_.getInt32(layout.first));
     auto *inside = layout.count == (std::uint64_t{1} << 32)
@@ -4906,43 +4927,38 @@ void Lowering::resolve_memory(const Values &values,
     if (packed_layout || packed != builder_.getFalse()) {
       inside = builder_.CreateAnd(inside, packed_layout ? packed : builder_.CreateNot(packed));
     }
-    builder_.CreateCondBr(inside, hit, next);
-    builder_.SetInsertPoint(hit);
-    auto *tag = view_tag(layout.view);
-    if (const auto failure = memory_region_failure(move, callback, i)) {
-      memory_failure(values, op, move, address, *failure);
-    } else {
-      if (word.view != nullptr) {
-        auto *matched = llvm::BasicBlock::Create(module_.getContext(), "memory.view", function_);
-        auto *mismatch =
-            llvm::BasicBlock::Create(module_.getContext(), "cold.memory.view", function_);
-        builder_.CreateCondBr(builder_.CreateICmpEQ(word.view, tag), matched, mismatch);
-        builder_.SetInsertPoint(mismatch);
-        memory_failure(values, op, move, address, NativeExit::access_fault);
-        builder_.SetInsertPoint(matched);
-      }
-      llvm::Value *host = llvm::ConstantPointerNull::get(builder_.getPtrTy());
-      if (native_backing(layout, move.write)) {
-        auto *offset = builder_.CreateMul(builder_.CreateZExt(index, builder_.getInt64Ty()),
-                                          builder_.getInt64(layout.byte_stride));
-        host = builder_.CreateGEP(builder_.getInt8Ty(), memory_binding(i, move.write), offset);
-      } else {
-        auto *defined =
-            llvm::BasicBlock::Create(module_.getContext(), "memory.callback", function_);
-        auto *missing =
-            llvm::BasicBlock::Create(module_.getContext(), "cold.missing.io", function_);
-        builder_.CreateCondBr(builder_.CreateIsNotNull(callback), defined, missing);
-        builder_.SetInsertPoint(missing);
-        memory_failure(values, op, move, address, NativeExit::unsupported_memory);
-        builder_.SetInsertPoint(defined);
-      }
+    if (const auto reason = memory_region_failure(move, callback, i)) {
+      builder_.CreateCondBr(inside, failure(*reason), next);
+    } else if (native_backing(layout, move.write)) {
+      auto *hit = llvm::BasicBlock::Create(module_.getContext(), "memory.region", function_);
+      builder_.CreateCondBr(inside, hit, next);
+      builder_.SetInsertPoint(hit);
+      check_view(layout.view);
+      auto *offset = builder_.CreateMul(builder_.CreateZExt(index, builder_.getInt64Ty()),
+                                        builder_.getInt64(layout.byte_stride));
+      auto *host = builder_.CreateGEP(builder_.getInt8Ty(), memory_binding(i, move.write), offset);
       hosts->addIncoming(host, builder_.GetInsertBlock());
-      views->addIncoming(tag, builder_.GetInsertBlock());
+      views->addIncoming(view_tag(layout.view), builder_.GetInsertBlock());
       builder_.CreateBr(done);
+    } else {
+      builder_.CreateCondBr(inside, block_for(callbacks, layout.view, "memory.callback"), next);
     }
     builder_.SetInsertPoint(next);
   }
-  memory_failure(values, op, move, address, NativeExit::unsupported_memory);
+  builder_.CreateBr(failure(NativeExit::unsupported_memory));
+  for (const auto &[view, block] : callbacks) {
+    builder_.SetInsertPoint(block);
+    check_view(view);
+    hosts->addIncoming(llvm::ConstantPointerNull::get(builder_.getPtrTy()),
+                       builder_.GetInsertBlock());
+    views->addIncoming(view_tag(view), builder_.GetInsertBlock());
+    builder_.CreateCondBr(
+        builder_.CreateIsNotNull(callback), done, failure(NativeExit::unsupported_memory));
+  }
+  for (const auto &[reason, block] : failures) {
+    builder_.SetInsertPoint(block);
+    memory_failure(values, op, move, address, reason);
+  }
   builder_.SetInsertPoint(done);
   word.host = resolved_phi(hosts);
   auto *view = resolved_phi(views);

@@ -88,8 +88,10 @@ void check_local_callbacks(sharc::ExecutionMode mode, sharc::InstructionSet isa)
   }
   const auto marker = entry + (6 * step);
   variant.owner_boundaries = {marker};
-  variant.layout.regions.push_back(
-      {.first = ram, .count = 2, .storage_id = 1, .byte_stride = sizeof(word)});
+  for (const auto address : {ram - 2, ram, ram + 1, ram + 3}) {
+    variant.layout.regions.push_back(
+        {.first = address, .count = 1, .storage_id = 1, .byte_stride = sizeof(word)});
+  }
   const auto image = sharc::Core::compile(
       program.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
   sharc::Core core({}, mode);
