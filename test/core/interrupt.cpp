@@ -53,6 +53,7 @@ void irq_mode_bit_write(sharc::ExecutionMode mode) {
   check(fixture::completed(core.run(2), 2, 2) && core.registers().mode1 == interrupt_enable &&
             !core.interrupt_ready(irq2),
         "MODE1 enable affected IRQ admission before its Decode hold");
+  check(!core.interrupt_masked(irq2), "A pending MODE1 change was treated as a settled mask");
   const auto pending_enable = core.save();
   check(fixture::completed(core.run_until(3), 1, 2) && core.registers().mode1 == 0 &&
             core.interrupt_ready(irq2),
@@ -60,6 +61,7 @@ void irq_mode_bit_write(sharc::ExecutionMode mode) {
   const auto pending_clear = core.save();
   check(fixture::completed(core.run(1), 1, 2) && !core.interrupt_ready(irq2),
         "MODE1 clear failed to take effect after its Decode hold");
+  check(core.interrupt_masked(irq2), "The settled global interrupt mask was missed");
   const auto settled = core.state();
   check(fixture::completed(core.run(2), 2, 3) && core.registers().mode1 == nesting_enable &&
             !core.interrupt_ready(irq2),
@@ -694,6 +696,7 @@ void lirptl_mask_write(sharc::ExecutionMode mode) {
   check(fixture::completed(core.run(2), 2, 2) && core.registers().lirptl == reserved &&
             !core.interrupt_ready(p6),
         "BIT CLR did not settle the LIRPTL mask without modifying reserved fields");
+  check(core.interrupt_masked(p6), "The settled extended source mask was missed");
   check(fixture::completed(core.run(2), 2, 2) && core.interrupt_ready(p6),
         "BIT TGL did not settle the enabled mask");
 
@@ -795,6 +798,7 @@ void irq_mask_write(sharc::ExecutionMode mode) {
   const auto disabled = core.save();
   check(fixture::completed(core.run(1), 1, 1) && !core.interrupt_ready(irq2),
         "clearing IMASK failed to take effect after one processor clock");
+  check(core.interrupt_masked(irq2), "The settled primary source mask was missed");
   const auto settled = core.state();
 
   sharc::Core replay(program.memory(), mode);
@@ -947,11 +951,14 @@ void nested_service(sharc::Core &core,
   check(fixture::completed(core.run_until(after_outer_entry + 1), 1, 1) &&
             core.interrupt_ready(irq2) && !core.interrupt_ready(p6),
         "higher priority IRQ did not become eligible after the first vector instruction");
+  check(core.interrupt_masked(p6) && !core.interrupt_masked(irq2),
+        "Interrupt priority masked the wrong source during nested service");
   auto registers = core.registers();
   const auto interrupted_mode = registers.mode1;
   registers.mode1 &= ~nesting_enable;
   core.set_registers(registers);
-  check(!core.interrupt_ready(irq2), "disabled nesting allowed a higher priority IRQ");
+  check(!core.interrupt_ready(irq2) && core.interrupt_masked(irq2),
+        "Disabled nesting did not mask the higher priority IRQ");
   registers.mode1 = interrupted_mode;
   core.set_registers(registers);
   const auto before_irq2 = core.save();
@@ -1043,6 +1050,7 @@ void irq_deadlines(sharc::ExecutionMode mode) {
   for (const auto deadline : {1U, 2U}) {
     check(fixture::completed(core.run_until(deadline), 1, 1) && !core.interrupt_ready(p6),
           "IRQ became eligible inside a taken delayed jump");
+    check(!core.interrupt_masked(p6), "A delayed jump was classified as a settled mask");
     fixture::throws<std::invalid_argument>([&] { core.interrupt(p6); },
                                            "delayed jump accepted an ineligible IRQ");
   }

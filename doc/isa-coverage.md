@@ -948,6 +948,10 @@ a pending effect, and snapshot replay. Other MODE1 writes remain open.
 The owner can latch a maskable primary or extended interrupt independently of
 its mask and vector admission. A new primary event survives a pending software
 latch write, and the active interrupt suppresses events for its own source.
+The owner can also query whether settled masks or interrupt priority exclude a
+source. The interrupt fixture checks global, primary and extended masks,
+nested priority and delayed-transfer admission. The query returns false while a
+mask effect or delayed transfer is pending.
 Other SREG operands and their architectural effects are tracked in #27.
 
 DAG loads retain two recent physical-register dependency tags across owner
