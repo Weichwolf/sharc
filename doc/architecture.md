@@ -167,9 +167,9 @@ mixed-width VISA code.
 
 The `local_callbacks` policy permits owner-local synchronous data callbacks
 and stops at declared boundaries and timed control instructions, including
-interrupt returns. Unsettled control effects and an active core timer require
-the owner to use ordinary dispatch. The consumer owns synchronization and
-recovery of local writes when running a speculative grant.
+interrupt returns and interrupt-clear jumps. Unsettled control effects and an
+active core timer require the owner to use ordinary dispatch. The consumer
+owns synchronization and recovery of local writes during a speculative grant.
 
 A local-callback grant can report the final instruction's issue clock in
 base cycles relative to the grant's start. This is the clock before that

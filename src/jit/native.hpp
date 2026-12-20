@@ -139,6 +139,7 @@ inline constexpr std::uint32_t pending_pc_stack_mask =
     (pending_pc_stack_valid | pc_stack_pointer_mask) << pending_pc_stack_shift;
 inline constexpr std::uint32_t prior_pc_stack_mask = pc_stack_pointer_mask << prior_pc_stack_shift;
 inline constexpr std::uint32_t interrupt_status_frame = 1U << 8;
+inline constexpr std::uint32_t interrupt_reduced_frame = 1U << 9;
 
 enum ShortLoopWord : std::uint8_t {
   short_remaining,
@@ -161,6 +162,7 @@ inline constexpr std::uint32_t before_second_delay_slot = 1U << 24;
 inline constexpr std::uint32_t delayed_fetch_live = 1U << 26;
 // The upper word carries the suppressed fallthrough PC before the first VISA slot.
 inline constexpr std::uint32_t delayed_visa_resume_live = 1U << 27;
+inline constexpr std::uint32_t delayed_reduced_return = 1U << 28;
 inline constexpr unsigned delayed_fetch_shift = 32;
 inline constexpr std::uint32_t reverse8_mode = 1U << 0;
 inline constexpr std::uint32_t reverse0_mode = 1U << 1;
@@ -257,7 +259,11 @@ enum class NativeExit : std::uint8_t {
   unsupported_status_stack,
   owner_io,
   unsupported_pipeline_address,
-  unsupported_pc_pop
+  unsupported_pc_pop,
+  interrupt_clear,
+  interrupt_clear_indirect,
+  invalid_interrupt_clear,
+  reduced_interrupt_return
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

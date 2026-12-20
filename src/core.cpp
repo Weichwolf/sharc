@@ -254,6 +254,7 @@ struct Resume {
 struct PendingTransfer {
   std::string identity;
   std::vector<std::uint32_t> targets;
+  bool preserve_resume{};
 
   [[nodiscard]] bool accepts(const detail::PreparedImage &image, std::uint32_t variant) const {
     return image.identity == identity && std::ranges::find(targets, variant) != targets.end();
@@ -488,10 +489,12 @@ bool saves_interrupt_status(unsigned source) noexcept {
 }
 
 struct InterruptFrame {
-  std::optional<Resume> resume;
+  Resume resume;
   LoopPipeline loops;
+  InstructionSet instruction_set{};
   std::uint64_t entry_instruction{};
   std::uint8_t source{}, pc_depth{};
+  bool reduced{};
 };
 
 struct RegisterEffect {
@@ -790,6 +793,11 @@ struct Core::Impl {
         result = encoded_failure(
             control, "RTI has no matching stack frame or uses DB with automatic status restore");
         break;
+      case detail::NativeExit::invalid_interrupt_clear:
+        result = encoded_failure(control,
+                                 "JUMP (CI) has no matching active interrupt frame or uses DB with "
+                                 "automatic status restore");
+        break;
       case detail::NativeExit::invalid_fifo:
         result = fail(FaultReason::unsupported_feature,
                       "bit FIFO transfer has a prohibited length or pointer, or insufficient data "
@@ -941,10 +949,12 @@ struct Core::Impl {
 
   std::optional<RunResult> open_run(bool has_budget);
   std::optional<RunResult> native_stop(const detail::ControlWords &control, Progress progress);
-  [[nodiscard]] const CodeTransition *transfer_target(bool code_changed) const;
+  [[nodiscard]] const CodeTransition *transfer_target(bool allow_resident_destination) const;
   [[nodiscard]] bool accepts_delay(std::uint32_t target) const;
   [[nodiscard]] bool accepts_loop(std::uint32_t target) const;
   RunResult start_transfer(const CodeTransition &edge, Progress progress);
+  [[nodiscard]] bool reduced_return_requires_transfer() const;
+  RunResult transfer_reduced_return(Progress progress);
   RunResult stop_after_code_write(const detail::ControlWords &control, Progress progress);
 
   static std::uint32_t check_code_write(const Impl &core,
@@ -974,6 +984,8 @@ struct Core::Impl {
   continue_after(detail::NativeExit reason, bool cache_step = false, Progress retired = {});
   void enter_idle();
   void refresh_interrupt_frame() noexcept;
+  void restore_interrupt_status(const InterruptFrame &frame);
+  void clear_current_interrupt();
   void return_from_interrupt();
   void observe_pipeline(Progress retired);
   void observe_cache(const detail::ControlWords &control, Progress retired);
@@ -1556,8 +1568,16 @@ void Core::interrupt(const InterruptRequest &request) {
     }
   }
   const auto next_depth = static_cast<std::uint8_t>(registers.pc_stack_pointer + 1);
-  impl_->interrupt_frames.push_back({.resume = impl_->resume,
+  const auto &continuation = impl_->resume;
+  auto from = impl_->continuing() && continuation
+                  ? *continuation
+                  : Resume{.identity = impl_->installed->image->identity,
+                           .variant = impl_->variant,
+                           .address = registers.pc,
+                           .entry = registers.pc};
+  impl_->interrupt_frames.push_back({.resume = std::move(from),
                                      .loops = impl_->loops,
+                                     .instruction_set = state.instruction_set,
                                      .entry_instruction = state.progress.instructions,
                                      .source = request.source,
                                      .pc_depth = next_depth});
@@ -1761,22 +1781,36 @@ void Core::Impl::refresh_interrupt_frame() noexcept {
   interrupt_frame_guard = 0;
   if (!interrupt_frames.empty()) {
     const auto &frame = interrupt_frames.back();
+    const auto status = saves_interrupt_status(frame.source) ? detail::interrupt_status_frame : 0U;
     interrupt_frame_guard =
-        frame.pc_depth |
-        (saves_interrupt_status(frame.source) ? detail::interrupt_status_frame : 0);
+        frame.pc_depth | (frame.reduced ? detail::interrupt_reduced_frame : status);
   }
 }
 
-void Core::Impl::return_from_interrupt() {
+void Core::Impl::restore_interrupt_status(const InterruptFrame &frame) {
   auto &registers = state.registers;
-  auto &frame = interrupt_frames.back();
-  if (saves_interrupt_status(frame.source)) {
+  if (!frame.reduced && saves_interrupt_status(frame.source)) {
     const auto &status = registers.status_stack[--registers.status_depth];
     registers.mode1 = status.mode1;
     registers.pe[0].astat = status.astat_x;
     registers.pe[1].astat = status.astat_y;
     if (registers.status_depth == 0) { registers.pe[0].stky |= status_stack_empty; }
   }
+}
+
+void Core::Impl::clear_current_interrupt() {
+  auto &frame = interrupt_frames.back();
+  interrupt_line(frame.source).set_service(state.registers, false);
+  restore_interrupt_status(frame);
+  frame.reduced = true;
+  refresh_interrupt_frame();
+}
+
+void Core::Impl::return_from_interrupt() {
+  auto &registers = state.registers;
+  auto &frame = interrupt_frames.back();
+  restore_interrupt_status(frame);
+  if (frame.resume.address == registers.pc) { state.instruction_set = frame.instruction_set; }
   resume = std::move(frame.resume);
   frame.loops.interrupt_deadline =
       std::max(frame.loops.interrupt_deadline, loops.interrupt_deadline);
@@ -1851,10 +1885,13 @@ bool Core::Impl::continue_after(detail::NativeExit reason, bool cache_step, Prog
     case detail::NativeExit::interrupt_return:
       interrupt_line(interrupt_frames.back().source).set_service(state.registers, false);
       [[fallthrough]];
-    case detail::NativeExit::interrupt_return_redirect: return_from_interrupt(); return true;
+    case detail::NativeExit::interrupt_return_redirect:
+    case detail::NativeExit::reduced_interrupt_return: return_from_interrupt(); return true;
     case detail::NativeExit::interrupt_return_slots:
       interrupt_line(interrupt_frames.back().source).set_service(state.registers, false);
       return true;
+    case detail::NativeExit::interrupt_clear: clear_current_interrupt(); return true;
+    case detail::NativeExit::interrupt_clear_indirect: clear_current_interrupt(); [[fallthrough]];
     case detail::NativeExit::indirect:
     case detail::NativeExit::returned:
       if (resume && has_stack_pointer_history() && declared_root()) {
@@ -1885,7 +1922,10 @@ std::optional<RunResult> Core::Impl::open_run(bool has_budget) {
     }
     const auto pc = state.registers.pc;
     state.instruction_set = instruction_set_at(pc).value_or(state.instruction_set);
-    resume = Resume{.identity = transfer->identity, .variant = variant, .address = pc, .entry = pc};
+    if (!transfer->preserve_resume) {
+      resume =
+          Resume{.identity = transfer->identity, .variant = variant, .address = pc, .entry = pc};
+    }
     transfer.reset();
   }
   if (!installed) {
@@ -1898,14 +1938,14 @@ std::optional<RunResult> Core::Impl::open_run(bool has_budget) {
   return std::nullopt;
 }
 
-const CodeTransition *Core::Impl::transfer_target(bool code_changed) const {
+const CodeTransition *Core::Impl::transfer_target(bool allow_resident_destination) const {
   const auto pc = state.registers.pc;
   const auto &transitions = installed->image->code.transitions;
   const auto edge = std::ranges::find_if(transitions, [&](const auto &candidate) {
     return candidate.from_variant == variant && candidate.address == pc;
   });
   if (edge == transitions.end()) { return nullptr; }
-  if (code_changed) { return &*edge; }
+  if (allow_resident_destination) { return &*edge; }
   const auto resident = std::ranges::any_of(installed_variant()->spans, [&](const CodeSpan &span) {
     return pc >= span.address && pc - span.address < detail::code_extent(span);
   });
@@ -1947,6 +1987,28 @@ RunResult Core::Impl::start_transfer(const CodeTransition &edge, Progress progre
   return {.progress = progress, .execution = state.execution, .has_fault = false, .fault = {}};
 }
 
+bool Core::Impl::reduced_return_requires_transfer() const {
+  const auto &saved = interrupt_frames.back().resume;
+  return saved.variant != variant || saved.identity != installed->image->identity;
+}
+
+RunResult Core::Impl::transfer_reduced_return(Progress progress) {
+  const auto *edge = transfer_target(true);
+  return_from_interrupt();
+  if (!resume || edge == nullptr || resume->address != state.registers.pc ||
+      resume->identity != installed->image->identity ||
+      !std::ranges::contains(edge->to_variants, resume->variant)) {
+    auto result = fail(FaultReason::undeclared_entry,
+                       "Reduced interrupt return has no transfer to its saved variant");
+    result.progress = progress;
+    return result;
+  }
+  transfer = PendingTransfer{
+      .identity = resume->identity, .targets = {resume->variant}, .preserve_resume = true};
+  state.execution = ExecutionState::code_transfer;
+  return {.progress = progress, .execution = state.execution, .has_fault = false, .fault = {}};
+}
+
 RunResult Core::Impl::stop_after_code_write(const detail::ControlWords &control,
                                             Progress progress) {
   owner_events &= detail::owner_yield_event;
@@ -1954,6 +2016,10 @@ RunResult Core::Impl::stop_after_code_write(const detail::ControlWords &control,
   const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
   if (reason != detail::NativeExit::undeclared) {
     if (auto result = native_failure(control, progress)) { return std::move(*result); }
+  }
+  if (reason == detail::NativeExit::reduced_interrupt_return &&
+      reduced_return_requires_transfer()) {
+    return transfer_reduced_return(progress);
   }
   (void)continue_after(reason);
   if (const auto *edge = transfer_target(true)) { return start_transfer(*edge, progress); }
@@ -1981,9 +2047,20 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
     case detail::NativeExit::undeclared:
     case detail::NativeExit::indirect:
     case detail::NativeExit::returned:
+    case detail::NativeExit::interrupt_clear:
+    case detail::NativeExit::interrupt_clear_indirect:
       if (control[detail::retired_instructions] != 0) {
-        if (const auto *edge = transfer_target(false)) { return start_transfer(*edge, progress); }
+        if (const auto *edge = transfer_target(false)) {
+          if (reason == detail::NativeExit::interrupt_clear ||
+              reason == detail::NativeExit::interrupt_clear_indirect) {
+            clear_current_interrupt();
+          }
+          return start_transfer(*edge, progress);
+        }
       }
+      break;
+    case detail::NativeExit::reduced_interrupt_return:
+      if (reduced_return_requires_transfer()) { return transfer_reduced_return(progress); }
       break;
     default: break;
   }

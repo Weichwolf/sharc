@@ -910,6 +910,21 @@ interrupted instruction set after both slots and verify mixed VISA slot
 widths, the refill clock and replay from the second slot. Pin-predicated RTS
 with loop reentry or parallel compute, other loop-abort shapes and hardware
 DO/UNTIL remain open.
+
+Classic and full-width VISA Type 8a/9a and two-parcel VISA Type 9b JUMP (CI)
+support immediate transfers and delayed transfers from sources that do not
+automatically save status. A taken CI releases the interrupt source and
+restores any automatic status frame. Programming Reference 2.4, page
+4-15 excludes DB when leaving IRQ or timer ISRs with automatic status
+frames. Those cases refuse precisely on a taken branch.
+The tagged PC continuation and suspended loop state stay available for
+RTS (LR), including after a new interrupt from the same source. A CI taken
+outside an active interrupt frame fails before altering registers. Declared
+variant transfers hand the cleared source to the owner. A reduced return
+resumes the saved code identity and variant with the interrupted instruction
+set and loop state. See Programming Reference 2.4, pages 4-36 and 4-74 for
+self-nesting and return into counted loops.
+
 Type 5a ISA and Type 5b VISA accept data-register moves to FLAGS without a
 parallel compute. The PEx predicate selects the write. Input samples survive
 the write, and pin levels can change on outputs whose direction is unchanged.
