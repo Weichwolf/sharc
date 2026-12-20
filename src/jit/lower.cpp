@@ -1201,13 +1201,20 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   const auto &compute = instruction.compute;
   constexpr std::array pipeline_shifts{
       shift::logical, shift::arithmetic, shift::rotate, shift::logical_or, shift::arithmetic_or};
+  constexpr std::array pipeline_float_operations{FloatingOp::minimum,
+                                                 FloatingOp::maximum,
+                                                 FloatingOp::clip,
+                                                 FloatingOp::pass,
+                                                 FloatingOp::negate,
+                                                 FloatingOp::absolute,
+                                                 FloatingOp::copy_sign};
   const auto floating = static_cast<FloatingOp>(compute.opcode);
   const bool pipeline_compute =
       compute.kind == ComputeKind::none ||
       (compute.kind == ComputeKind::alu &&
        (std::ranges::contains(fixed_operations, compute.opcode) || floating_arithmetic(floating) ||
-        floating == FloatingOp::minimum || floating == FloatingOp::maximum ||
-        floating == FloatingOp::clip)) ||
+        std::ranges::contains(pipeline_float_operations, floating))) ||
+      (compute.kind == ComputeKind::multiplier && compute.opcode == float_multiply_opcode) ||
       (compute.kind == ComputeKind::shifter &&
        std::ranges::contains(pipeline_shifts, compute.opcode));
   const bool pipeline_read = pipeline_address_register(move.source) &&

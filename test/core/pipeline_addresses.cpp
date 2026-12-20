@@ -598,14 +598,24 @@ constexpr std::uint64_t decode_absolute_difference = read_decode | 0x92213;
 constexpr std::uint64_t fetch_float_minimum = read_fetch | 0xe1203;
 constexpr std::uint64_t decode_float_maximum = read_decode | 0xe2213;
 constexpr std::uint64_t fetch_float_clip = read_fetch | 0xe3203;
+constexpr std::uint64_t fetch_float_pass = read_fetch | 0xa1200;     // F2 = PASS F0.
+constexpr std::uint64_t decode_float_negate = read_decode | 0xa2210; // IF EQ F2 = -F1.
+constexpr std::uint64_t fetch_float_absolute = read_fetch | 0xb0200;
+constexpr std::uint64_t decode_float_copy_sign = read_decode | 0xe0230; // F2 = F3 COPYSIGN F0.
 constexpr std::uint32_t float_alu = 1U << 10;
 constexpr std::uint32_t negative = 1U << 2;
+constexpr std::uint32_t input_sign = 1U << 4;
+constexpr std::uint32_t multiplier_negative = 1U << 6;
+constexpr std::uint64_t fetch_float_product = read_fetch | 0x130203;   // F2 = F0 * F3.
+constexpr std::uint64_t decode_float_product = read_decode | 0x130213; // IF EQ F2 = F1 * F3.
 
 struct FloatingParallel {
   std::uint64_t word;
   bool fetch;
   std::array<std::uint64_t, 2> destination2;
   unsigned int negative_lanes{};
+  unsigned int input_sign_lanes{};
+  bool multiply{};
 };
 
 constexpr std::array floating_cases{
@@ -637,7 +647,41 @@ constexpr std::array floating_cases{
     FloatingParallel{.word = fetch_float_clip,
                      .fetch = true,
                      .destination2 = {0x3fc0000000, 0xc010000000}, // 1.5, -2.25.
-                     .negative_lanes = 2}};
+                     .negative_lanes = 2},
+    FloatingParallel{.word = fetch_float_pass,
+                     .fetch = true,
+                     .destination2 = {0x3fc0000000, 0xc088000000}, // 1.5, -4.25.
+                     .negative_lanes = 2},
+    FloatingParallel{.word = decode_float_negate,
+                     .fetch = false,
+                     .destination2 = {0xbfc0000000, 0xc088000000}, // -1.5, -4.25.
+                     .negative_lanes = 3},
+    FloatingParallel{.word = fetch_float_absolute,
+                     .fetch = true,
+                     .destination2 = {0x3fc0000000, 0x4088000000}, // 1.5, 4.25.
+                     .input_sign_lanes = 2},
+    FloatingParallel{.word = decode_float_copy_sign,
+                     .fetch = false,
+                     .destination2 = {0x4010000000, 0xc010000000}, // 2.25, -2.25.
+                     .negative_lanes = 2},
+    FloatingParallel{.word = fetch_float_product,
+                     .fetch = true,
+                     .destination2 = {0x4058000000, 0xc119000000}, // 3.375, -9.5625.
+                     .negative_lanes = 2,
+                     .multiply = true},
+    FloatingParallel{.word = decode_float_product,
+                     .fetch = false,
+                     .destination2 = {0x4058000000, 0x4119000000}, // 3.375, 9.5625.
+                     .multiply = true}};
+
+std::uint32_t expected_pipeline_float_status(const FloatingParallel &form,
+                                             unsigned int lane_mask,
+                                             const sharc::ProcessingElement &before) {
+  const bool negative_result = (form.negative_lanes & lane_mask) != 0;
+  if (form.multiply) { return before.astat | (negative_result ? multiplier_negative : 0U); }
+  return float_alu | (negative_result ? negative : 0U) |
+         ((form.input_sign_lanes & lane_mask) != 0 ? input_sign : 0U);
+}
 
 void verify_pipeline_float(sharc::Core &core, FloatingParallel form, LinearCase input) {
   core.reset(start);
@@ -666,7 +710,7 @@ void verify_pipeline_float(sharc::Core &core, FloatingParallel form, LinearCase 
     const bool active = lane == 0 || input.mode == simd;
     const auto lane_mask = 1U << lane;
     const bool selected = active && (form.fetch || (input.predicates & lane_mask) != 0);
-    const auto flags = float_alu | ((form.negative_lanes & lane_mask) != 0 ? negative : 0U);
+    const auto flags = expected_pipeline_float_status(form, lane_mask, wanted);
     check(actual.data[0][destination] == (selected ? address : wanted.data[0][destination]) &&
               actual.data[0][2] == (selected ? form.destination2.at(lane) : initial) &&
               actual.data[0][3] == right && actual.astat == (selected ? flags : wanted.astat) &&
