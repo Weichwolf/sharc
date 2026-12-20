@@ -421,6 +421,12 @@ std::uint8_t pc_depth_after_pending_write(const Registers &registers,
 constexpr unsigned reserved_interrupt_source = 7;
 constexpr std::uint8_t p1i_source = 12;
 
+bool maskable_interrupt(std::uint8_t source) noexcept {
+  constexpr unsigned first_maskable = 2;
+  return source >= first_maskable && source != reserved_interrupt_source &&
+         source < detail::interrupt_source_count;
+}
+
 struct InterruptLine {
   std::uint32_t latch, enable, active;
   bool extended{};
@@ -973,6 +979,8 @@ struct Core::Impl {
   void observe_cache(const detail::ControlWords &control, Progress retired);
   [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
   [[nodiscard]] bool visa_loop_blocks_interrupt() const noexcept;
+  [[nodiscard]] bool interrupt_masks_allow(const InterruptRequest &request,
+                                           std::uint64_t sample) const noexcept;
   [[nodiscard]] bool interrupt_ready(const InterruptRequest &request) const noexcept;
   void latch_interrupt(std::uint8_t source) noexcept;
   [[nodiscard]] bool timer_interrupt_latched() const noexcept;
@@ -1427,6 +1435,20 @@ bool Core::wake_delayed_idle(std::uint8_t source) {
   return true;
 }
 
+bool Core::interrupt_masked(const InterruptRequest &request) const noexcept {
+  const auto &self = *impl_;
+  const auto source = request.source;
+  if (!maskable_interrupt(source) || self.executing || !self.installed || self.state.has_fault ||
+      self.delayed_target != 0 || !self.control_effects_settled()) {
+    return false;
+  }
+  // P1I at a deferred loop entry can use the preceding clock's mask sample.
+  if (source == p1i_source && self.loops.at_deferred_arithmetic_start(self.state.registers)) {
+    return false;
+  }
+  return !self.interrupt_masks_allow(request, self.state.progress.base_cycles);
+}
+
 bool Core::interrupt_ready(const InterruptRequest &request) const noexcept {
   return impl_->interrupt_ready(request);
 }
@@ -1467,8 +1489,24 @@ bool Core::Impl::visa_loop_blocks_interrupt() const noexcept {
   });
 }
 
+bool Core::Impl::interrupt_masks_allow(const InterruptRequest &request,
+                                       std::uint64_t sample) const noexcept {
+  const auto &registers = state.registers;
+  const auto source = request.source;
+  const auto imask = interrupt_mask_effect.value(sample, registers.imask);
+  const auto mode1 = interrupt_mode_effect.value(sample, registers.mode1);
+  if ((mode1 & interrupt_enable) == 0 || !interrupt_line(source).enabled(registers, imask)) {
+    return false;
+  }
+  const auto limit = (mode1 & nesting_enable) != 0 ? static_cast<unsigned>(source) + 1
+                                                   : detail::interrupt_source_count;
+  for (unsigned active = 0; active < limit; ++active) {
+    if (interrupt_line(active).in_service(registers)) { return false; }
+  }
+  return true;
+}
+
 bool Core::Impl::interrupt_ready(const InterruptRequest &request) const noexcept {
-  constexpr unsigned first_maskable = 2;
   const auto &registers = state.registers;
   const bool p1i_at_deferred_start = request.source == p1i_source && interrupt_frames.empty() &&
                                      loops.at_deferred_arithmetic_start(registers) &&
@@ -1477,29 +1515,21 @@ bool Core::Impl::interrupt_ready(const InterruptRequest &request) const noexcept
   // at the end of the retained slot, before that clock settles its IMASK write.
   const auto now = state.progress.base_cycles;
   const auto sample = p1i_at_deferred_start && now != 0 ? now - 1 : now;
-  const auto imask = interrupt_mask_effect.value(sample, registers.imask);
-  const auto mode1 = interrupt_mode_effect.value(sample, registers.mode1);
   if (executing || !installed || state.has_fault || visa_loop_blocks_interrupt() ||
       sample < lirptl_mask_effect || delayed_target != 0 ||
       loops.blocks_interrupt_at_setup(registers, p1i_at_deferred_start) ||
       state.progress.base_cycles < loops.interrupt_deadline || transfer ||
-      request.source < first_maskable || request.source == reserved_interrupt_source ||
-      request.source >= detail::interrupt_source_count || (mode1 & interrupt_enable) == 0 ||
+      !maskable_interrupt(request.source) || !interrupt_masks_allow(request, sample) ||
       pc_depth_after_pending_write(registers, pipeline_history) >= Registers::pc_stack_capacity ||
       (saves_interrupt_status(request.source) &&
        registers.status_depth >= registers.status_stack.size()) ||
-      !interrupt_line(request.source).enabled(registers, imask) || !declared_interrupt(request) ||
-      instruction_set_at(request.vector) != InstructionSet::isa || !entry_allowed()) {
+      !declared_interrupt(request) || instruction_set_at(request.vector) != InstructionSet::isa ||
+      !entry_allowed()) {
     return false;
   }
   if (!interrupt_frames.empty() &&
       interrupt_frames.back().entry_instruction == state.progress.instructions) {
     return false; // The first instruction of the current vector must retire.
-  }
-  const auto limit = (mode1 & nesting_enable) != 0 ? static_cast<unsigned>(request.source) + 1
-                                                   : detail::interrupt_source_count;
-  for (unsigned source = 0; source < limit; ++source) {
-    if (interrupt_line(source).in_service(registers)) { return false; }
   }
   return true;
 }

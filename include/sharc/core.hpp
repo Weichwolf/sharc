@@ -369,6 +369,9 @@ public:
   void latch_interrupt(std::uint8_t source);
   // Release a held first delay slot on the selected, enabled P1I event.
   [[nodiscard]] bool wake_delayed_idle(std::uint8_t source);
+  // True when settled masks or interrupt priority exclude this source.
+  // A native owner grant must still end before writes to interrupt controls.
+  [[nodiscard]] bool interrupt_masked(const InterruptRequest &request) const noexcept;
   [[nodiscard]] bool interrupt_ready(const InterruptRequest &request) const noexcept;
   void interrupt(const InterruptRequest &request);
   // Reset at the consumer's restart address, keeping the installed image and elapsed progress.
