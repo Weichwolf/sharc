@@ -62,6 +62,9 @@ void fault_prefixes() {
     auto &layout = program.code.code.variants[0].layout.regions.back();
     layout.readable = !denied;
     layout.initialized = denied;
+    auto mirror = layout;
+    mirror.first += 4;
+    program.code.code.variants[0].layout.regions.push_back(mirror);
     const auto native = sharc::Core::compile(program.code.code);
     sharc::Core core(program.memory());
     fixture::install(core, native, initial());
