@@ -166,6 +166,55 @@ void run(Fixture input, sharc::ExecutionMode mode, bool prepare_only) {
   }
 }
 
+constexpr std::uint32_t mode1_count = 1U << 15; // TRUNC.
+constexpr std::uint32_t mode2_count = 1U << 2;  // IRQ2E.
+constexpr std::uint32_t mode_mask_count = 1U << 21;
+
+void verify_mode_count(fixture::Program &program,
+                       const sharc::NativeImage &image,
+                       sharc::ExecutionMode mode,
+                       Entry entry,
+                       std::uint32_t count) {
+  sharc::Core core(program.memory(), mode);
+  seed(core, image, entry, false);
+  auto registers = core.registers();
+  registers.mode1 = mode1_count;
+  registers.mode2 = mode2_count;
+  registers.mmask = mode_mask_count;
+  core.set_registers(registers);
+  check(completed(core.run_until(1), 1, 1), "The mode-sourced DO did not retire at its deadline");
+  check_setup(core.registers(), entry, count);
+  const auto entered = core.save();
+  check(completed(core.run(1), 1, 1), "The first DO body instruction did not retire");
+  const auto after = core.state();
+  check(after.registers.pe[0].data[0][0] == raw_one && after.registers.mode1 == mode1_count &&
+            after.registers.mode2 == mode2_count && after.registers.mmask == mode_mask_count,
+        "The control registers or first counted body result changed");
+  // With five body instructions, the endpoint reaches Fetch1 on the first issue.
+  check(after.registers.loop_counter_stack[0] == count - 1 && after.registers.lcntr == count,
+        "The control-count loop lost its first Fetch1 decrement");
+  core.restore(entered);
+  check(completed(core.run_until(2), 1, 1) && core.state() == after,
+        "Restoring the mode-sourced DO lost its already sampled count");
+}
+
+void mode_count_sources(sharc::ExecutionMode mode, bool prepare_only) {
+  // Programming Reference 2.4, Type 12a and Table 10-2.
+  constexpr std::array controls{Fixture{.register_code = 0x72, .count = mode1_count},
+                                Fixture{.register_code = 0x73, .count = mode_mask_count},
+                                Fixture{.register_code = 0x74, .count = mode2_count}};
+  for (const auto input : controls) {
+    fixture::Program program(instructions(input, 1));
+    sharc::CodeSpan visa;
+    for (auto word : instructions(input, visa_units)) { fixture::append(visa, word); }
+    fixture::add_visa_code(program, visa_entry, visa.parcels);
+    program.code.variants.front().entries.push_back(visa_entry);
+    const auto image = fixture::compile(program.code, mode);
+    if (prepare_only) { continue; }
+    for (auto entry : entries) { verify_mode_count(program, image, mode, entry, input.count); }
+  }
+}
+
 constexpr std::uint32_t nested_setup = 0x120d00;
 
 fixture::Program nested_visa_program(bool overlapping) {
@@ -400,6 +449,7 @@ int main(int argc, char **argv) try {
   for (auto mode : fixture::numeric_modes) {
     if (!interrupt_only) {
       for (const auto &one : cases) { run(one, mode, prepare_only); }
+      mode_count_sources(mode, prepare_only);
       nested_visa(mode, prepare_only);
     }
     interrupt_linear_visa_loop(mode, prepare_only);

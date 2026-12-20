@@ -77,7 +77,10 @@ the loop stacks, exact deadlines, SISD and SIMD results, and snapshot replay.
 Type 12a also accepts PX1, PX2, LCNTR, TPERIOD and TCOUNT in Classic and
 full-width VISA. Installed fixtures check the independently expected count
 and loop state, full 32-bit counts, sampling TCOUNT before the retiring
-timer edge and exact snapshot replay.
+timer edge and exact snapshot replay. Classic and full-width VISA Type 12a
+also sample MODE1, MMASK and MODE2. Installed cases preserve all three
+registers across entry, verify the exact first Fetch1 decrement and replay
+the sampled count in both numerical modes.
 Full-width one-, two- and three-instruction forward VISA arithmetic DO with
 EQ, LT, LE, NE, GE or GT use the short-loop pipeline. The one-instruction
 fixtures check all six predicates. The two-instruction EQ, LT and GE fixtures
