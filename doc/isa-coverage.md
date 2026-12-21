@@ -1642,6 +1642,10 @@ The same Type 3a stores admit fixed products whose destination is a data
 register. Installed cases exercise Classic, full-width VISA and linear
 mixed-width VISA Decode samples. They check the address, old product operands,
 raw result, multiplier status, destination lanes, DAG update and bounded replay.
+A two-parcel Type 3b normal-word DM store also admits DADDR in the qualified
+linear stream. Installed cases check separate SIMD lane predicates, both
+addressing forms, the Decode sample after the compact successor, and exact
+clock and snapshot replay. Mixed Fetch1, PM and forced-long forms remain open.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
