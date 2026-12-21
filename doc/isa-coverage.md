@@ -480,6 +480,11 @@ retirement. The cache allocation policy retains its previous value for the
 following instruction and uses the new value from the second instruction
 onward. The installed fixtures distinguish both PM read boundaries, adjacent
 opposite writes, combined CADIS and timer controls, and snapshot replay.
+Qualified immediate and data-register writes use the same CAFRZ pipe.
+Classic and full-width VISA test an immediate set and register clear.
+Compact VISA tests PEx selection when a data register sets CAFRZ and the
+sixteen-bit immediate clears it. In both arithmetic modes the PM follower
+observes the old setting, and the next PM access observes the new one.
 EXTCADIS and exact cache hit/miss timing remain open.
 
 Single fixed multiplier computations include register and MR destinations,
@@ -550,6 +555,12 @@ before a change to another documented MODE2 control.
 Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
 16-/32-/48-bit fixture checks the resulting count and the CADIS follower
 constraint in both execution modes.
+
+Classic and full-width VISA MODE2 writes can set, clear or toggle U64MAE.
+The immediately following odd normal-word forced-long load observes the
+new monitor bit. Installed fixtures check the data pair, U64MA sticky bit,
+illegal-input latch, unaffected MODE2 bits and grouped snapshot replay.
+See Programming Reference 2.4, sections 7-26, A-9 and A-34.
 
 Nominal execution and vector-refill cycles advance the timer internally.
 The owner uses `timer_expiry_in` and `clock_core_timer` for CCLK edges during

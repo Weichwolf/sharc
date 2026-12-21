@@ -717,13 +717,17 @@ bool writes_mode2_value(const Instruction &op) {
   return !move.swap && move.destination == mode2 && data_register(move.source);
 }
 
+constexpr std::uint32_t monitor_long_word_alignment = 1U << 21;
+constexpr std::uint32_t mode2_writable_controls =
+    timer_enable | cache_allocation_controls | monitor_long_word_alignment;
+
 bool writes_mode2(const Instruction &op) {
   if (writes_mode2_value(op)) { return true; }
   const auto mask = static_cast<std::uint32_t>(op.word);
   return op.type == system_bit_type &&
          system_bit_register(op) == std::to_underlying(ControlRegister::mode2) &&
          !tests_system_bits(system_bit_operation(op)) && mask != 0 &&
-         (mask & ~(timer_enable | cache_allocation_controls)) == 0;
+         (mask & ~mode2_writable_controls) == 0;
 }
 
 bool writes_flag_value(const Instruction &op) {
@@ -4686,7 +4690,7 @@ void Lowering::immediate_instruction(Values &values, const Instruction &op, bool
 
 void Lowering::write_mode2(const Values &values, const Instruction &op, bool partial) {
   auto *prior = load(32, mode2_slot);
-  constexpr auto supported = timer_enable | cache_disable;
+  constexpr auto supported = mode2_writable_controls;
   auto *mask = builder_.getInt32(supported);
   llvm::Value *updated{};
   if (op.type == system_bit_type) {
@@ -5452,13 +5456,13 @@ void Lowering::memory_pair(const MemoryMove &move, bool simd_pair, MemoryOperand
 
 void Lowering::observe_memory_alignment(Values &values, const MemoryOperands &operands) {
   if (operands.forced_pair == builder_.getFalse()) { return; }
-  constexpr std::uint32_t monitor_bit = 1U << 21;
   constexpr std::uint32_t sticky_bit = 1U << 20;
   constexpr std::uint32_t interrupt_bit = 1U << 2;
   auto *address = operands.words[0].address;
   auto *odd = builder_.CreateTrunc(address, builder_.getInt1Ty());
   if (odd == builder_.getFalse()) { return; }
-  auto *mask = builder_.CreateAnd(load(32, mode2_slot), builder_.getInt32(monitor_bit));
+  auto *mask =
+      builder_.CreateAnd(load(32, mode2_slot), builder_.getInt32(monitor_long_word_alignment));
   auto *monitor = builder_.CreateICmpNE(mask, builder_.getInt32(0));
   latch_memory_event(values,
                      builder_.CreateAnd(operands.paired,

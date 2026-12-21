@@ -1517,6 +1517,175 @@ void cache_freeze_transfers() {
   }
 }
 
+void cache_freeze_ureg_transfers() {
+  constexpr auto mode2 = 0x74U;
+  constexpr std::uint32_t freeze = 1U << 19;
+  constexpr auto clear_from_r2 = std::uint64_t{0x703f3a000000}; // MODE2 = R2.
+  constexpr std::uint64_t nop = 0;
+  constexpr auto wide_visa = 0x124000U;
+  constexpr auto compact_visa = 0x124100U;
+  constexpr auto full_repeat = 6U;
+  constexpr auto compact_repeat = 14U;
+  constexpr auto visa_long_pc_stride = 3U;
+  constexpr auto base = fixture::code_address;
+  constexpr auto set_from_immediate = fixture::immediate(mode2, freeze);
+  constexpr std::array words{set_from_immediate,
+                             nop,
+                             pm_load,
+                             clear_from_r2,
+                             pm_load,
+                             pm_load,
+                             set_from_immediate,
+                             pm_load,
+                             nop};
+  auto program = cache_program(words, base);
+  // The SIMD PM follower reads one word per processing element.
+  program.code.variants.front().layout.regions.back().count = 2;
+  sharc::CodeSpan full_parcels;
+  for (const auto word : words) { fixture::append(full_parcels, word); }
+  fixture::add_visa_code(program, wide_visa, full_parcels.parcels);
+  constexpr std::array<std::uint16_t, 20> compact_parcels{
+      0x7001, 0x3a3f,                 // IF EQ MODE2 = R2 (Type 5b).
+      0x0001, 0x1200, 0x0009, 0x4000, // R0 = PM(0x94000).
+      0x0ff4, 0x0000,                 // MODE2 = 0 (Type 17b).
+      0x1200, 0x0009, 0x4000, 0x1200, 0x0009, 0x4000,
+      0x7001, 0x3a3f, 0x1200, 0x0009, 0x4000, 0x0001};
+  fixture::add_visa_code(program, compact_visa, compact_parcels);
+  auto &entries = program.code.variants.front().entries;
+  entries.insert(entries.end(),
+                 {base + full_repeat,
+                  wide_visa,
+                  wide_visa + (full_repeat * visa_long_pc_stride),
+                  compact_visa,
+                  compact_visa + compact_repeat});
+  for (const auto mode : fixture::numeric_modes) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    core.reset(base, sharc::InstructionSet::isa);
+    verify_cache_freeze_timing(core, full_repeat);
+    core.reset(wide_visa, sharc::InstructionSet::visa);
+    verify_cache_freeze_timing(core, full_repeat * visa_long_pc_stride);
+    core.reset(compact_visa, sharc::InstructionSet::visa);
+    auto initial = core.registers();
+    constexpr auto condition_equal = 1U;
+    constexpr auto simd = 1U << 21;
+    constexpr auto extension_bits = 8U;
+    initial.mode1 = simd;
+    initial.pe[0].data[0][2] = std::uint64_t{freeze} << extension_bits;
+    initial.pe[1].astat = condition_equal;
+    core.set_registers(initial);
+    const auto lane_packet = core.run(3);
+    check(fixture::completed(lane_packet, 3, 3) && core.registers().mode2 == initial.mode2 &&
+              !core.instruction_cache().known_empty,
+          "Only the selected PEx lane may change the compact cache policy: " +
+              lane_packet.fault.detail);
+    core.reset(compact_visa, sharc::InstructionSet::visa);
+    initial.pe[0].astat = condition_equal;
+    initial.pe[1].astat = 0;
+    core.set_registers(initial);
+    verify_cache_freeze_timing(core, compact_repeat);
+  }
+}
+
+constexpr std::uint32_t mode2_alignment_monitor = 1U << 21;
+constexpr std::uint32_t alignment_first_value = 0x11223344;
+constexpr std::uint32_t alignment_second_value = 0x99aabbcc;
+
+struct Mode2AlignmentCase {
+  std::uint64_t instruction;
+  bool enabled_before;
+  bool enabled_after;
+};
+
+void verify_mode2_alignment_case(sharc::Core &core, const Mode2AlignmentCase &change) {
+  constexpr std::uint32_t alignment_sticky = 1U << 20;
+  constexpr std::uint32_t illegal_access = 1U << 2;
+  constexpr std::uint32_t reserved = 0x42000000;
+  constexpr unsigned raw_word_shift = 8;
+  auto registers = core.registers();
+  registers.mode2 = reserved | (change.enabled_before ? mode2_alignment_monitor : 0);
+  core.set_registers(registers);
+  const auto start = core.save();
+  const auto expected_mode = reserved | (change.enabled_after ? mode2_alignment_monitor : 0);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().mode2 == expected_mode &&
+            core.registers().irptl == 0,
+        "Alignment monitor update lost its immediate MODE2 readback");
+  check(fixture::completed(core.run(1), 1, 1), "Odd (LW) did not retire on the next clock");
+  const auto end = core.state();
+  const auto &lane = end.registers.pe[0];
+  const auto expected_sticky = change.enabled_after ? alignment_sticky : 0;
+  const auto expected_irq = change.enabled_after ? illegal_access : 0;
+  check(lane.data[0][0] == (std::uint64_t{alignment_first_value} << raw_word_shift) &&
+            lane.data[0][1] == (std::uint64_t{alignment_second_value} << raw_word_shift) &&
+            (lane.stky & alignment_sticky) == expected_sticky &&
+            end.registers.irptl == expected_irq,
+        "Guest MODE2 update lost the immediate odd-word event or data pair");
+  core.restore(start);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == end,
+        "Bounded and grouped replay disagreed on the alignment monitor effect");
+}
+
+void mode2_alignment_controls() {
+  constexpr unsigned mode2 = 0x74;
+  constexpr std::uint32_t first_word = 0x80120;
+  constexpr unsigned storage = 87;
+  constexpr std::uint32_t visa = 0x124400;
+  constexpr unsigned classic_stride = 2;
+  constexpr unsigned visa_stride = 6;
+  constexpr std::uint64_t odd_load = 0x108000000000 | (first_word + 1);
+  constexpr std::array changes{
+      Mode2AlignmentCase{.instruction = 0x140400000000 | mode2_alignment_monitor,
+                         .enabled_before = false,
+                         .enabled_after = true}, // BIT SET.
+      Mode2AlignmentCase{.instruction = 0x142400000000 | mode2_alignment_monitor,
+                         .enabled_before = true,
+                         .enabled_after = false}, // BIT CLR.
+      Mode2AlignmentCase{.instruction = 0x144400000000 | mode2_alignment_monitor,
+                         .enabled_before = false,
+                         .enabled_after = true}, // BIT TGL.
+      Mode2AlignmentCase{.instruction = fixture::immediate(mode2, mode2_alignment_monitor),
+                         .enabled_before = false,
+                         .enabled_after = true},
+      Mode2AlignmentCase{.instruction = 0x703f3a000000,
+                         .enabled_before = true,
+                         .enabled_after = false}, // MODE2 = R2.
+  };
+  std::array<std::uint64_t, (changes.size() * classic_stride) + 1> operations{};
+  for (std::size_t index = 0; index < changes.size(); ++index) {
+    const auto offset = index * classic_stride;
+    operations[offset] = changes[index].instruction;
+    operations[offset + 1] = odd_load;
+  }
+  fixture::Program program(operations);
+  sharc::CodeSpan parcels;
+  for (const auto word : operations) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa, parcels.parcels);
+  auto &variant = program.code.variants.front();
+  variant.layout.regions.push_back(fixture::normal_region(first_word, 3, storage));
+  for (unsigned index = 0; index < changes.size(); ++index) {
+    if (index != 0) { variant.entries.push_back(fixture::code_address + (index * classic_stride)); }
+    variant.entries.push_back(visa + (index * visa_stride));
+  }
+  std::array words{std::uint32_t{}, alignment_first_value, alignment_second_value};
+  constexpr std::array entries{
+      std::pair{sharc::InstructionSet::isa, fixture::code_address},
+      std::pair{sharc::InstructionSet::visa, visa},
+  };
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(storage, std::as_writable_bytes(std::span(words))), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    for (const auto &[set, base] : entries) {
+      const auto stride = set == sharc::InstructionSet::isa ? classic_stride : visa_stride;
+      for (unsigned index = 0; index < changes.size(); ++index) {
+        core.reset(base + (index * stride), set);
+        verify_mode2_alignment_case(core, changes[index]);
+      }
+    }
+  }
+}
+
 void counted_turn_index_updates() {
   constexpr std::uint64_t counted_do = 0x0c0007000006;
   constexpr std::uint64_t modify_i0 = 0x160000000002;
@@ -2483,6 +2652,7 @@ void additional_sequencer_cases() {
   cache_rejects_program_follower();
   cache_mode_transfers();
   cache_freeze_transfers();
+  cache_freeze_ureg_transfers();
   cache_observes_grouped_parallel_reads();
   cache_observes_grouped_parallel_reads(true);
   linear_dag_parallel_loop_grants();
@@ -8562,6 +8732,8 @@ int main(int argc, char **argv) {
       cache_rejects_program_follower();
       cache_mode_transfers();
       cache_freeze_transfers();
+      cache_freeze_ureg_transfers();
+      mode2_alignment_controls();
       linear_dag_parallel_loop_grants();
     } else if (option == "--visa-carry-loops") {
       visa_carry_loops();
