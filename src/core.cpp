@@ -816,6 +816,9 @@ struct Core::Impl {
         result = encoded_failure(
             control, "MODE1 write needs qualified data controls and a mode-independent successor");
         break;
+      case detail::NativeExit::unsupported_timer_mode_write:
+        result = encoded_failure(control, "MODE2 transfer changes a control other than TIMEN");
+        break;
       case detail::NativeExit::unsupported_lirptl_write:
         result = encoded_failure(control, "LIRPTL write overlaps interrupt activity");
         break;
