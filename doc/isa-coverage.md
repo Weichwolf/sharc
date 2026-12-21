@@ -1584,6 +1584,10 @@ Register-premodified Type 3a DM stores accept the same sources. A negative
 DAG modifier selects the effective address without updating either DAG
 register. The installed DADDR fixture checks both predicate outcomes for
 each SIMD lane and the same samples under grouped and stepped retirement.
+Classic Type 3a normal-word DM stores from either register also admit a
+parallel fixed ALU operation. Installed premodified and postmodified ADD
+cases check the sampled Decode address, old arithmetic operands, each
+lane predicate and status, the shared DAG update and bounded replay.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
