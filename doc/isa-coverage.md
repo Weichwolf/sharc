@@ -1525,6 +1525,11 @@ in a linear full-width VISA variant without PM data accesses. The fetch
 stages advance in three-parcel units. The installed fixture checks both
 stage addresses, per-lane predicates and exact clock-bound replay in
 Strict and FastFP32. See Programming Reference 2.4, Table 4-2.
+A declared full-width VISA direct delayed JUMP to full-width VISA code
+also admits Fetch1 in both slots and redirected Decode in the second slot.
+The installed SIMD cases check both branch outcomes, the two parcel bursts,
+lane predicates and absolute clock-bound snapshot replay. A first-slot
+DADDR read on a taken path remains guarded. See Tables 4-1 and 4-7.
 In a qualified linear mixed-width stream, the DADDR operand follows the
 parcel lengths of the issuing instruction and its first successor. The
 fixture uses 16-bit NOPs and 32-bit immediates between 48-bit DADDR reads,

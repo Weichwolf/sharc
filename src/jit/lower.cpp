@@ -854,6 +854,10 @@ bool delayed(const Instruction &op) {
   return branch(op) && op.type != branch_memory_type && (op.word & delayed_branch) != 0;
 }
 
+bool direct_pipeline_jump(const Instruction &op) {
+  return op.type == direct_branch_type && delayed(op) && jump_instruction(op) && !loop_abort(op);
+}
+
 std::uint32_t mode_write_successor_mask(const Instruction &op) {
   if (op.type == nop_type || inactive_emulator_idle(op) || writes_mode_bits(op) ||
       status_stack_operation(op) ||
@@ -3533,10 +3537,9 @@ llvm::Value *Lowering::read_stack_register(const Values &values, unsigned reg) {
 
 std::optional<DelayedPipelineRead> Lowering::delayed_pipeline_read(const Instruction &op,
                                                                    unsigned reg) const {
-  if (op.instruction_set != InstructionSet::isa ||
-      (op.type != register_move_type && !single_memory_transfer(op) && !conditional_memory(op))) {
-    return {};
-  }
+  const bool visa = op.instruction_set == InstructionSet::visa;
+  const bool classic_memory = !visa && (single_memory_transfer(op) || conditional_memory(op));
+  if (op.type != register_move_type && !classic_memory) { return {}; }
   const auto first = delay_starts_.find(op.address);
   const auto second = delay_ends_.find(op.address);
   const bool first_slot = first != delay_starts_.end();
@@ -3544,17 +3547,22 @@ std::optional<DelayedPipelineRead> Lowering::delayed_pipeline_read(const Instruc
     return {};
   }
   const auto &jump = *(first_slot ? first->second : second->second);
-  if (jump.type != direct_branch_type || !jump_instruction(jump) || loop_abort(jump)) { return {}; }
+  if (!direct_pipeline_jump(jump) || jump.instruction_set != op.instruction_set) { return {}; }
   const auto target = branch_target(jump);
   const auto destination = addresses_.find(target);
   if (destination == addresses_.end() ||
-      instructions_[destination->second].instruction_set != InstructionSet::isa) {
+      instructions_[destination->second].instruction_set != op.instruction_set) {
     return {};
   }
   const auto phase = first_slot ? before_first_delay_slot : before_second_delay_slot;
-  const auto fetch = (target + (first_slot ? 1U : 2U)) & maximum_pc;
-  return DelayedPipelineRead{.pending = target | phase,
-                             .value = reg == faddr_register ? fetch : target};
+  std::uint64_t pending = target | phase;
+  if (visa && first_slot) {
+    const auto resume = std::uint64_t{delays_.at(jump.address).resume} << delayed_fetch_shift;
+    pending |= resume | delayed_visa_resume_live;
+  }
+  const auto stages = first_slot ? 1U : 2U;
+  const auto fetch = (target + stages * fetch_address_units(op.instruction_set)) & maximum_pc;
+  return DelayedPipelineRead{.pending = pending, .value = reg == faddr_register ? fetch : target};
 }
 
 std::uint32_t Lowering::linear_pipeline_address(const Instruction &op, unsigned reg) const {
@@ -12062,6 +12070,13 @@ void validate_mixed_visa_reads(const InstructionMap &code,
   }
 }
 
+bool qualified_visa_pipeline_jump(const InstructionMap &code, const Instruction &op) {
+  if (!direct_pipeline_jump(op) || !declared_visa_decode_successors(code, op)) { return false; }
+  const auto target = code.find(branch_target(op));
+  return target != code.end() && target->second->instruction_set == InstructionSet::visa &&
+         declared_visa_decode_successors(code, *target->second);
+}
+
 void validate_visa_pipeline_reads(const InstructionMap &code, std::string_view identity) {
   const auto observer = std::ranges::find_if(code, [](const auto &entry) {
     const auto &op = *entry.second;
@@ -12069,23 +12084,22 @@ void validate_visa_pipeline_reads(const InstructionMap &code, std::string_view i
            pipeline_address_register(data_source_register(op));
   });
   if (observer == code.end()) { return; }
-  if (std::ranges::any_of(code, [](const auto &entry) {
+  const bool mixed = std::ranges::any_of(code, [](const auto &entry) {
+    return entry.second->instruction_set == InstructionSet::visa &&
+           entry.second->bits != full_instruction_bits;
+  });
+  if (std::ranges::any_of(code, [&](const auto &entry) {
         const auto &op = *entry.second;
-        return op.instruction_set == InstructionSet::visa &&
-               (branch(op) || idle(op) || loop_setup(op) || flush_cache(op) ||
-                program_data_access(op));
+        if (op.instruction_set != InstructionSet::visa) { return false; }
+        if (branch(op)) { return mixed || !qualified_visa_pipeline_jump(code, op); }
+        return idle(op) || loop_setup(op) || flush_cache(op) || program_data_access(op);
       })) {
     reject(*observer->second,
            identity,
            FaultReason::unsupported_instruction,
-           "VISA pipeline address requires linear code without PM data access");
+           "VISA pipeline address requires linear code or a qualified full-width delayed JUMP");
   }
-  if (std::ranges::any_of(code, [](const auto &entry) {
-        return entry.second->instruction_set == InstructionSet::visa &&
-               entry.second->bits != full_instruction_bits;
-      })) {
-    validate_mixed_visa_reads(code, *observer->second, identity);
-  }
+  if (mixed) { validate_mixed_visa_reads(code, *observer->second, identity); }
 }
 
 void plan_native_units(PreparedImage &image,
