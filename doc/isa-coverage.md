@@ -1622,7 +1622,11 @@ register. The installed DADDR fixture checks both predicate outcomes for
 each SIMD lane and the same samples under grouped and stepped retirement.
 Classic and full-width VISA Type 3a normal-word DM stores from either
 register also admit a parallel fixed ALU operation. Mixed-width linear
-VISA retains the same qualified Decode sample. Installed premodified and
+VISA retains the same qualified Decode sample. A two-parcel Type 5b register
+move can read DADDR in the qualified linear stream. Its installed fixture
+checks both lane conditions, the untouched raw register state, the nominal
+Decode sample after a one-parcel successor and exact continuation replay.
+Installed premodified and
 postmodified ADD cases check Fetch1 and Decode samples, both lane
 predicates, old arithmetic operands, status, shared DAG update and bounded
 replay in both numerical modes.

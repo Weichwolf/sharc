@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1353,6 +1354,81 @@ void verify_visa_pipeline(const sharc::CompileOptions &options,
   for (const auto mode : {0U, simd}) { verify_visa_linear(core, mode); }
 }
 
+constexpr std::uint64_t compact_decode_move = 0x760080bf0000;     // IF EQ R1 = DADDR.
+constexpr std::uint64_t compact_fetch_move = 0x763e003f0000;      // R0 = FADDR.
+constexpr std::uint64_t compact_decode_follower = 0x0f88002a0000; // R8 = 42.
+constexpr std::uint64_t compact_decode_nop = 0x000100000000;
+constexpr unsigned compact_decode_marker = 42;
+
+fixture::Program compact_pipeline_move_program(std::uint64_t word, bool complete) {
+  sharc::CodeSpan span;
+  fixture::append(span, word, fixture::Width::wide_word);
+  fixture::append(span, compact_decode_nop, fixture::Width::short_word);
+  if (complete) {
+    fixture::append(span, compact_decode_follower, fixture::Width::wide_word);
+    fixture::append(span, nop);
+  }
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, visa_linear_entry, span.parcels);
+  program.code.variants.front().entries.push_back(visa_linear_entry);
+  return program;
+}
+
+void check_compact_pipeline_move(sharc::Core &core, LinearCase input) {
+  seed_parallel(core, input, visa_linear_entry, sharc::InstructionSet::visa);
+  auto expected = core.registers().pe;
+  constexpr auto decode_address = std::uint64_t{visa_linear_entry + 3} << raw_bits;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const bool active = lane == 0 || input.mode == simd;
+    const bool selected = (input.predicates & (1U << lane)) != 0;
+    if (active && selected) { expected[lane].data[0][1] = decode_address; }
+  }
+  const auto checkpoint = core.save();
+  const auto deadline = core.state().progress.base_cycles + 3;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pe == expected &&
+            core.registers().pc == visa_linear_entry + 2,
+        "Compact DADDR changed the decoded parcel address, predicate or issue clock");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa_linear_entry + 3 &&
+            fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa_linear_entry + 5,
+        "The compact DADDR successors did not retain their respective widths and clocks");
+  expected[0].data[0][8] = compact_decode_marker * one;
+  if (input.mode == simd) { expected[1].data[0][8] = compact_decode_marker * one; }
+  const auto done = core.state();
+  check(done.registers.pe == expected, "The instruction after the Decode sample changed operands");
+  core.restore(checkpoint);
+  check(fixture::completed(core.run_until(deadline), 3, 3) && core.state() == done,
+        "An absolute grant changed the compact pipeline read or saved continuation");
+}
+
+void verify_compact_pipeline_moves(const sharc::CompileOptions &options,
+                                   bool prepare_only,
+                                   bool install_only) {
+  for (const auto &[word, complete] :
+       std::array{std::pair{compact_fetch_move, true}, std::pair{compact_decode_move, false}}) {
+    const auto refused = compact_pipeline_move_program(word, complete);
+    const auto error =
+        fixture::refusal(refused.code, "Accepted an unqualified compact pipeline read");
+    check(error.address == visa_linear_entry && error.instruction == word &&
+              error.instruction_bits == 32,
+          "Compact pipeline refusal lost the issuing instruction or width");
+  }
+  auto program = compact_pipeline_move_program(compact_decode_move, true);
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto native = sharc::Core::compile(program.code, options);
+  sharc::Core core(program.memory(), options.mode);
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  if (install_only) { return; }
+  for (const auto mode : {0U, simd}) {
+    for (unsigned predicates = 0; predicates < 4; ++predicates) {
+      check_compact_pipeline_move(core, {.mode = mode, .predicates = predicates});
+    }
+  }
+}
+
 enum class VisaDmStream : std::uint8_t { full, mixed_decode, mixed_fetch, missing_successor };
 
 fixture::Program visa_dm_pipeline_program(VisaDmStream stream) {
@@ -1730,6 +1806,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
   verify_visa_pipeline(options, prepare_only, install_only);
+  verify_compact_pipeline_moves(options, prepare_only, install_only);
   verify_visa_dm_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_dm_pipeline(options, prepare_only, install_only);
