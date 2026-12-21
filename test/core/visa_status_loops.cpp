@@ -22,6 +22,7 @@ constexpr std::uint64_t loop = 0x0e000000000c;
 constexpr std::uint64_t nop = 0;
 constexpr std::uint64_t compact_nop = 0x000100000000;
 constexpr std::uint64_t compact_immediate = 0x0f88002a0000;
+constexpr std::uint32_t compact_value = 42;
 constexpr std::uint64_t toggle_register = 0x013e00042334; // R3 = R3 XOR R4.
 constexpr std::uint64_t sample_product = 0x013e00178536;  // R5 = R3 * R6 (SSF).
 constexpr std::uint64_t other_product = 0x013e00178726;   // R7 = R2 * R6 (SSF).
@@ -154,6 +155,71 @@ void installed(fixture::Program &test,
         "A grouped grant changed the exact loop deadline");
 }
 
+struct BackwardLoop {
+  std::uint32_t displacement;
+  std::uint32_t endpoint;
+};
+
+constexpr std::array backward_loops{
+    BackwardLoop{.displacement = 0xffffed, .endpoint = entry - 19},
+    BackwardLoop{.displacement = 0x800000, .endpoint = entry + 0x800000}};
+
+fixture::Program deferred_program(BackwardLoop test) {
+  constexpr unsigned pcstk = 0x64;
+  constexpr std::uint64_t do_ne = 0x0e2000000000;
+  constexpr std::uint64_t jump = 0x063e00000000;
+  sharc::CodeSpan span;
+  fixture::append(span, do_ne | test.displacement);
+  fixture::append(span, compact_immediate, fixture::Width::wide_word);
+  fixture::append(span, fixture::immediate(pcstk, test.endpoint - 3));
+  fixture::append(span, jump | (entry + 11));
+  fixture::append(span, compact_nop, fixture::Width::short_word);
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, entry, span.parcels);
+  program.code.variants.front().entries.push_back(entry);
+  return program;
+}
+
+void deferred_installed(fixture::Program &test, BackwardLoop input, sharc::ExecutionMode mode) {
+  constexpr unsigned loop_condition = 16U << 24;
+  const auto native = fixture::compile(test.code, mode);
+  sharc::Core core(test.memory(), mode);
+  core.reset(entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  check(completed(core.run(1), 1, 1), "The backward VISA DO failed to retire");
+  const auto setup = core.registers();
+  check(setup.pc == entry + 3 && setup.pc_stack_pointer == 1 && setup.pc_stack[0] == entry + 3 &&
+            setup.loop_address_depth == 1 && setup.loop_counter_depth == 1 &&
+            setup.loop_address_stack[0] == (loop_condition | input.endpoint),
+        "The backward VISA DO did not push its parcel addresses and termination");
+  const auto saved = core.save();
+  check(completed(core.run(2), 2, 2), "The deferred frame refused its mixed-width successor");
+  const auto rewritten = core.state();
+  const auto &state = rewritten.registers;
+  check(state.pc == entry + 8 && state.pc_stack[0] == input.endpoint - 3 &&
+            state.loop_address_stack[0] == setup.loop_address_stack[0] &&
+            state.pe[0].data[0][8] == raw(compact_value),
+        "The immediate PCSTK rewrite changed the endpoint or lost a parcel");
+  const auto stopped = core.run(1);
+  check(stopped.has_fault && stopped.progress.instructions == 0 &&
+            stopped.fault.address == entry + 8 && core.registers() == state,
+        "An unqualified transfer changed the deferred frame");
+  core.restore(saved);
+  check(completed(core.run_until(3), 2, 2) && core.state() == rewritten,
+        "The deferred frame changed on exact-clock replay");
+}
+
+void check_deferred_setups(sharc::ExecutionMode mode, bool prepare) {
+  for (const auto input : backward_loops) {
+    auto test = deferred_program(input);
+    if (prepare) {
+      static_cast<void>(sharc::Core::lower(test.code, {.mode = mode, .callbacks = {}}));
+    } else {
+      deferred_installed(test, input, mode);
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -173,6 +239,7 @@ int main(int argc, char **argv) {
           }
         }
       }
+      check_deferred_setups(mode, prepare);
     }
   });
 }

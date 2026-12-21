@@ -124,6 +124,11 @@ an explicit early FLAG abort with the correct branch refill.
 Forward full-width VISA Type 13a `DO UNTIL LCE` uses the existing `LCNTR`.
 The installed Classic and VISA fixtures check count capture, both loop stacks,
 the PC stack, exact retirement and saved-state replay in both numerical modes.
+A backward full-width VISA arithmetic DO establishes a deferred frame in parcel
+addresses. The installed EQ-complement fixtures check a nearby negative
+displacement, the most negative 24-bit displacement, a mixed-width successor,
+an untagged PCSTK rewrite, exact refusal of an unqualified transfer and snapshot
+replay. Deferred VISA reentry remains open.
 Sequential counted loops of at least five instructions accept immediate and register
 counts and can nest. The last four instructions are full-width. The planner
 counts decoded instructions, samples at the actual fifth-to-last instruction

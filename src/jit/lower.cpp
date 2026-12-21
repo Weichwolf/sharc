@@ -908,14 +908,13 @@ struct LoopShape {
   bool suspends_enclosing_tail{};
   bool delayed_call{};
   bool program_store_before_fetch{};
+  bool deferred{};
 
   bool operator==(const LoopShape &) const = default;
 
   [[nodiscard]] bool counted() const { return term == loop_counter_expired; }
 
   [[nodiscard]] bool arithmetic() const { return !counted() && term != true_condition; }
-
-  [[nodiscard]] bool deferred() const { return length > (maximum_pc >> 1); }
 
   [[nodiscard]] bool short_body() const {
     return length < loop_fetch_distance || (counted() && length == loop_fetch_distance);
@@ -1061,12 +1060,13 @@ LoopShape loop_shape(const Instruction &op) {
           .length = displacement / units,
           .term = op.type == counted_loop_type ? loop_counter_expired : branch_condition(op),
           .address_units = units,
-          .fetch_sample = std::nullopt};
+          .fetch_sample = std::nullopt,
+          .deferred = displacement > maximum_pc / 2};
 }
 
 LoopShape planned_loop_shape(const Instruction &op, const LoopMap &shapes) {
   const auto shape = loop_shape(op);
-  if (shape.deferred()) { return shape; }
+  if (shape.deferred) { return shape; }
   const auto known = shapes.find(shape.end);
   return known != shapes.end() ? known->second : shape;
 }
@@ -1124,8 +1124,7 @@ bool reads_emuclk(const Instruction &op) {
 
 void validate_loop(const Instruction &op, std::string_view identity) {
   const auto shape = loop_shape(op);
-  const auto displacement = static_cast<std::uint32_t>(op.word) & maximum_pc;
-  if (shape.length == 0 || (displacement > (maximum_pc >> 1) && shape.counted())) {
+  if (shape.length == 0 || (shape.deferred && shape.counted())) {
     reject(op, identity, FaultReason::invalid_encoding, "DO endpoint must follow the setup");
   }
   if (register_count(op)) {
@@ -1503,9 +1502,8 @@ bool visa_classic_lowering(const Instruction &op) {
   const bool supported_term = base_condition <= shifter_zero || base_condition == test_flag ||
                               base_condition == fifo_full || term == loop_counter_expired ||
                               term == true_condition;
-  const bool forward_status =
-      supported_term && displacement >= word_parcels && displacement <= maximum_pc / 2;
-  return (op.type == conditional_loop_type && (flag_condition(term) || forward_status)) ||
+  const bool status_loop = supported_term && displacement >= word_parcels;
+  return (op.type == conditional_loop_type && (flag_condition(term) || status_loop)) ||
          op.type == direct_branch_type || op.type == computed_branch_type ||
          op.type == absolute_memory_type || op.type == parallel_memory_type ||
          op.type == register_move_type || op.type == register_modify_type ||
@@ -7455,7 +7453,7 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   auto *room = builder_.CreateAnd(
       builder_.CreateICmpULT(depth, builder_.getInt32(loop_stack_capacity)),
       builder_.CreateICmpULT(pc_depth, builder_.getInt32(Registers::pc_stack_capacity)));
-  if (shape.deferred()) { room = builder_.CreateAnd(room, builder_.CreateIsNull(depth)); }
+  if (shape.deferred) { room = builder_.CreateAnd(room, builder_.CreateIsNull(depth)); }
   const auto parent = short_nested_.find(shape.end);
   llvm::Value *parent_active = nullptr;
   if (shape.short_body()) {
@@ -7494,7 +7492,7 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
   builder_.CreateStore(builder_.getInt32(shape.address_word()),
                        loop_cell(loop_address_slot, depth));
   builder_.CreateStore(count, loop_cell(loop_counter_slot, depth));
-  const auto flags = shape.deferred() ? loop_frame_live | loop_frame_deferred : loop_frame_live;
+  const auto flags = shape.deferred ? loop_frame_live | loop_frame_deferred : loop_frame_live;
   auto *metadata = builder_.CreateOr(pc_depth, builder_.getInt32(flags));
   builder_.CreateStore(metadata, loop_cell(loop_frames_slot, depth));
   auto *next_depth = builder_.CreateAdd(depth, builder_.getInt32(1));
@@ -7506,8 +7504,8 @@ void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
 }
 
 bool Lowering::delayed_idle_jump(const Instruction &op) const {
-  if (op.type != direct_branch_type || !delayed(op) || !jump_instruction(op) || loop_abort(op) ||
-      branch_condition(op) != true_condition) {
+  if (op.instruction_set != InstructionSet::isa || op.type != direct_branch_type || !delayed(op) ||
+      !jump_instruction(op) || loop_abort(op) || branch_condition(op) != true_condition) {
     return false;
   }
   const auto slot = addresses_.find(next_pc(op));
@@ -7541,7 +7539,8 @@ void Lowering::guard_deferred_loop(const Values &values, const Instruction &op, 
     auto *address = stack_top(depth, loop_address_slot, builder_.getInt32(0));
     auto *distance = builder_.CreateAnd(builder_.CreateSub(address, builder_.getInt32(op.address)),
                                         builder_.getInt32(maximum_pc));
-    unsafe = builder_.CreateICmpULE(distance, builder_.getInt32(loop_fetch_distance));
+    unsafe = builder_.CreateICmpULE(
+        distance, builder_.getInt32(loop_fetch_distance * fetch_address_units(op.instruction_set)));
   }
   instruction_guard(values,
                     op,
@@ -11523,7 +11522,7 @@ void validate_loop_body(const InstructionMap &code,
                         LoopPlan &plan,
                         std::string_view identity) {
   const auto encoded = loop_shape(setup);
-  if (encoded.deferred()) { return; }
+  if (encoded.deferred) { return; }
   auto &shape = plan.shapes.at(encoded.end);
   auto pc = shape.start;
   for (unsigned offset = 1; offset <= shape.length; ++offset) {
@@ -11671,7 +11670,7 @@ LoopPlan validate_loop_bodies(const InstructionMap &code, std::string_view ident
   for (const auto &[pc, word] : code) {
     if (!loop_setup(*word)) { continue; }
     auto shape = loop_shape(*word);
-    if (shape.deferred()) {
+    if (shape.deferred) {
       plan.deferred = true;
       continue;
     }
