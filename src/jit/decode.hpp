@@ -146,6 +146,13 @@ void validate_options(const CodeImage &image,
                       std::string_view identity);
 
 [[nodiscard]] unsigned int fixed_point_branch_cycles(const Instruction &op);
+
+struct FlagPoll {
+  std::uint32_t mask{};
+  unsigned cycles{};
+};
+
+[[nodiscard]] FlagPoll fixed_flag_poll(const Instruction &test, const Instruction &branch);
 [[nodiscard]] bool foreground_register_op(const Instruction &op);
 [[nodiscard]] Compute decode_compute(const Instruction &instruction, std::string_view identity);
 [[nodiscard]] std::vector<Instruction> decode(const CodeImage &image, std::string_view identity);

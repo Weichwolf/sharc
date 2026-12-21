@@ -127,6 +127,30 @@ std::vector<FixedPointBranch> fixed_point_branches(std::span<const detail::Instr
   return out;
 }
 
+struct FixedFlagPoll {
+  std::uint64_t entry;
+  std::uint32_t branch;
+  detail::FlagPoll poll;
+  InstructionSet set;
+};
+
+std::vector<FixedFlagPoll> fixed_flag_polls(std::span<const detail::Instruction> decoded) {
+  std::vector<FixedFlagPoll> result;
+  for (std::size_t index = 1; index < decoded.size(); ++index) {
+    const auto &test = decoded[index - 1];
+    const auto &branch = decoded[index];
+    const auto poll = detail::fixed_flag_poll(test, branch);
+    if (poll.mask != 0) {
+      result.push_back({.entry = instruction_key(test.variant, test.address),
+                        .branch = branch.address,
+                        .poll = poll,
+                        .set = test.instruction_set});
+    }
+  }
+  std::ranges::sort(result, {}, &FixedFlagPoll::entry);
+  return result;
+}
+
 struct RegisterStep {
   std::uint64_t address;
   std::uint32_t prefix{1};
@@ -177,6 +201,7 @@ struct NativeImage::Impl {
   std::vector<AbsoluteDataAccess> absolute_data;
   std::vector<RegisterStep> register_steps;
   std::vector<FixedPointBranch> fixed_point_branches;
+  std::vector<FixedFlagPoll> flag_polls;
   std::map<std::uint64_t, unsigned> compressed_widths;
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> units_by_entry;
 };
@@ -1148,6 +1173,7 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   bound->absolute_data = absolute_dm_operands(decoded);
   bound->register_steps = register_steps(decoded, bound->image->code);
   bound->fixed_point_branches = fixed_point_branches(decoded);
+  bound->flag_polls = fixed_flag_polls(decoded);
   for (const auto &op : decoded) {
     if (op.instruction_set == InstructionSet::visa && op.bits < detail::full_instruction_bits) {
       bound->compressed_widths.emplace(instruction_key(op.variant, op.address),
@@ -1389,6 +1415,31 @@ unsigned int Core::fixed_point_branch_cycles() const {
     return 0;
   }
   return entry->cycles;
+}
+
+unsigned int Core::fixed_flag_poll_cycles() const {
+  const auto &self = *impl_;
+  if (!self.quiet_execution() || !self.continuing() || !self.interrupt_frames.empty() ||
+      self.pipeline_history != 0 || self.timer.clocking()) {
+    return 0;
+  }
+  const auto &state = self.state;
+  const auto key = instruction_key(self.variant, state.registers.pc);
+  const auto &polls = self.installed->flag_polls;
+  const auto found = std::ranges::partition_point(
+      polls, [key](const FixedFlagPoll &poll) { return poll.entry < key; });
+  if (found == polls.end() || found->entry != key || found->set != state.instruction_set ||
+      std::ranges::contains(self.installed_variant()->owner_boundaries, found->branch)) {
+    return 0;
+  }
+  constexpr std::uint32_t bit_test_flag = 1U << 18;
+  const auto input = found->poll.mask;
+  const auto &registers = state.registers;
+  if ((registers.flags & (input | (input << 1))) != 0 ||
+      ((registers.pe[0].astat | registers.pe[1].astat) & bit_test_flag) != 0) {
+    return 0;
+  }
+  return found->poll.cycles;
 }
 
 std::optional<IoInstruction> Core::current_io_instruction() const noexcept {

@@ -12180,6 +12180,23 @@ unsigned int fixed_point_branch_cycles(const Instruction &op) {
   return 1 + branch_penalty;
 }
 
+FlagPoll fixed_flag_poll(const Instruction &test, const Instruction &branch) {
+  constexpr unsigned not_tf = 29;
+  if (test.type != system_bit_type || system_bit_register(test) != flags_ureg ||
+      system_bit_operation(test) != SystemBitOperation::test || test.variant != branch.variant ||
+      test.instruction_set != branch.instruction_set || next_pc(test) != branch.address ||
+      branch.type != direct_branch_type || call_branch_instruction(branch) || loop_abort(branch) ||
+      delayed(branch) || interrupt_clear(branch) || branch_condition(branch) != not_tf ||
+      branch_target(branch) != test.address) {
+    return {};
+  }
+  const auto mask = static_cast<std::uint32_t>(test.word);
+  if (!std::has_single_bit(mask) || (mask & flag_level_mask) == 0) { return {}; }
+  // The test and branch issue once each. The branch has the preceding
+  // test's Address interlock and the ordinary taken-branch refill.
+  return {.mask = mask, .cycles = 3U + branch_penalty};
+}
+
 bool foreground_register_op(const Instruction &op) {
   constexpr auto compact_nop = std::uint64_t{1} << 32;
   const bool nop = op.type == nop_type && (op.word == 0 || op.word == compact_nop);
