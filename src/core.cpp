@@ -1396,6 +1396,10 @@ std::optional<std::uint64_t> Core::timer_expiry_in() const noexcept {
   return impl_->timer.expiry_in(registers.tcount, registers.tperiod);
 }
 
+std::optional<unsigned> Core::timer_output_clocks() const noexcept {
+  return impl_->timer.pulse_clocks();
+}
+
 void Core::clock_core_timer(std::uint64_t edges) {
   impl_->stopped_owner();
   static_cast<void>(impl_->clock_timer(edges));
@@ -2155,11 +2159,11 @@ bool Core::Impl::observe_timer(const detail::ControlWords &control,
                                std::uint32_t previous_period) noexcept {
   auto &registers = state.registers;
   bool expired = false;
-  if (timer.clocking() && retired.base_cycles != 0) {
+  if ((timer.clocking() || timer.pulse_clocks()) && retired.base_cycles != 0) {
     if (control[detail::timer_count_written] != 0) {
       // The retiring TCOUNT write takes priority at the last edge.
       expired = timer.clock(retired.base_cycles - 1, previous_count, previous_period);
-      static_cast<void>(timer.clock(1, previous_count, previous_period));
+      timer.write_count_at_edge();
     } else {
       expired = timer.clock(retired.base_cycles, registers.tcount, previous_period);
     }

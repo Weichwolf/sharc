@@ -29,6 +29,7 @@ void programmed_timer(sharc::ExecutionMode mode) {
   constexpr std::uint64_t read_count = 0x76ff81800000; // R3 = TCOUNT.
   constexpr std::uint64_t readback = 0x200;
   constexpr unsigned period = 5;
+  constexpr unsigned pulse_width = 8;
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::array words{fixture::immediate(period_register, period),
                              fixture::immediate(count_register, 2),
@@ -60,24 +61,28 @@ void programmed_timer(sharc::ExecutionMode mode) {
               core.registers().pe[0].data[0][3] == readback,
           "TCOUNT on the enable edge did not read its previous value");
     check(completed(core.run(1), 1, 1) && core.registers().tcount == 1 &&
-              core.registers().irptl == 0,
+              core.registers().irptl == 0 && !core.timer_output_clocks(),
           "Explicit same-value TCOUNT write failed to suppress expiry");
     const auto expired = core.run(16);
     check(completed(expired, 1, 1) && expired.execution == sharc::ExecutionState::yielded &&
-              core.registers().tcount == 0 && core.registers().irptl == (high_mask | low_mask),
+              core.registers().tcount == 0 && core.registers().irptl == (high_mask | low_mask) &&
+              core.timer_output_clocks() == pulse_width,
           "TCOUNT expiry did not stop before reload and latch both sources");
     const auto after_expiry = core.state();
     core.restore(enable_pending);
-    check(completed(core.run(16), 4, 4) && core.state() == after_expiry,
+    check(!core.timer_output_clocks(), "A pending TIMEN snapshot gained an output pulse");
+    check(completed(core.run(16), 4, 4) && core.state() == after_expiry &&
+              core.timer_output_clocks() == pulse_width,
           "Restored TIMEN latency or TCOUNT retirement changed");
-    check(completed(core.run(1), 1, 1) && core.registers().tcount == period,
+    check(completed(core.run(1), 1, 1) && core.registers().tcount == period &&
+              core.timer_output_clocks() == pulse_width - 1,
           "TCOUNT did not reload on the clock following expiry");
     check(completed(core.run(3), 3, 3) && core.registers().tcount == period - 1 &&
-              !core.timer_expiry_in(),
+              !core.timer_expiry_in() && core.timer_output_clocks() == pulse_width - 4,
           "Timer did not stop at the one-clock disable boundary");
     core.reset(entry, set);
     check(core.registers().tcount == period - 1 && core.registers().tperiod == period &&
-              !core.timer_expiry_in() && core.registers().irptl == 0,
+              !core.timer_expiry_in() && core.registers().irptl == 0 && !core.timer_output_clocks(),
           "Reset did not stop the timer and retain its count and period registers");
   }
 }
@@ -134,6 +139,48 @@ void idle_interrupts(sharc::ExecutionMode mode) {
         "Clocking a restored IDLE image did not reproduce both expiry latches");
 }
 
+void bulk_output_pulse(sharc::ExecutionMode mode) {
+  constexpr auto start_count = 3U;
+  constexpr auto period = 11U;
+  constexpr auto repetition = 1'000U;
+  constexpr auto since_expiry = 5U;
+  constexpr auto pulse_width = 8U;
+  constexpr auto timer_enable = 1U << 5;
+  constexpr std::array words{idle, nop};
+  fixture::Program program(words);
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(fixture::code_address);
+  check(completed(core.run(1), 1, 1), "The pulse fixture did not enter IDLE");
+  auto initial = core.registers();
+  initial.mode2 |= timer_enable;
+  initial.tperiod = period;
+  initial.tcount = start_count;
+  core.set_registers(initial);
+
+  constexpr auto repeated_clocks = (period + 1) * repetition;
+  core.clock_core_timer(start_count + repeated_clocks + since_expiry);
+  check(core.timer_output_clocks() == pulse_width - since_expiry &&
+            core.registers().tcount == period - (since_expiry - 1),
+        "A bulk interval did not leave the output at the most recent expiry phase");
+  const auto pulse = core.save();
+  auto stopped = core.registers();
+  stopped.mode2 &= ~timer_enable;
+  core.set_registers(stopped);
+  core.clock_core_timer(pulse_width - since_expiry - 1);
+  check(core.timer_output_clocks() == 1 && core.registers().tcount == stopped.tcount,
+        "Disabled timer lost a pending output pulse or still decremented");
+  core.clock_core_timer(1);
+  check(!core.timer_output_clocks() && core.registers().tcount == stopped.tcount,
+        "Disabled timer output did not fall on the nominal pulse boundary");
+
+  core.restore(pulse);
+  core.clock_core_timer(pulse_width - since_expiry);
+  check(!core.timer_output_clocks() && core.registers().tcount == period - (pulse_width - 1),
+        "A restored pulse did not reproduce its output level and countdown");
+}
+
 void delayed_timer_interrupt(sharc::ExecutionMode mode) {
   constexpr auto target = fixture::code_address + 4;
   constexpr std::uint64_t jump = 0x063e04000000 | target; // JUMP target (DB).
@@ -184,6 +231,7 @@ int main() {
       programmed_timer(mode);
       idle_interrupts(mode);
       delayed_timer_interrupt(mode);
+      bulk_output_pulse(mode);
     }
   });
 }

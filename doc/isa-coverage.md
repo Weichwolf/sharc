@@ -522,8 +522,19 @@ The owner uses `timer_expiry_in` and `clock_core_timer` for CCLK edges during
 IDLE or an external stall, without charging those edges to instruction
 progress. A timer latch becoming eligible after a delayed branch returns to
 the owner before the first target instruction. The snapshot retains the
-pending enable effect as well as the count and latches. Timer-expired pin
-timing and board routing remain open.
+pending enable effect as well as the count and latches.
+
+The ADSP-21489 core exposes the nominal timer output pulse in remaining CCLKs.
+The model uses four PCLKs, or eight CCLKs with PCLK at half the core clock,
+from expiry. A repeated expiry refreshes the pulse. A count write suppresses
+expiry on its retiring edge. The pulse survives a timer disable until its
+output interval ends. The owner checks the falling deadline alongside the
+next expiry, and models the SYSCTL mux and physical pin. The data sheet
+specifies a pin-level minimum with tolerance, so the nominal duration and
+disable interaction remain model assumptions pending a hardware trace.
+The installed classic and VISA fixtures cover expiry, suppression, output
+timing, disable, reset, snapshot replay and long owner-clock spans.
+[ADSP-21489 data sheet, Rev. I, Table 24](https://www.analog.com/media/en/technical-documentation/data-sheets/adsp-21483_21486_21487_21488_21489.pdf#page=28)
 
 Non-delayed direct CALL and plain conditional RTS keep static call targets and
 known return addresses inside the same LLVM function. CALL and RTS access one

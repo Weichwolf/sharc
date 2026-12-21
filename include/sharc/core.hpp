@@ -367,6 +367,9 @@ public:
   [[nodiscard]] InstructionCacheState instruction_cache() const noexcept;
   // CCLK edges until the next timer expiry, including a pending enable effect.
   [[nodiscard]] std::optional<std::uint64_t> timer_expiry_in() const noexcept;
+  // While the nominal ADSP-21489 timer output is high, CCLK edges until it
+  // falls unless a new expiry retriggers it. The owner controls pin muxing.
+  [[nodiscard]] std::optional<unsigned> timer_output_clocks() const noexcept;
   // Clock the timer during an owner-supplied idle or stall with no retirement.
   void clock_core_timer(std::uint64_t edges);
   [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
