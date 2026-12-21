@@ -1304,10 +1304,13 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
 
 void validate_memory_register(const Instruction &instruction, std::string_view identity) {
   const auto move = memory_move(instruction);
+  const auto &compute = instruction.compute;
+  const bool fixed_alu =
+      compute.kind == ComputeKind::alu && std::ranges::contains(fixed_operations, compute.opcode);
   const bool pipeline_store = pipeline_address_register(move.reg) && move.write &&
                               move.space == MemorySpace::data && !move.force_long &&
                               instruction.instruction_set == InstructionSet::isa &&
-                              instruction.compute.kind == ComputeKind::none;
+                              (compute.kind == ComputeKind::none || fixed_alu);
   if (pipeline_store) { return; }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,

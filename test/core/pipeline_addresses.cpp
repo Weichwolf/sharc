@@ -602,6 +602,73 @@ void verify_pipeline_compute_programs(const sharc::CompileOptions &options,
   }
 }
 
+void verify_dm_parallel(sharc::Core &core, DmWords &ram, LinearCase input, bool premodified) {
+  core.reset(start);
+  auto before = core.registers();
+  before.mode1 = input.mode;
+  constexpr std::uint32_t negative_modifier = 0xfffffffe;
+  before.dag[0][1].index = dm_base + (premodified ? 4U : 2U);
+  before.dag[0][3].modifier = premodified ? negative_modifier : 2U;
+  auto expected = before;
+  DmWords expected_words{};
+  expected_words.fill(untouched_word);
+  ram = expected_words;
+  const auto selected = input.predicates & (input.mode == simd ? 3U : 1U);
+  if (selected != 0 && !premodified) { expected.dag[0][1].index += 2; }
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto &seed = before.pe[lane];
+    seed.astat = (input.predicates & (1U << lane)) != 0 ? zero : 0;
+    seed.data[0][1] = (3U + lane) * one;
+    seed.data[0][2] = (4U + lane) * one;
+    seed.data[0][6] = initial;
+    expected.pe[lane] = seed;
+    if ((selected & (1U << lane)) != 0) {
+      expected_words[2 + lane] = start + 2;
+      expected.pe[lane].data[0][6] = (7U + 2 * lane) * one;
+      expected.pe[lane].astat = 0;
+    }
+  }
+  core.set_registers(before);
+  const auto checkpoint = core.save();
+  check(fixture::completed(core.run(2), 2, 2), "A fixed ADD and DADDR store changed retirement");
+  const auto final = core.state();
+  check(ram == expected_words && final.registers.pe == expected.pe &&
+            final.registers.dag == expected.dag && final.registers.pc == start + 2,
+        "A fixed ADD and DADDR store changed operands, predicates, flags or postmodify");
+  core.restore(checkpoint);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run(1), 1, 1) && fixture::completed(core.run(1), 1, 1) &&
+            core.state() == final && ram == expected_words,
+        "A bounded fixed ADD and DADDR store changed the final state");
+}
+
+void verify_dm_parallel_programs(const sharc::CompileOptions &options,
+                                 bool prepare_only,
+                                 bool install_only) {
+  constexpr auto add = fixture::add(6, 1, 2) & compute_field;
+  for (const bool premodified : {false, true}) {
+    const auto store = add | (premodified ? premodified_decode : store_decode);
+    fixture::Program program(std::array{store, nop, nop, nop});
+    program.code.variants.front().layout.regions.push_back(
+        fixture::normal_region(dm_base, dm_cells, dm_id));
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    core.reset(start);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const auto mode : {0U, simd}) {
+      for (unsigned predicates = 0; predicates < 4; ++predicates) {
+        verify_dm_parallel(core, ram, {.mode = mode, .predicates = predicates}, premodified);
+      }
+    }
+  }
+}
+
 struct PipelineShift {
   std::uint64_t opcode;
   std::array<std::uint32_t, 2> answers;
@@ -1216,6 +1283,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_pipeline_float_programs(options, prepare_only, install_only);
   verify_pipeline_product_programs(options, prepare_only, install_only);
   verify_dm_programs(options, prepare_only, install_only);
+  verify_dm_parallel_programs(options, prepare_only, install_only);
   verify_dm_delayed_programs(options, prepare_only, install_only);
   verify_register_delay_programs(options, prepare_only, install_only);
   const std::array<std::span<const std::uint64_t>, 3> programs{linear, delay, loop};
