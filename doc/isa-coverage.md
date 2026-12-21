@@ -1520,6 +1520,13 @@ the target in both slots, Decode into the target in the second slot,
 SISD and SIMD predicates, false jumps, bounded retirement and snapshot
 replay in both numerical modes. A first-slot DADDR read and reads in
 unqualified loop or transfer contexts stop at the issuing instruction.
+Full-width VISA Type 5a can read FADDR and DADDR through a register move
+in a linear full-width VISA variant without PM data accesses. The fetch
+stages advance in three-parcel units. The installed fixture checks both
+stage addresses, per-lane predicates and exact clock-bound replay in
+Strict and FastFP32. Mixed-width variants still require qualified
+instruction alignment buffer timing. See Programming Reference 2.4,
+Table 4-2.
 Classic Type 5a also permits the qualified reads alongside a fixed ALU
 operation. Installed fixtures compare original register operands, transfer
 write priority on an aliased destination, arithmetic flags, SISD and SIMD,

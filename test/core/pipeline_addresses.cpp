@@ -967,10 +967,69 @@ void verify_pipeline_product_programs(const sharc::CompileOptions &options,
   }
 }
 
+constexpr std::uint32_t visa_linear_entry = 0x1203d0;
+
+fixture::Program visa_pipeline_program(bool mixed) {
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  sharc::CodeSpan span;
+  fixture::append(span, read_fetch);
+  if (mixed) { fixture::append(span, compact_nop, fixture::Width::short_word); }
+  fixture::append(span, read_decode);
+  for (unsigned stage = 0; stage < 4; ++stage) { fixture::append(span, nop); }
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, visa_linear_entry, span.parcels);
+  program.code.variants.front().entries.push_back(visa_linear_entry);
+  return program;
+}
+
+void verify_visa_linear(sharc::Core &core, std::uint32_t mode) {
+  constexpr std::uint64_t fetch = std::uint64_t{visa_linear_entry + 12} << raw_bits;
+  constexpr std::uint64_t decode = std::uint64_t{visa_linear_entry + 9} << raw_bits;
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.mode1 = mode;
+  registers.pe[0].astat = zero;
+  for (auto &lane : registers.pe) { lane.data[0][0] = lane.data[0][1] = initial; }
+  core.set_registers(registers);
+  const auto beginning = core.save();
+  const auto deadline = core.state().progress.base_cycles + 2;
+  check(fixture::completed(core.run(2), 2, 2), "The full-width VISA address reads did not retire");
+  const auto final = core.state();
+  const auto &first = final.registers.pe[0].data[0];
+  const auto &second = final.registers.pe[1].data[0];
+  check(final.registers.pc == visa_linear_entry + 6 && first[0] == fetch && first[1] == decode &&
+            second[0] == (mode == simd ? fetch : initial) && second[1] == initial,
+        "The full-width VISA pipeline samples lost their parcel addresses or predicate");
+  core.restore(beginning);
+  check(fixture::completed(core.run_until(deadline), 2, 2) && core.state() == final,
+        "An absolute clock bound changed the full-width VISA pipeline samples");
+}
+
+void verify_visa_pipeline(const sharc::CompileOptions &options,
+                          bool prepare_only,
+                          bool install_only) {
+  const auto mixed = visa_pipeline_program(true);
+  const auto fault = fixture::refusal(mixed.code, "Accepted a mixed-width VISA pipeline sample");
+  check(fault.address == visa_linear_entry && fault.instruction == read_fetch,
+        "The mixed-width refusal lost its issuing parcel or instruction");
+  auto program = visa_pipeline_program(false);
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto native = sharc::Core::compile(program.code, options);
+  sharc::Core core(program.memory(), options.mode);
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  if (install_only) { return; }
+  for (const auto mode : {0U, simd}) { verify_visa_linear(core, mode); }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
+  verify_visa_pipeline(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_pipeline_shift_programs(options, prepare_only, install_only);
   verify_pipeline_float_programs(options, prepare_only, install_only);
