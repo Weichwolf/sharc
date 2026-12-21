@@ -1032,6 +1032,113 @@ void verify_visa_pipeline(const sharc::CompileOptions &options,
   for (const auto mode : {0U, simd}) { verify_visa_linear(core, mode); }
 }
 
+constexpr auto visa_delay_target = visa_linear_entry + 18;
+
+fixture::Program visa_delayed_pipeline_program(std::uint64_t first, std::uint64_t second) {
+  constexpr std::uint64_t branch = 0x060004000000 | visa_delay_target; // IF EQ JUMP (DB).
+  const std::array words{branch, first, second, nop, nop, nop, nop, nop, nop};
+  sharc::CodeSpan span;
+  for (const auto word : words) { fixture::append(span, word); }
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, visa_linear_entry, span.parcels);
+  program.code.variants.front().entries.push_back(visa_linear_entry);
+  return program;
+}
+
+void verify_visa_delay(sharc::Core &core, bool second_fetch, bool taken) {
+  // Programming Reference 2.4, Tables 4-1 and 4-7. The destination advances by
+  // one fetch burst in each slot, and reaches Decode in the second slot.
+  constexpr auto parcel_word = 3U;
+  constexpr auto first_slot = visa_linear_entry + parcel_word;
+  constexpr auto second_slot = first_slot + parcel_word;
+  const auto first_fetch = taken ? visa_delay_target + 3 : first_slot + 12;
+  const auto next_fetch = taken ? visa_delay_target + 6 : second_slot + 12;
+  const auto decode = taken ? visa_delay_target : second_slot + 6;
+  const auto next_pc = taken ? visa_delay_target : second_slot + parcel_word;
+  const unsigned cycles = taken ? 4 : 3;
+
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.mode1 = simd;
+  registers.pe[0].astat = zero;
+  registers.pe[1].astat = taken ? zero : 0;
+  for (auto &peer : registers.pe) { peer.data[0][0] = peer.data[0][1] = initial; }
+  core.set_registers(registers);
+  const auto beginning = core.save();
+  const auto clock = core.state().progress.base_cycles;
+  check(fixture::completed(core.run_until(clock + 2), 2, 2) && core.registers().pc == second_slot,
+        "A full-width VISA JUMP missed the bounded second slot");
+  for (const auto &peer : core.registers().pe) {
+    check(peer.data[0][0] == std::uint64_t{first_fetch} << raw_bits && peer.data[0][1] == initial,
+          "The first full-width VISA slot sampled the wrong fetch burst");
+  }
+  const auto second = core.save();
+  check(fixture::completed(core.run_until(clock + cycles), 1, cycles - 2),
+        "A full-width VISA second slot missed its exact retirement bound");
+  const auto final = core.state();
+  check(final.registers.pc == next_pc, "A full-width VISA delay moved the continuation");
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const auto &peer = final.registers.pe[lane];
+    const auto fetch = std::uint64_t{second_fetch ? next_fetch : first_fetch} << raw_bits;
+    const auto decoded =
+        !second_fetch && (lane == 0 || taken) ? std::uint64_t{decode} << raw_bits : initial;
+    check(peer.data[0][0] == fetch && peer.data[0][1] == decoded &&
+              peer.astat == registers.pe[lane].astat,
+          "The second full-width VISA slot changed an address, predicate or arithmetic flag");
+  }
+  core.restore(second);
+  check(fixture::completed(core.run_until(clock + cycles), 1, cycles - 2) && core.state() == final,
+        "A snapshot changed the full-width VISA delayed address samples");
+  core.restore(beginning);
+  check(fixture::completed(core.run_until(clock + cycles), 3, cycles) && core.state() == final,
+        "Grouping a full-width VISA delayed branch changed its samples");
+}
+
+void check_visa_first_decode(const sharc::CompileOptions &options,
+                             bool prepare_only,
+                             bool install_only) {
+  auto program = visa_delayed_pipeline_program(read_decode, nop);
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto native = sharc::Core::compile(program.code, options);
+  sharc::Core core(program.memory(), options.mode);
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  if (install_only) { return; }
+  auto registers = core.registers();
+  registers.pe[0].astat = zero;
+  registers.pe[0].data[0][1] = initial;
+  core.set_registers(registers);
+  const auto stopped = core.run(3);
+  check(stopped.has_fault && stopped.fault.reason == sharc::FaultReason::unsupported_feature &&
+            stopped.fault.address == visa_linear_entry + 3 &&
+            stopped.fault.instruction == read_decode && stopped.progress.instructions == 1 &&
+            core.registers().pe[0].data[0][1] == initial,
+        "A taken full-width VISA JUMP exposed a first-slot DADDR result");
+}
+
+void verify_visa_delayed_pipeline(const sharc::CompileOptions &options,
+                                  bool prepare_only,
+                                  bool install_only) {
+  check_visa_first_decode(options, prepare_only, install_only);
+  for (const bool second_fetch : {false, true}) {
+    auto program =
+        visa_delayed_pipeline_program(read_fetch, second_fetch ? read_fetch : read_decode);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    sharc::Core core(program.memory(), options.mode);
+    core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const bool taken : {false, true}) { verify_visa_delay(core, second_fetch, taken); }
+  }
+}
+
 fixture::Program visa_mixed_decode_program(bool truncated) {
   constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint64_t compact_immediate = 0x0f88002a0000; // R8 = 42.
@@ -1102,6 +1209,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
   verify_visa_pipeline(options, prepare_only, install_only);
+  verify_visa_delayed_pipeline(options, prepare_only, install_only);
   verify_visa_mixed_pipeline(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_pipeline_shift_programs(options, prepare_only, install_only);
