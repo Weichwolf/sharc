@@ -705,7 +705,7 @@ std::uint32_t immediate_register_value(const Instruction &op) {
 }
 
 bool writes_mode2_value(const Instruction &op) {
-  if (op.bits != full_instruction_bits) { return false; }
+  if (op.bits != full_instruction_bits && op.bits != wide_instruction_bits) { return false; }
   constexpr auto mode2 = std::to_underlying(ControlRegister::mode2);
   if (op.type == immediate_move_type) { return loaded_register(op) == mode2; }
   if (op.type != register_move_type) { return false; }
