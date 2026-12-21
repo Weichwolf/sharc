@@ -1359,6 +1359,79 @@ void parallel_owner_boundary(sharc::ExecutionMode mode) {
         "An admitted parallel packet lost its ordered native stores or owner reads");
 }
 
+void mixed_packet_journal(sharc::ExecutionMode mode) {
+  constexpr std::array words{fixed_parallel_add, fixture::immediate(1, 9)};
+  ParallelProgram program(words, ram_address, 2);
+  auto &code = program.code.code;
+  auto &layout = code.variants.front().layout;
+  layout.journal_mixed_stores = true;
+  fixture::throws<sharc::PreparationError>([&] { static_cast<void>(fixture::compile(code, mode)); },
+                                           "Mixed store journals require ordinary regions");
+  layout.ordinary_regions = true;
+  auto alias = layout.regions.back();
+  alias.first += 2;
+  layout.regions.back().initialized = false;
+  layout.regions.push_back(alias);
+  const sharc::CompileOptions options{.mode = mode, .callbacks = {}, .owner_io_boundaries = true};
+  const auto native = sharc::Core::compile(code, options);
+  layout.journal_mixed_stores = false;
+  check(sharc::Core::lower(code, options).identity() != native.report().identity,
+        "Packet journal selection must participate in the prepared identity");
+  auto before = initial();
+  before.mode1 = simd_bit;
+  before.dag[0][2].index = ram_address;
+  before.dag[0][10].index = ram_address;
+  before.dag[0][3].modifier = 2;
+  before.dag[0][11].modifier = 2;
+  before.pe[0].data[0][4] = std::uint64_t{11} << word_shift;
+  before.pe[1].data[0][4] = std::uint64_t{12} << word_shift;
+  for (const bool writer : {false, true}) {
+    std::array<std::byte, 2 * word_bytes> backing{};
+    const auto empty = backing;
+    Peripheral peripheral{.fault_on = 4};
+    auto memory = program.code.memory(ram_id, backing);
+    memory.io = peripheral.binding();
+    if (!writer) { memory.io.write = nullptr; }
+    sharc::Core core(memory, mode);
+    peripheral.core = &core;
+    auto direct = before;
+    direct.dag[0][10].index = alias.first;
+    fixture::install(core, native, direct);
+    const auto pure = core.run_until_before_io(1);
+    check(!pure.has_fault && !pure.before_owner_io && pure.progress.instructions == 1 &&
+              peripheral.calls == 0 && backing[0] == std::byte{11} &&
+              backing[word_bytes] == std::byte{12} &&
+              core.registers().pe[0].data[0][4] == direct.pe[0].data[0][4] &&
+              core.registers().pe[1].data[0][4] == direct.pe[1].data[0][4],
+          "Pure RAM did not publish direct SIMD stores to the PM alias");
+    backing = empty;
+    const auto deadline = core.state().progress.base_cycles + 1;
+    fixture::install(core, native, before);
+    const auto cut = core.run_until_before_io(deadline);
+    check(cut.before_owner_io && !cut.has_fault && cut.progress == sharc::Progress{} &&
+              peripheral.calls == 0 && backing == empty,
+          "Mixed packet crossed its owner fence");
+    const auto fault = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+    check(fault.has_fault && fault.progress == sharc::Progress{} && backing == empty &&
+              core.registers() == before && fault.fault.address == fixture::code_address,
+          "Mixed packet fault committed architectural state or a direct store");
+    if (!writer) {
+      check(peripheral.calls == 0, "Missing journal callback allowed a PM access");
+      continue;
+    }
+    constexpr auto dm = sharc::MemorySpace::data;
+    constexpr auto pm = sharc::MemorySpace::program;
+    constexpr std::array<Peripheral::Access, 4> expected{{
+        {.space = dm, .address = ram_address, .word = 11, .writing = true},
+        {.space = dm, .address = ram_address + 1, .word = 12, .writing = true},
+        {.space = pm, .address = ram_address, .word = 11},
+        {.space = pm, .address = ram_address + 1, .word = 12},
+    }};
+    check(peripheral.trace == expected && fault.fault.reason == sharc::FaultReason::access_fault,
+          "The journal lost SIMD ordering or the final PM rejection");
+  }
+}
+
 void parallel_io(sharc::ExecutionMode mode, std::uint64_t packet) {
   // DM stores R4, PM loads R4, and the ALU also writes R4.
   const std::array words{packet, fixture::immediate(1, 9)};
@@ -2074,6 +2147,7 @@ int main() {
     for (const auto mode : fixture::numeric_modes) {
       native_reads_with_owner_writes(mode);
       parallel_owner_boundary(mode);
+      mixed_packet_journal(mode);
     }
     for (const auto mode : fixture::numeric_modes) { io_after_native_prefix(mode); }
     delayed_io();

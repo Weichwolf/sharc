@@ -158,6 +158,10 @@ struct VariantLayout {
   std::vector<RegionLayout> regions;
   // Bind this variant through canonical regions without complete views.
   bool ordinary_regions{};
+  // On ordinary regions, route every store in a packet with an active
+  // callback through the owner. Its write callback journals the packet
+  // and updates shared backing in issue order. Pure RAM stays native.
+  bool journal_mixed_stores{};
 };
 
 struct InterruptRequest {
