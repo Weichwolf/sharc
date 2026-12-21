@@ -1051,67 +1051,69 @@ void verify_pipeline_float_programs(const sharc::CompileOptions &options,
   }
 }
 
-struct FixedProduct {
+struct PipelineProduct {
   std::uint64_t opcode;
   std::array<std::uint64_t, 2> result;
   std::array<std::uint32_t, 2> status;
   std::array<std::uint32_t, 2> sticky;
+  std::array<std::uint64_t, 2> left{0xf000000100 | initial, 0x0000000300 | initial};
+  std::array<std::uint64_t, 2> right{0x8000000100 | initial, 0x4000000000 | initial};
 };
 
 constexpr std::array fixed_products{
-    FixedProduct{.opcode = 0x40,
-                 .result = {0x7000000100, 0xc000000000},
-                 .status = {0x080, 0x000},
-                 .sticky = {0x40, 0x00}}, // UUI
-    FixedProduct{.opcode = 0x60,
-                 .result = {0x7000000100, 0xc000000000},
-                 .status = {0x0c0, 0x080},
-                 .sticky = {0x40, 0x40}}, // USI
-    FixedProduct{.opcode = 0x50,
-                 .result = {0x7000000100, 0xc000000000},
-                 .status = {0x0c0, 0x080},
-                 .sticky = {0x40, 0x40}}, // SUI
-    FixedProduct{.opcode = 0x70,
-                 .result = {0x7000000100, 0xc000000000},
-                 .status = {0x080, 0x080},
-                 .sticky = {0x40, 0x40}}, // SSI
-    FixedProduct{.opcode = 0x48,
-                 .result = {0x7800000100, 0x0000000000},
-                 .status = {0x000, 0x100},
-                 .sticky = {0x00, 0x00}}, // UUF
-    FixedProduct{.opcode = 0x68,
-                 .result = {0x8800000000, 0x0000000000},
-                 .status = {0x040, 0x100},
-                 .sticky = {0x00, 0x00}}, // USF
-    FixedProduct{.opcode = 0x58,
-                 .result = {0xf800000000, 0x0000000000},
-                 .status = {0x040, 0x100},
-                 .sticky = {0x00, 0x00}}, // SUF
-    FixedProduct{.opcode = 0x78,
-                 .result = {0x0ffffffe00, 0x0000000100},
-                 .status = {0x000, 0x000},
-                 .sticky = {0x00, 0x00}}, // SSF
-    FixedProduct{.opcode = 0x49,
-                 .result = {0x7800000100, 0x0000000100},
-                 .status = {0x000, 0x000},
-                 .sticky = {0x00, 0x00}}, // UUFR
-    FixedProduct{.opcode = 0x69,
-                 .result = {0x8800000000, 0x0000000100},
-                 .status = {0x040, 0x000},
-                 .sticky = {0x00, 0x00}}, // USFR
-    FixedProduct{.opcode = 0x59,
-                 .result = {0xf800000000, 0x0000000100},
-                 .status = {0x040, 0x000},
-                 .sticky = {0x00, 0x00}}, // SUFR
-    FixedProduct{.opcode = 0x79,
-                 .result = {0x0fffffff00, 0x0000000200},
-                 .status = {0x000, 0x000},
-                 .sticky = {0x00, 0x00}}, // SSFR
+    PipelineProduct{.opcode = 0x40,
+                    .result = {0x7000000100, 0xc000000000},
+                    .status = {0x080, 0x000},
+                    .sticky = {0x40, 0x00}}, // UUI
+    PipelineProduct{.opcode = 0x60,
+                    .result = {0x7000000100, 0xc000000000},
+                    .status = {0x0c0, 0x080},
+                    .sticky = {0x40, 0x40}}, // USI
+    PipelineProduct{.opcode = 0x50,
+                    .result = {0x7000000100, 0xc000000000},
+                    .status = {0x0c0, 0x080},
+                    .sticky = {0x40, 0x40}}, // SUI
+    PipelineProduct{.opcode = 0x70,
+                    .result = {0x7000000100, 0xc000000000},
+                    .status = {0x080, 0x080},
+                    .sticky = {0x40, 0x40}}, // SSI
+    PipelineProduct{.opcode = 0x48,
+                    .result = {0x7800000100, 0x0000000000},
+                    .status = {0x000, 0x100},
+                    .sticky = {0x00, 0x00}}, // UUF
+    PipelineProduct{.opcode = 0x68,
+                    .result = {0x8800000000, 0x0000000000},
+                    .status = {0x040, 0x100},
+                    .sticky = {0x00, 0x00}}, // USF
+    PipelineProduct{.opcode = 0x58,
+                    .result = {0xf800000000, 0x0000000000},
+                    .status = {0x040, 0x100},
+                    .sticky = {0x00, 0x00}}, // SUF
+    PipelineProduct{.opcode = 0x78,
+                    .result = {0x0ffffffe00, 0x0000000100},
+                    .status = {0x000, 0x000},
+                    .sticky = {0x00, 0x00}}, // SSF
+    PipelineProduct{.opcode = 0x49,
+                    .result = {0x7800000100, 0x0000000100},
+                    .status = {0x000, 0x000},
+                    .sticky = {0x00, 0x00}}, // UUFR
+    PipelineProduct{.opcode = 0x69,
+                    .result = {0x8800000000, 0x0000000100},
+                    .status = {0x040, 0x000},
+                    .sticky = {0x00, 0x00}}, // USFR
+    PipelineProduct{.opcode = 0x59,
+                    .result = {0xf800000000, 0x0000000100},
+                    .status = {0x040, 0x000},
+                    .sticky = {0x00, 0x00}}, // SUFR
+    PipelineProduct{.opcode = 0x79,
+                    .result = {0x0fffffff00, 0x0000000200},
+                    .status = {0x000, 0x000},
+                    .sticky = {0x00, 0x00}}, // SSFR
 };
 
 void verify_dm_pipeline_product(sharc::Core &core,
                                 DmWords &ram,
-                                const FixedProduct &form,
+                                const PipelineProduct &form,
                                 LinearCase input,
                                 const LinearPipelineStream &stream,
                                 bool premodified) {
@@ -1121,8 +1123,6 @@ void verify_dm_pipeline_product(sharc::Core &core,
   constexpr std::uint32_t negative_modifier = 0xfffffffe;
   initial_state.dag[0][1].index = dm_base + (premodified ? 4U : 2U);
   initial_state.dag[0][3].modifier = premodified ? negative_modifier : 2U;
-  constexpr std::array left{0xf0000001ULL, 0x00000003ULL};
-  constexpr std::array right{0x80000001ULL, 0x40000000ULL};
   constexpr std::uint32_t preserved_sticky = 1U;
   const auto selected = input.predicates & (input.mode == simd ? 3U : 1U);
   DmWords expected_words{};
@@ -1132,9 +1132,9 @@ void verify_dm_pipeline_product(sharc::Core &core,
     auto &pe = initial_state.pe[lane];
     pe.astat = ((input.predicates & (1U << lane)) != 0 ? zero : 0U) | multiplier_negative;
     pe.stky = preserved_sticky;
-    pe.data[0][1] = (left.at(lane) << raw_bits) | initial;
+    pe.data[0][1] = form.left.at(lane);
     pe.data[0][2] = initial;
-    pe.data[0][3] = (right.at(lane) << raw_bits) | initial;
+    pe.data[0][3] = form.right.at(lane);
     if ((selected & (1U << lane)) != 0) { expected_words[2 + lane] = stream.sampled_address; }
   }
   auto expected = initial_state;
@@ -1151,20 +1151,20 @@ void verify_dm_pipeline_product(sharc::Core &core,
   check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == stream.successor() &&
             core.registers().pe == expected.pe && core.registers().dag == expected.dag &&
             ram == expected_words,
-        "A fixed product and DM pipeline store changed old operands, lanes, clocks or writeback");
+        "A product and DM pipeline store changed old operands, lanes, clocks or writeback");
   check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == stream.continuation,
-        "The instruction after a fixed product and DM pipeline store changed");
+        "The instruction after a product and DM pipeline store changed");
   const auto final = core.state();
   core.restore(checkpoint);
   ram.fill(untouched_word);
   check(fixture::completed(core.run(2), 2, 2) && core.state() == final && ram == expected_words,
-        "A grouped fixed product and DM pipeline store changed replay");
+        "A grouped product and DM pipeline store changed replay");
 }
 
 void verify_dm_pipeline_product_image(const sharc::CompileOptions &options,
                                       bool prepare_only,
                                       bool install_only,
-                                      const FixedProduct &form,
+                                      const PipelineProduct &form,
                                       const LinearPipelineStream &stream,
                                       bool premodified) {
   constexpr auto multiplier = std::uint64_t{1} << 20;
@@ -1216,29 +1216,36 @@ void verify_dm_pipeline_products(const sharc::CompileOptions &options,
         verify_dm_pipeline_product_image(
             options, prepare_only, install_only, form, stream, premodified);
       }
+      constexpr PipelineProduct floating_product{
+          .opcode = 0x30,                         // F2 = F1 * F3.
+          .result = {0x4058000000, 0xc119000000}, // 3.375, -9.5625.
+          .status = {0, multiplier_negative},
+          .sticky = {0, 0},
+          .left = {0x3fc0000000, 0xc088000000},   // 1.5, -4.25.
+          .right = {0x4010000000, 0x4010000000}}; // 2.25 in both lanes.
+      verify_dm_pipeline_product_image(
+          options, prepare_only, install_only, floating_product, stream, premodified);
     }
   }
 }
 
 void verify_pipeline_product(sharc::Core &core,
-                             const FixedProduct &form,
+                             const PipelineProduct &form,
                              LinearCase input,
                              const LinearPipelineStream &stream) {
   core.reset(stream.entry, stream.instruction_set);
   const auto fetch = stream.fetch;
   auto before = core.registers();
   before.mode1 = input.mode;
-  constexpr std::array left{0xf0000001ULL, 0x00000003ULL};
-  constexpr std::array right{0x80000001ULL, 0x40000000ULL};
   constexpr std::uint32_t preserved_sticky = 1U;
   const unsigned destination = fetch ? 0U : 1U;
   for (unsigned lane = 0; lane < 2; ++lane) {
     auto &pe = before.pe[lane];
     pe.astat = ((input.predicates & (1U << lane)) != 0 ? zero : 0U) | multiplier_negative;
     pe.stky = preserved_sticky;
-    pe.data[0][destination] = (left.at(lane) << raw_bits) | initial;
+    pe.data[0][destination] = form.left.at(lane);
     pe.data[0][2] = initial;
-    pe.data[0][3] = (right.at(lane) << raw_bits) | initial;
+    pe.data[0][3] = form.right.at(lane);
   }
   core.set_registers(before);
   const auto snapshot = core.save();
