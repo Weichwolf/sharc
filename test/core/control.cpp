@@ -1302,6 +1302,137 @@ void cache_mode_transfers() {
   }
 }
 
+void verify_cache_freeze_timing(sharc::Core &core, unsigned offset) {
+  constexpr auto freeze_bit = 1U << 19;
+  check(core.instruction_cache().known_empty, "Cache reset left old validity");
+  const auto initial = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && (core.registers().mode2 & freeze_bit) != 0,
+        "The CAFRZ write did not update MODE2 readback");
+  const auto freeze_pending = core.save();
+  check(fixture::completed(core.run(2), 2, 2) && core.instruction_cache().known_empty,
+        "A PM data access filled the frozen cache after its follower");
+  check(fixture::completed(core.run(1), 1, 1) && (core.registers().mode2 & freeze_bit) == 0,
+        "The CAFRZ clear did not update MODE2 readback");
+  check(fixture::completed(core.run(1), 1, 1) && core.instruction_cache().known_empty,
+        "The PM follower of a CAFRZ clear allocated one instruction too soon");
+  check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+        "The second PM access after CAFRZ clear did not permit a fill");
+  const auto settled = core.state();
+  core.restore(freeze_pending);
+  check(fixture::completed(core.run(5), 5, 5) && core.state() == settled &&
+            !core.instruction_cache().known_empty,
+        "A CAFRZ snapshot changed bounded and grouped execution");
+  core.restore(initial);
+  auto earlier = core.registers();
+  earlier.pc += offset;
+  core.set_registers(earlier);
+  check(fixture::completed(core.run(2), 2, 2) && !core.instruction_cache().known_empty,
+        "A CAFRZ set suppressed the immediately following PM fill");
+}
+
+void check_combined_cache_freeze(sharc::Core &core) {
+  constexpr auto freeze = 1U << 19;
+  constexpr unsigned count = 100;
+  constexpr unsigned complete = 9;
+  auto registers = core.registers();
+  const auto original_mode = registers.mode2;
+  registers.tcount = count;
+  core.set_registers(registers);
+  const auto start = core.save();
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().mode2 == (original_mode | freeze | timen) &&
+            core.registers().tcount == count,
+        "The combined CAFRZ and TIMEN write changed the enable clock or MODE2 readback");
+  check(fixture::completed(core.run(3), 3, 3) &&
+            core.registers().mode2 == (original_mode | cadis | timen) &&
+            core.registers().tcount == count - 2 && core.instruction_cache().known_empty,
+        "The frozen access or opposite CAFRZ and CADIS changes lost their ordering");
+  const auto boundary = core.save();
+  check(fixture::completed(core.run(4), 4, 4) && core.instruction_cache().known_empty,
+        "The CADIS transition allocated before its qualified PM follower");
+  check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty &&
+            core.registers().mode2 == (original_mode | timen) &&
+            core.registers().tcount == count - 7,
+        "The restored allocation or unrelated timer progress changed");
+  const auto end = core.state();
+  core.restore(boundary);
+  check(fixture::completed(core.run(5), 5, 5) && core.state() == end,
+        "The combined mode snapshot lost its pending policy");
+  core.restore(start);
+  check(fixture::completed(core.run(complete), complete, complete) && core.state() == end,
+        "Grouped combined MODE2 changes differed from split execution");
+}
+
+void cache_freeze_transfers() {
+  constexpr std::uint64_t frozen = 1ULL << 19;
+  constexpr std::uint64_t set_freeze = 0x140400000000 | frozen;
+  constexpr std::uint64_t clear_freeze = 0x142400000000 | frozen;
+  constexpr std::uint64_t nop = 0;
+  constexpr unsigned second_entry = 6;
+  constexpr unsigned paired_entry = 9;
+  constexpr unsigned combined_entry = 13;
+  constexpr unsigned long_visa_step = 3;
+  constexpr auto visa = 0x124000U;
+  constexpr auto base = fixture::code_address;
+  const std::array words{set_freeze,
+                         nop,
+                         pm_load,
+                         clear_freeze,
+                         pm_load,
+                         pm_load,
+                         set_freeze,
+                         pm_load,
+                         nop,
+                         set_freeze,
+                         clear_freeze,
+                         pm_load,
+                         pm_load,
+                         set_freeze | timen,
+                         nop,
+                         pm_load,
+                         toggle_cadis | frozen,
+                         nop,
+                         pm_load,
+                         clear_cadis,
+                         nop,
+                         pm_load};
+  auto program = cache_program(words, base);
+  sharc::CodeSpan parcels;
+  for (const auto word : words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa, parcels.parcels);
+  auto &entries = program.code.variants.front().entries;
+  entries.insert(entries.end(),
+                 {base + second_entry,
+                  base + paired_entry,
+                  base + combined_entry,
+                  visa,
+                  visa + (long_visa_step * second_entry),
+                  visa + (long_visa_step * paired_entry),
+                  visa + (long_visa_step * combined_entry)});
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    core.reset(base, sharc::InstructionSet::isa);
+    verify_cache_freeze_timing(core, second_entry);
+    core.reset(visa, sharc::InstructionSet::visa);
+    verify_cache_freeze_timing(core, long_visa_step * second_entry);
+    core.reset(base + combined_entry, sharc::InstructionSet::isa);
+    check_combined_cache_freeze(core);
+    core.reset(visa + (long_visa_step * combined_entry), sharc::InstructionSet::visa);
+    check_combined_cache_freeze(core);
+    for (const auto &entry : std::array{
+             std::pair{base + paired_entry, sharc::InstructionSet::isa},
+             std::pair{visa + (long_visa_step * paired_entry), sharc::InstructionSet::visa}}) {
+      core.reset(entry.first, entry.second);
+      check(fixture::completed(core.run(3), 3, 3) && core.instruction_cache().known_empty,
+            "Adjacent CAFRZ writes lost the earlier change at the second follower");
+      check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+            "The second CAFRZ write did not end its own follower delay");
+    }
+  }
+}
+
 void counted_turn_index_updates() {
   constexpr std::uint64_t counted_do = 0x0c0007000006;
   constexpr std::uint64_t modify_i0 = 0x160000000002;
@@ -2267,6 +2398,7 @@ void additional_sequencer_cases() {
   cache_invalidation();
   cache_rejects_program_follower();
   cache_mode_transfers();
+  cache_freeze_transfers();
   cache_observes_grouped_parallel_reads();
   cache_observes_grouped_parallel_reads(true);
   linear_dag_parallel_loop_grants();
@@ -8342,6 +8474,7 @@ int main(int argc, char **argv) {
       cache_observes_grouped_parallel_reads(true);
       cache_rejects_program_follower();
       cache_mode_transfers();
+      cache_freeze_transfers();
       linear_dag_parallel_loop_grants();
     } else if (option == "--visa-carry-loops") {
       visa_carry_loops();

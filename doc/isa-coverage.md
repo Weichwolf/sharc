@@ -473,8 +473,14 @@ the same qualified changes.
 A change prevents a PM data access in the immediately following instruction
 (Programming Reference 2.4, pp. 4-89–4-90). Once disabled, PM reads do not
 mark the cache as possibly filled. Installed fixtures cover both execution
-modes, joint TIMEN changes, unchanged writes and follower replay. Writes to
-CAFRZ and EXTCADIS and cache hit/miss timing remain open.
+modes, joint TIMEN changes, unchanged writes and follower replay.
+
+Classic and full-width VISA Type 18a bit writes change CAFRZ readback at
+retirement. The cache allocation policy retains its previous value for the
+following instruction and uses the new value from the second instruction
+onward. The installed fixtures distinguish both PM read boundaries, adjacent
+opposite writes, combined CADIS and timer controls, and snapshot replay.
+EXTCADIS and exact cache hit/miss timing remain open.
 
 Single fixed multiplier computations include register and MR destinations,
 integer and fractional signedness combinations, MAC, MSUB, convergent rounding,
