@@ -2394,6 +2394,12 @@ private:
   void plan_short_body(const LoopShape &shape);
   void plan_overlapping_loop_fetches(const LoopMap &shapes);
   void plan_hardware_grants(const LoopMap &shapes);
+  bool bounded_visa_body(const LoopShape &shape, std::span<const Instruction> body) const;
+  using SavedPlans = std::vector<std::pair<MemoryPlan *, MemoryPlan>>;
+  llvm::Value *plan_visa_banks(const Values &values,
+                               const LoopShape &shape,
+                               llvm::Value *turns,
+                               SavedPlans &saved);
   [[nodiscard]] const LoopShape *complete_long_counted_shape(const Instruction &setup) const;
   void admit_complete_long_counted(const Values &values, const Instruction &setup);
   CountedDagUpdates counted_dag_updates(const Values &values, const LoopShape &shape);
@@ -8720,9 +8726,93 @@ void Lowering::loop_samples(Values &values,
   overlapping_loop_fetches(values, pc, refill, sample);
 }
 
+bool Lowering::bounded_visa_body(const LoopShape &shape, std::span<const Instruction> body) const {
+  if (!shape.counted() || shape.short_body() || !shape.fetch_sample || shape.has_reentry ||
+      shape.has_tail_abort || loop_address_writes_ || loop_counter_writes_ ||
+      memory_mode_ != CompileOptions::MemoryMode::exact || !variant_.layout.ordinary_regions) {
+    return false;
+  }
+  std::set<unsigned> updates;
+  for (const auto &op : body) {
+    if (op.bits != full_instruction_bits) { return false; }
+    if (op.type == nop_type) { continue; }
+    if (op.type != parallel_memory_type && op.type != conditional_compute_type &&
+        !conditional_memory(op)) {
+      return false;
+    }
+    if (op.type != parallel_memory_type && branch_condition(op) != true_condition) { return false; }
+    for (const auto &move : memory_moves(op)) {
+      if (move.reg >= 16 || move.force_long || move.addressing == MemoryAddressing::absolute) {
+        return false;
+      }
+      if (move.addressing == MemoryAddressing::postmodified &&
+          ((move.index & 7) == 7 || (context_ & reverse_mode(move.index)) != 0 ||
+           !updates.insert(move.index).second)) {
+        return false;
+      }
+    }
+  }
+  return !updates.empty();
+}
+
+// Each moving index advances once per turn. Prove the complete range for
+// each operand separately, including indexed accesses after that advance.
+// The native body retains ordinary DM/PM order even on one shared bank.
+llvm::Value *Lowering::plan_visa_banks(const Values &values,
+                                       const LoopShape &shape,
+                                       llvm::Value *turns,
+                                       SavedPlans &saved) {
+  const auto body = std::span(instructions_).subspan(addresses_.at(shape.start), shape.length);
+  std::array<llvm::Value *, 16> steps{};
+  const auto delta = [&](const MemoryMove &move) {
+    return move.modifier ? values[modifier_value + *move.modifier]
+                         : builder_.getInt32(move.address_operand);
+  };
+  for (const auto &op : body) {
+    for (const auto &move : memory_moves(op)) {
+      if (move.addressing == MemoryAddressing::postmodified) { steps[move.index] = delta(move); }
+    }
+  }
+  auto *ready = builder_.CreateIsNull(load(8, cache_follower_slot));
+  const auto wide = [&](llvm::Value *v) { return builder_.CreateZExt(v, builder_.getInt64Ty()); };
+  auto *last = builder_.CreateSub(turns, builder_.getInt64(1));
+  auto *max_word = builder_.getInt64(std::numeric_limits<std::uint32_t>::max());
+  auto current = values;
+  for (const auto &op : body) {
+    for (const auto &move : memory_moves(op)) {
+      auto *&index = current[index_value + move.index];
+      auto *first = wide(effective_address(move, index, delta(move)));
+      auto *final = first;
+      if (auto *step = steps[move.index]) {
+        auto *distance = builder_.CreateMul(last, builder_.CreateSExt(step, builder_.getInt64Ty()));
+        final = builder_.CreateAdd(first, distance);
+        ready = builder_.CreateAnd(ready, builder_.CreateICmpULE(final, max_word));
+      }
+      if (move.addressing == MemoryAddressing::postmodified) {
+        if ((context_ & circular_mode) != 0) {
+          ready =
+              builder_.CreateAnd(ready, builder_.CreateIsNull(values[length_value + move.index]));
+        }
+        index = builder_.CreateAdd(index, steps[move.index]);
+      }
+      auto *low = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umin, first, final);
+      auto *high = builder_.CreateBinaryIntrinsic(llvm::Intrinsic::umax, first, final);
+      if (simd_memory_pair(move, context_)) {
+        high = builder_.CreateAdd(high, builder_.getInt64(1));
+      }
+      const auto bank = mac_window(move, low, high, 0);
+      ready = builder_.CreateAnd(ready, builder_.CreateIsNotNull(bank.turns));
+      auto &plan = memory_plan_.at({op.address, move.space});
+      saved.emplace_back(&plan, plan);
+      plan = {.pointers = {bank.pointer}, .stride = sizeof(std::uint32_t), .first = low};
+    }
+  }
+  return ready;
+}
+
 void Lowering::plan_hardware_grants(const LoopMap &shapes) {
   for (const auto &[end, shape] : shapes) {
-    if (shape.program_store_before_fetch || shape.address_units != 1) { continue; }
+    if (shape.program_store_before_fetch) { continue; }
     const auto start = addresses_.find(shape.start);
     const auto last = addresses_.find(end);
     if (start == addresses_.end() || last == addresses_.end() || last->second < start->second ||
@@ -8730,6 +8820,7 @@ void Lowering::plan_hardware_grants(const LoopMap &shapes) {
       continue;
     }
     const auto body = std::span(instructions_).subspan(start->second, shape.length);
+    if (shape.address_units != 1 && !bounded_visa_body(shape, body)) { continue; }
     // Whole turns bypass per-instruction guards.
     if (!std::ranges::all_of(body, [this, &shape](const Instruction &op) {
           const auto fetch = loop_fetches_.find(op.address);
@@ -9342,9 +9433,12 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
   auto *clean = builder_.CreateAnd(
       builder_.CreateAnd(steady, builder_.CreateICmpEQ(pending, builder_.getInt32(0))),
       builder_.CreateICmpEQ(values[dag_history_value], builder_.getInt32(0)));
+  SavedPlans saved;
+  auto *memory =
+      shape.address_units == 1 ? memory_admitted_ : plan_visa_banks(values, shape, turns, saved);
   auto *admitted = builder_.CreateAnd(
       builder_.CreateAnd(frame.matches, clean),
-      builder_.CreateAnd(memory_admitted_, builder_.CreateICmpNE(turns, builder_.getInt64(0))));
+      builder_.CreateAnd(memory, builder_.CreateICmpNE(turns, builder_.getInt64(0))));
   admitted = builder_.CreateAnd(admitted, builder_.CreateNot(pending_mode_write(values)));
   const bool cache_admitted = groups_program_cache_access(shape);
   if (cache_admitted) {
@@ -9355,6 +9449,14 @@ void Lowering::admit_hardware_turns(const Values &values, const LoopShape &shape
   auto initial = values;
   initial[loop_grant_value] = turns;
   initial[loop_remaining_value] = turns;
+  if (!saved.empty()) {
+    body.incoming(initial, builder_.GetInsertBlock());
+    builder_.CreateCondBr(admitted, body.block, fallback);
+    emit_hardware_turns(body, frame, count, shape, {.linear_dag = true});
+    for (const auto &[plan, original] : saved) { *plan = original; }
+    builder_.SetInsertPoint(fallback);
+    return;
+  }
   if (cache_admitted && can_admit_linear_dag(shape)) {
     auto *select = llvm::BasicBlock::Create(module_.getContext(), "hardware.loop.dag", function_);
     builder_.CreateCondBr(admitted, select, fallback);

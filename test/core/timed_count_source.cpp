@@ -3,11 +3,15 @@
 #include "../support/isa.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <sharc/core.hpp>
+#include <sharc/memory.hpp>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
@@ -390,12 +394,122 @@ void nested_visa(sharc::ExecutionMode mode, bool prepare_only) {
   }
 }
 
+void bounded_visa_turns(sharc::ExecutionMode mode, bool prepare_only) {
+  constexpr unsigned length = 6;
+  constexpr unsigned turns = 5;
+  constexpr unsigned capacity = 8;
+  constexpr unsigned bank = 11;
+  constexpr unsigned first = 0x3000;
+  constexpr unsigned head = visa_entry + visa_units;
+  constexpr unsigned count_shift = 24;
+  constexpr unsigned circular = 1U << 24;
+  constexpr unsigned raw_shift = 8;
+  constexpr std::uint64_t counted = 0x0c0000000000;
+  // DM(I2,M2) = R0 and R4 = PM(I10,M10) share one physical word.
+  constexpr std::uint64_t exchange = 0x348092000000;
+  constexpr unsigned total = 1 + (length * turns);
+  constexpr std::uint32_t sample = 0x12345678;
+  fixture::Program program(std::array<std::uint64_t, 1>{0});
+  auto &variant = program.code.variants.front();
+  variant.entries = {visa_entry};
+  sharc::CodeSpan visa;
+  fixture::append(
+      visa, counted | (std::uint64_t{turns} << count_shift) | (std::uint64_t{length} * visa_units));
+  fixture::append(visa, exchange);
+  for (unsigned i = 1; i < length; ++i) { fixture::append(visa, 0); }
+  fixture::append(visa, 0);
+  fixture::add_visa_code(program, visa_entry, visa.parcels);
+  auto &layout = variant.layout;
+  layout.ordinary_regions = true;
+  for (const auto space : {sharc::MemorySpace::data, sharc::MemorySpace::program}) {
+    auto region = fixture::normal_region(first, capacity, bank);
+    region.space = space;
+    layout.regions.push_back(region);
+    layout.regions.push_back({.space = space,
+                              .first = first + capacity,
+                              .count = 1,
+                              .storage_id = bank + 1,
+                              .byte_stride = sizeof(std::uint32_t)});
+  }
+  const auto native = sharc::Core::compile(
+      program.code,
+      {.mode = mode, .callbacks = {}, .mode1_context = circular, .owner_io_boundaries = true});
+  if (prepare_only) { return; }
+  std::array<std::uint32_t, capacity> cells{};
+  auto memory = program.memory(bank, std::as_writable_bytes(std::span(cells)));
+  memory.io.read =
+      [](void *, sharc::MemorySpace, sharc::MemoryView, std::uint32_t, std::uint64_t &) noexcept {
+        return false;
+      };
+  memory.io.write =
+      [](void *, sharc::MemorySpace, sharc::MemoryView, std::uint32_t, std::uint64_t) noexcept {
+        return false;
+      };
+  sharc::Core core(memory, mode);
+  const auto setup = [&](unsigned start, unsigned step, unsigned size) {
+    cells.fill(0);
+    core.reset(visa_entry, sharc::InstructionSet::visa);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    auto registers = core.registers();
+    registers.mode1 = circular;
+    registers.pe[0].data[0][0] = std::uint64_t{sample} << raw_shift;
+    for (auto i : {2U, 10U}) {
+      registers.dag[0][i] = {
+          .index = first + start, .modifier = step, .length = size, .base = first};
+    }
+    core.set_registers(registers);
+  };
+  constexpr auto prefix = 1 + (3 * length);
+  for (const auto size : {0U, 2U}) {
+    setup(0, 1, size);
+    const auto initial = core.save();
+    const auto now = core.state().progress.base_cycles;
+    const auto partial =
+        core.run_until_before_io(now + prefix, sharc::OwnerIoPolicy::local_callbacks);
+    check(completed(partial, prefix, prefix) && partial.last_instruction_start == prefix - 1 &&
+              core.registers().pc == head && core.registers().loop_counter_stack[0] == turns - 3,
+          "VISA bank grant lost a turn or its issue timestamp");
+    const auto position = size == 0 ? 3U : 1U;
+    check(core.registers().dag[0][2].index == first + position &&
+              core.registers().dag[0][10].index == first + position &&
+              core.registers().pe[0].data[0][4] == (std::uint64_t{sample} << raw_shift) &&
+              cells[0] == sample && cells[1] == sample && cells[2] == (size == 0 ? sample : 0U) &&
+              cells[3] == 0,
+          "Aliased PM did not observe the DM store in issue order");
+    check(completed(core.run_until(now + total), total - prefix, total - prefix) &&
+              core.registers().loop_address_depth == 0,
+          "The final VISA turn did not release its loop frame");
+    const auto final = core.state();
+    const auto output = cells;
+    core.restore(initial);
+    cells.fill(0);
+    for (unsigned i = 1; i <= total; ++i) {
+      check(completed(core.run_until(now + i), 1, 1), "Short VISA grant crossed an issue");
+    }
+    check(core.state() == final && cells == output,
+          "Grouped VISA turns changed state or bank contents");
+  }
+  setup(capacity - 1, std::numeric_limits<std::uint32_t>::max(), 0);
+  const auto backward = core.run_until_before_io(core.state().progress.base_cycles + total);
+  check(completed(backward, total, total) &&
+            core.registers().dag[0][2].index == first + capacity - turns - 1 &&
+            cells[capacity - turns - 1] == 0 && cells[capacity - turns] == sample &&
+            cells.back() == sample,
+        "Descending VISA transfers crossed the lower bank bound");
+  setup(capacity - 2, 1, 0);
+  constexpr unsigned cutoff = 1 + (2 * length);
+  const auto stop = core.run_until_before_io(core.state().progress.base_cycles + total);
+  check(stop.before_owner_io && completed(stop, cutoff, cutoff) && core.registers().pc == head &&
+            cells[capacity - 2] == sample && cells.back() == sample,
+        "VISA grant crossed the first callback");
+}
+
 void interrupt_linear_visa_loop(sharc::ExecutionMode mode, bool prepare_only) {
   constexpr unsigned length = 10;
   constexpr unsigned turns = 3;
   constexpr unsigned before_irq = 2;
   constexpr auto head = visa_entry + visa_units;
-  constexpr auto endpoint = visa_entry + (length * visa_units);
+  constexpr auto endpoint = visa_entry + (std::uint64_t{length} * visa_units);
   constexpr auto interrupted_pc = head + (before_irq * visa_units);
   constexpr auto successor = endpoint + visa_units;
   constexpr std::uint64_t do_counted = 0x0c0000000000;
@@ -488,9 +602,12 @@ void interrupt_linear_visa_loop(sharc::ExecutionMode mode, bool prepare_only) {
 
 int main(int argc, char **argv) try {
   const bool prepare_only = argc == 2 && std::string_view{argv[1]} == "--prepare-only";
+  const bool banks_only = argc == 2 && std::string_view{argv[1]} == "--banks-only";
   const bool interrupt_only = argc == 2 && std::string_view{argv[1]} == "--interrupt-only";
   for (auto mode : fixture::numeric_modes) {
     if (!interrupt_only) {
+      bounded_visa_turns(mode, prepare_only);
+      if (banks_only) { continue; }
       for (const auto &one : cases) { run(one, mode, prepare_only); }
       mode_count_sources(mode, prepare_only);
       clock_count_sources(mode, prepare_only);

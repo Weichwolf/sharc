@@ -20,7 +20,8 @@ public:
 
   void write_count_at_edge() noexcept {
     age_pulse(1);
-    if (enable_latency_ != 0 && --enable_latency_ == 0) { enabled_ = !enabled_; }
+    if (enable_latency_ == 0) { return; }
+    if (--enable_latency_ == 0) { enabled_ = !enabled_; }
   }
 
   void replace_enable(bool enabled) noexcept {
