@@ -335,6 +335,24 @@ void code_alias_read() {
   }
 }
 
+void artifact_layout_validation() {
+  const std::array words{load_r0};
+  Program program(words);
+  const auto artifact = sharc::Core::lower(program.code.code).artifact();
+  auto &regions = program.code.code.variants.front().layout.regions;
+  regions.push_back(regions.back());
+  try {
+    (void)sharc::Core::load(program.code.code, {}, artifact);
+  } catch (const sharc::PreparationError &error) {
+    check(error.fault().reason == sharc::FaultReason::invalid_image &&
+              error.fault().address == ram_address &&
+              error.fault().detail.contains("ambiguous memory"),
+          "artifact load must identify the ambiguous guest range");
+    return;
+  }
+  throw std::runtime_error("artifact load accepted an ambiguous layout");
+}
+
 void layout_validation() {
   const std::array words{load_r0};
   Program program(words);
@@ -355,11 +373,12 @@ void layout_validation() {
                                            "wrapping memory layout accepted");
   regions.back() = normal;
   const auto native = sharc::Core::compile(program.code.code);
-  for (unsigned invalid = 0; invalid < 3; ++invalid) {
+  for (unsigned invalid = 0; invalid < 4; ++invalid) {
     auto memory = program.memory();
     if (invalid == 0) { memory.regions.pop_back(); }
     if (invalid == 1) { memory.regions.back().bytes = std::span(program.ram).first(3); }
     if (invalid == 2) { memory.regions.back().bytes = {}; }
+    if (invalid == 3) { memory.regions.push_back({.storage_id = ram_id, .bytes = {}}); }
     sharc::Core core(memory);
     core.set_registers(initial());
     fixture::throws<sharc::PreparationError>(
@@ -2042,6 +2061,7 @@ int main() {
     rebound_snapshot();
     refused_code_store(CodeStorage::aliased);
     code_alias_read();
+    artifact_layout_validation();
     layout_validation();
     ordinary_region_alias();
     incomplete_simd_store();

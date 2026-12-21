@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <set>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
@@ -15,7 +14,6 @@
 #include <string>
 #include <string_view>
 #include <unistd.h>
-#include <vector>
 
 namespace sharc::detail {
 namespace {
@@ -41,17 +39,15 @@ std::uint64_t end_offset(const RegionLayout &layout, unsigned width) {
 }
 
 void validate_storage(const Memory &memory, const PreparedImage &image, std::uint32_t variant) {
-  std::set<std::uint32_t> ids;
   for (std::size_t i = 0; i < memory.regions.size(); ++i) {
     const auto &a = memory.regions[i];
-    if (!ids.insert(a.storage_id).second) {
-      refuse(FaultReason::invalid_image, image.identity, variant, 0, "duplicate storage id");
-    }
-    if (a.bytes.empty()) { continue; }
     const auto a_start = reinterpret_cast<std::uintptr_t>(a.bytes.data());
     for (std::size_t j = i + 1; j < memory.regions.size(); ++j) {
       const auto &b = memory.regions[j];
-      if (b.bytes.empty()) { continue; }
+      if (a.storage_id == b.storage_id) {
+        refuse(FaultReason::invalid_image, image.identity, variant, 0, "duplicate storage id");
+      }
+      if (a.bytes.empty() || b.bytes.empty()) { continue; }
       const auto b_start = reinterpret_cast<std::uintptr_t>(b.bytes.data());
       const bool overlap = a_start <= b_start ? b_start - a_start < a.bytes.size()
                                               : a_start - b_start < b.bytes.size();
@@ -199,13 +195,14 @@ void validate_memory_layout(const CodeVariant &variant, std::string_view identit
   }
 }
 
-std::vector<void *>
-direct_memory(const PreparedImage &image, std::uint32_t variant_id, const Memory &memory) {
+std::span<void *const> direct_memory(RegisterPointers &pointers,
+                                     const PreparedImage &image,
+                                     std::uint32_t variant_id,
+                                     const Memory &memory) {
   const auto variant = std::ranges::find(image.code.variants, variant_id, &CodeVariant::id);
   if (variant == image.code.variants.end()) {
     refuse(FaultReason::invalid_image, image.identity, variant_id, 0, "unknown memory variant");
   }
-  validate_memory_layout(*variant, image.identity);
   validate_storage(memory, image, variant_id);
   if (const auto error = complete_views_error(memory.views()); !error.empty()) {
     refuse(FaultReason::invalid_image, image.identity, variant_id, 0, std::string(error));
@@ -220,7 +217,11 @@ direct_memory(const PreparedImage &image, std::uint32_t variant_id, const Memory
            "ordinary region layout cannot bind complete views");
   }
   const auto count = variant->layout.regions.size();
-  std::vector<void *> result(count * 2);
+  // Build each installation in the owner table. Reset all storage slots,
+  // including callback-only entries left by the preceding variant.
+  pointers.resize(register_pointer_count);
+  pointers.resize(register_pointer_count + (count * 2));
+  auto result = std::span(pointers).subspan(register_pointer_count);
   for (std::size_t i = 0; i < count; ++i) {
     const auto &layout = variant->layout.regions[i];
     if (!layout.initialized || layout.count == 0 || is_instruction_view(layout.view)) { continue; }

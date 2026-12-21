@@ -1231,14 +1231,13 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
   {
     impl_->executing = true;
     const auto release = llvm::make_scope_exit([&] { impl_->executing = false; });
-    const auto storage = detail::direct_memory(*image.impl_->image, variant, impl_->memory);
-    impl_->pointers.resize(detail::register_pointer_count);
+    const auto storage =
+        detail::direct_memory(impl_->pointers, *image.impl_->image, variant, impl_->memory);
     impl_->pointers[detail::io_owner_slot] = impl_->memory.io.owner;
     impl_->pointers[detail::io_read_slot] =
         impl_->memory.io.read == nullptr ? nullptr : std::bit_cast<void *>(&read_io);
     impl_->pointers[detail::io_write_slot] =
         impl_->memory.io.write == nullptr ? nullptr : std::bit_cast<void *>(&write_io);
-    impl_->pointers.insert(impl_->pointers.end(), storage.begin(), storage.end());
     detail::validate_code_storage(*image.impl_->image, variant, impl_->memory);
     if (image.impl_->image->options.memory_mode == CompileOptions::MemoryMode::direct) {
       impl_->views = detail::host_views(target->layout.regions, storage, impl_->memory.views());
