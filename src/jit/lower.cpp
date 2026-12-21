@@ -1311,10 +1311,11 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
   const auto &compute = instruction.compute;
   const bool fixed_alu =
       compute.kind == ComputeKind::alu && std::ranges::contains(fixed_operations, compute.opcode);
+  const bool classic = instruction.instruction_set == InstructionSet::isa;
+  const bool pipeline_compute = compute.kind == ComputeKind::none || (classic && fixed_alu);
   const bool pipeline_store = pipeline_address_register(move.reg) && move.write &&
                               move.space == MemorySpace::data && !move.force_long &&
-                              instruction.instruction_set == InstructionSet::isa &&
-                              (compute.kind == ComputeKind::none || fixed_alu);
+                              instruction.bits == full_instruction_bits && pipeline_compute;
   if (pipeline_store) { return; }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,

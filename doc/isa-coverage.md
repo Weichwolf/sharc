@@ -1534,6 +1534,10 @@ also admits Fetch1 in both slots and redirected Decode in the second slot.
 The installed SIMD cases check both branch outcomes, the two parcel bursts,
 lane predicates and absolute clock-bound snapshot replay. A first-slot
 DADDR read on a taken path remains guarded. See Tables 4-1 and 4-7.
+The linear full-width VISA cases also admit absolute and postmodified
+normal-word DM stores. Installed fixtures check both parcel samples,
+predicated SIMD lanes, the shared DAG update, bounded replay and mixed-stream
+refusal. The VISA store form remains guarded during an active delay slot.
 In a qualified linear mixed-width stream, the DADDR operand follows the
 parcel lengths of the issuing instruction and its first successor. The
 fixture uses 16-bit NOPs and 32-bit immediates between 48-bit DADDR reads,

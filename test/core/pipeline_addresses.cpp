@@ -1099,6 +1099,79 @@ void verify_visa_pipeline(const sharc::CompileOptions &options,
   for (const auto mode : {0U, simd}) { verify_visa_linear(core, mode); }
 }
 
+fixture::Program visa_dm_pipeline_program(bool mixed) {
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::array words{store_fetch, store_decode, nop, nop, nop, nop};
+  sharc::CodeSpan span;
+  for (const auto word : words) { fixture::append(span, word); }
+  if (mixed) { fixture::append(span, compact_nop, fixture::Width::short_word); }
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, visa_linear_entry, span.parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(visa_linear_entry);
+  variant.layout.regions.push_back(fixture::normal_region(dm_base, dm_cells, dm_id));
+  return program;
+}
+
+void check_visa_dm_pipeline(sharc::Core &core, DmWords &ram, LinearCase input) {
+  constexpr auto fetch_address = visa_linear_entry + 12;
+  constexpr auto decode_address = visa_linear_entry + 9;
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  auto before = core.registers();
+  before.mode1 = input.mode;
+  before.dag[0][1].index = dm_base + 2;
+  before.dag[0][3].modifier = 2;
+  const auto selected = input.predicates & (input.mode == simd ? 3U : 1U);
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    before.pe[lane].astat = (input.predicates & (1U << lane)) != 0 ? zero : 0;
+  }
+  core.set_registers(before);
+  ram.fill(untouched_word);
+  const auto checkpoint = core.save();
+  auto expected = ram;
+  expected[0] = fetch_address;
+  if (input.mode == simd) { expected[1] = fetch_address; }
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    if ((selected & (1U << lane)) != 0) { expected[2 + lane] = decode_address; }
+  }
+  if (selected != 0) { before.dag[0][1].index += 2; }
+  check(fixture::completed(core.run(2), 2, 2) && ram == expected &&
+            core.registers().dag == before.dag && core.registers().pe == before.pe &&
+            core.registers().pc == visa_linear_entry + 6,
+        "Full-width VISA DM stores changed their address, predicate or DAG update");
+  const auto final = core.state();
+  core.restore(checkpoint);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run(1), 1, 1) && fixture::completed(core.run(1), 1, 1) &&
+            core.state() == final && ram == expected,
+        "Full-width VISA DM pipeline stores changed on bounded replay");
+}
+
+void verify_visa_dm_pipeline(const sharc::CompileOptions &options,
+                             bool prepare_only,
+                             bool install_only) {
+  const auto mixed = visa_dm_pipeline_program(true);
+  const auto refused = fixture::refusal(mixed.code, "Accepted an unqualified mixed VISA DM store");
+  check(refused.address == visa_linear_entry && refused.instruction == store_fetch,
+        "The mixed pipeline-store refusal lost the first instruction");
+  auto program = visa_dm_pipeline_program(false);
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto native = sharc::Core::compile(program.code, options);
+  DmWords ram{};
+  sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  if (install_only) { return; }
+  for (const auto mode : {0U, simd}) {
+    for (unsigned predicates = 0; predicates < 4; ++predicates) {
+      check_visa_dm_pipeline(core, ram, {.mode = mode, .predicates = predicates});
+    }
+  }
+}
+
 constexpr auto visa_delay_target = visa_linear_entry + 18;
 
 fixture::Program visa_delayed_pipeline_program(std::uint64_t first, std::uint64_t second) {
@@ -1276,6 +1349,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
   verify_visa_pipeline(options, prepare_only, install_only);
+  verify_visa_dm_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_pipeline(options, prepare_only, install_only);
   verify_visa_mixed_pipeline(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
