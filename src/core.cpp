@@ -529,11 +529,12 @@ enum class CacheFollower : std::uint8_t { unrestricted, flush, mode_change };
 
 struct CacheControl {
   std::uint64_t invalidate_at{};
+  std::uint32_t allocation_controls{};
   CacheFollower follower{};
-  bool may_contain_entries{};
+  bool freeze_pending{}, may_contain_entries{};
 
   [[nodiscard]] bool needs_step(std::uint64_t now) const {
-    return follower != CacheFollower::unrestricted || invalidate_at > now;
+    return follower != CacheFollower::unrestricted || freeze_pending || invalidate_at > now;
   }
 };
 
@@ -626,6 +627,7 @@ struct Core::Impl {
     pointers[detail::earlier_mode_mask_effect_slot] = &mode_mask_effect.earlier.deadline;
     pointers[detail::lirptl_mask_effect_slot] = &lirptl_mask_effect;
     pointers[detail::cache_follower_slot] = &cache.follower;
+    pointers[detail::cache_allocation_controls_slot] = &cache.allocation_controls;
     pointers[detail::timer_period_slot] = &state.registers.tperiod;
     pointers[detail::timer_count_slot] = &state.registers.tcount;
     pointers[detail::io_slot] = &memory.io;
@@ -673,6 +675,11 @@ struct Core::Impl {
     mode_mask_effect.clear_if(new_entry || registers.mmask != old.mmask);
     if (new_entry || ((registers.lirptl ^ old.lirptl) & detail::lirptl_enable_mask) != 0) {
       lirptl_mask_effect = 0;
+    }
+    const auto cache_changes = (registers.mode2 ^ old.mode2) & detail::cache_allocation_controls;
+    if (new_entry || cache_changes != 0) {
+      cache.allocation_controls = registers.mode2 & detail::cache_allocation_controls;
+      cache.freeze_pending = false;
     }
     if (((registers.mode2 ^ old.mode2) & detail::timer_enable) != 0) {
       timer.replace_enable((registers.mode2 & detail::timer_enable) != 0);
@@ -1009,7 +1016,9 @@ struct Core::Impl {
   void clear_current_interrupt();
   void return_from_interrupt();
   void observe_pipeline(Progress retired);
-  void observe_cache(const detail::ControlWords &control, Progress retired);
+  void observe_cache(const detail::ControlWords &control,
+                     Progress retired,
+                     std::uint32_t previous_mode2);
   [[nodiscard]] bool interrupt_latched(std::uint8_t source) const noexcept;
   [[nodiscard]] bool visa_loop_blocks_interrupt() const noexcept;
   [[nodiscard]] bool interrupt_masks_allow(const InterruptRequest &request,
@@ -1686,7 +1695,7 @@ void Core::reset(std::uint32_t address, InstructionSet instruction_set) {
   impl_->interrupt_mode_effect = {};
   impl_->mode_mask_effect = {};
   impl_->lirptl_mask_effect = 0;
-  impl_->cache = {};
+  impl_->cache = {.allocation_controls = mode2_reset & detail::cache_allocation_controls};
   impl_->timer = {};
 
   state.instruction_set = instruction_set;
@@ -2107,12 +2116,27 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
   return yield_owner_boundary(progress);
 }
 
-void Core::Impl::observe_cache(const detail::ControlWords &control, Progress retired) {
-  if (retired.instructions != 0) { cache.follower = CacheFollower::unrestricted; }
+void Core::Impl::observe_cache(const detail::ControlWords &control,
+                               Progress retired,
+                               std::uint32_t previous_mode2) {
+  if (retired.instructions != 0) {
+    cache.follower = CacheFollower::unrestricted;
+    // The instruction immediately after a CAFRZ change still observes
+    // the old fetch policy. A second write in that slot takes its own delay.
+    const auto events = detail::cache_mode_event | detail::cache_freeze_event;
+    if (cache.freeze_pending || (owner_events & events) != 0) {
+      const auto mode2 = state.registers.mode2;
+      const auto frozen = (owner_events & detail::cache_freeze_event) != 0;
+      const auto freeze = (frozen ? previous_mode2 : mode2) & detail::cache_freeze;
+      cache.allocation_controls = (mode2 & detail::cache_disable) | freeze;
+      cache.freeze_pending = frozen;
+    }
+  }
   if ((owner_events & detail::cache_mode_event) != 0) {
     cache.follower = CacheFollower::mode_change;
-    owner_events &= static_cast<std::uint8_t>(~detail::cache_mode_event);
   }
+  owner_events &=
+      static_cast<std::uint8_t>(~(detail::cache_mode_event | detail::cache_freeze_event));
   const auto now = state.progress.base_cycles;
   if (cache.invalidate_at != 0 && cache.invalidate_at <= now) {
     cache.may_contain_entries = false;
@@ -2241,6 +2265,7 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
     state.execution = ExecutionState::running;
     const auto previous_count = registers.tcount;
     const auto previous_period = registers.tperiod;
+    const auto previous_mode2 = registers.mode2;
     if (!enter(*index, control)) { return host_failure(progress); }
     const Progress retired{.instructions = control[detail::retired_instructions],
                            .base_cycles = control[detail::retired_cycles]};
@@ -2250,9 +2275,10 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
     progress.base_cycles += retired.base_cycles;
     state.progress.instructions += retired.instructions;
     state.progress.base_cycles += retired.base_cycles;
-    constexpr auto mode2_events = detail::timer_mode_event | detail::cache_mode_event;
+    constexpr auto mode2_events =
+        detail::timer_mode_event | detail::cache_mode_event | detail::cache_freeze_event;
     const bool mode2_transition = (owner_events & mode2_events) != 0;
-    observe_cache(control, retired);
+    observe_cache(control, retired, previous_mode2);
     const bool timer_expired = observe_timer(control, retired, previous_count, previous_period);
     remember_resume(control);
     if (const auto result = native_stop(control, progress)) { return *result; }

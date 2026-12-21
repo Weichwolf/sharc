@@ -94,8 +94,9 @@ inline constexpr std::size_t earlier_mode_mask_slot = mode_mask_effect_slot + 1;
 inline constexpr std::size_t earlier_mode_mask_effect_slot = earlier_mode_mask_slot + 1;
 inline constexpr std::size_t status_frame_slot = earlier_mode_mask_effect_slot + 1;
 inline constexpr std::size_t status_frame_words = 3;
-inline constexpr std::size_t register_pointer_count =
+inline constexpr std::size_t cache_allocation_controls_slot =
     status_frame_slot + (Registers::status_stack_capacity * status_frame_words);
+inline constexpr std::size_t register_pointer_count = cache_allocation_controls_slot + 1;
 inline constexpr std::uint32_t flag_level_mask = 0x55555555;
 inline constexpr std::uint32_t flag_direction_mask = ~flag_level_mask;
 inline constexpr std::uint32_t interrupt_mode_bits = (1U << 11) | (1U << 12);
@@ -108,7 +109,10 @@ inline constexpr std::uint8_t owner_yield_event = 1;
 inline constexpr std::uint8_t code_write_event = 2;
 inline constexpr std::uint8_t timer_mode_event = 4;
 inline constexpr std::uint8_t cache_mode_event = 8;
+inline constexpr std::uint8_t cache_freeze_event = 16;
 inline constexpr std::uint32_t cache_disable = 1U << 4;
+inline constexpr std::uint32_t cache_freeze = 1U << 19;
+inline constexpr std::uint32_t cache_allocation_controls = cache_disable | cache_freeze;
 
 [[nodiscard]] constexpr std::size_t mr_slot(unsigned lane, unsigned bank, unsigned limb) {
   return accumulator_slot + (((std::size_t{lane} * accumulator_banks) + bank) * accumulator_limbs) +

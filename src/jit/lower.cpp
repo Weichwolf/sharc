@@ -723,7 +723,7 @@ bool writes_mode2(const Instruction &op) {
   return op.type == system_bit_type &&
          system_bit_register(op) == std::to_underlying(ControlRegister::mode2) &&
          !tests_system_bits(system_bit_operation(op)) && mask != 0 &&
-         (mask & ~(timer_enable | cache_disable)) == 0;
+         (mask & ~(timer_enable | cache_allocation_controls)) == 0;
 }
 
 bool writes_flag_value(const Instruction &op) {
@@ -4709,6 +4709,7 @@ void Lowering::write_mode2(const Values &values, const Instruction &op, bool par
   };
   auto *events = builder_.CreateOr(event(timer_enable, timer_mode_event),
                                    event(cache_disable, cache_mode_event));
+  events = builder_.CreateOr(events, event(cache_freeze, cache_freeze_event));
   store(builder_.CreateOr(load(8, owner_events_slot), events), owner_events_slot);
 }
 
@@ -9829,9 +9830,8 @@ void Lowering::finish_mode_write(Values values, std::uint32_t next, bool partial
 }
 
 void Lowering::observe_program_cache_access() {
-  constexpr std::uint32_t freeze = 1U << 19;
-  auto *mode2 = builder_.CreateAnd(load(32, mode2_slot), builder_.getInt32(cache_disable | freeze));
-  auto *possible = builder_.CreateZExt(builder_.CreateIsNull(mode2), builder_.getInt64Ty());
+  auto *controls = load(32, cache_allocation_controls_slot);
+  auto *possible = builder_.CreateZExt(builder_.CreateIsNull(controls), builder_.getInt64Ty());
   auto *marker = builder_.CreateGEP(builder_.getInt64Ty(),
                                     function_->getArg(unit_controls),
                                     builder_.getInt64(cache_possible_fill));
