@@ -1502,6 +1502,10 @@ the loop samples the flags produced by that packet. The owned fixture
 checks the condition mismatch, unchanged architectural state on binding,
 late sampling, and retirement of a replacement word during the drain.
 General deferred frame shapes and mixed nested reentry remain open.
+Classic and full-width VISA Type 5a MODE2 transfers can pair a fixed ALU
+operation with a qualified TIMEN write. Installed SIMD cases check each
+predicate, the original arithmetic inputs, the two-clock enable latency,
+a refused change to another writable MODE2 bit and snapshot replay.
 Classic and full-width VISA Type 11a accept sampled FLAG conditions on
 immediate RTI with parallel or ELSE compute. P6 fixtures also qualify the
 delayed form, including a change to the sampled pin after issue, both
