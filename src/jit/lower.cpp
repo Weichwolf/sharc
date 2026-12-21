@@ -1241,9 +1241,14 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
       multiplier_register_product(compute) ||
       (compute.kind == ComputeKind::shifter &&
        std::ranges::contains(pipeline_shifts, compute.opcode));
+  const bool classic_pipeline =
+      instruction.instruction_set == InstructionSet::isa && pipeline_compute;
+  const bool visa_pipeline = instruction.instruction_set == InstructionSet::visa &&
+                             instruction.bits == full_instruction_bits &&
+                             compute.kind == ComputeKind::none;
   const bool pipeline_read = pipeline_address_register(move.source) &&
-                             instruction.instruction_set == InstructionSet::isa &&
-                             data_register(move.destination) && !move.swap && pipeline_compute;
+                             data_register(move.destination) && !move.swap &&
+                             (classic_pipeline || visa_pipeline);
   const bool readable = ordinary_ureg(move.source) || move.source == px_register ||
                         readable_control_register(move.source) || pipeline_read;
   const bool writable = writable_ureg(move.destination) || writes_mode_value(instruction) ||
@@ -3572,7 +3577,8 @@ llvm::Value *Lowering::read_register(const Values &values, const Instruction &op
   if (reg == pc_register) { return vector(64, std::uint64_t{op.address} << raw_extension_bits); }
   if (pipeline_address_register(reg)) {
     const auto distance = reg == faddr_register ? loop_fetch_distance : loop_decode_distance;
-    const auto address = (op.address + distance) & maximum_pc;
+    const auto address =
+        (op.address + distance * fetch_address_units(op.instruction_set)) & maximum_pc;
     auto *linear = vector(64, std::uint64_t{address} << raw_extension_bits);
     if (const auto redirected = delayed_pipeline_read(op, reg)) {
       auto *pending = load(64, delayed_target_slot);
@@ -12002,6 +12008,26 @@ void collect_continuations(std::vector<Continuation> &continuations,
   }
 }
 
+void validate_visa_pipeline_reads(const InstructionMap &code, std::string_view identity) {
+  const auto observer = std::ranges::find_if(code, [](const auto &entry) {
+    const auto &op = *entry.second;
+    return op.instruction_set == InstructionSet::visa &&
+           pipeline_address_register(data_source_register(op));
+  });
+  if (observer == code.end()) { return; }
+  if (std::ranges::any_of(code, [](const auto &entry) {
+        const auto &op = *entry.second;
+        return op.instruction_set == InstructionSet::visa &&
+               (op.bits != full_instruction_bits || branch(op) || idle(op) || loop_setup(op) ||
+                flush_cache(op) || program_data_access(op));
+      })) {
+    reject(*observer->second,
+           identity,
+           FaultReason::unsupported_instruction,
+           "VISA pipeline address requires linear full-width code without PM data access");
+  }
+}
+
 void plan_native_units(PreparedImage &image,
                        const VariantLoopPlan &plan,
                        const DelayPlan &delays,
@@ -12085,6 +12111,7 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
   for (const auto &variant : image.variants) {
     validate_memory_layout(variant, result->identity);
     const auto &code = variant_code[variant.id];
+    validate_visa_pipeline_reads(code, result->identity);
     variant_delays.emplace(variant.id, plan_delay_slots(code, result->identity));
     auto plan = validate_loop_bodies(code, result->identity);
     add_deferred_loop(variant, code, plan, result->identity);
