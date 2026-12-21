@@ -36,6 +36,7 @@ constexpr std::uint32_t dm_base = 0x90000, dm_id = 11;
 constexpr unsigned dm_cells = 6;
 constexpr std::uint32_t untouched_word = 0xa5a5a5a5;
 constexpr std::uint64_t store_fetch = 0x116000090000;        // DM(0x90000) = FADDR.
+constexpr std::uint64_t absolute_decode = 0x116100090000;    // DM(0x90000) = DADDR.
 constexpr std::uint64_t store_decode = 0x52c0b0800000;       // IF EQ DM(I1,M3) = DADDR.
 constexpr std::uint64_t premodified_decode = 0x42c0b0800000; // IF EQ DM(M3,I1) = DADDR.
 constexpr std::uint64_t indexed_fetch = 0xa160fffffffc;      // DM(-4,I0) = FADDR.
@@ -1099,12 +1100,24 @@ void verify_visa_pipeline(const sharc::CompileOptions &options,
   for (const auto mode : {0U, simd}) { verify_visa_linear(core, mode); }
 }
 
-fixture::Program visa_dm_pipeline_program(bool mixed) {
+enum class VisaDmStream : std::uint8_t { full, mixed_decode, mixed_fetch, missing_successor };
+
+fixture::Program visa_dm_pipeline_program(VisaDmStream stream) {
   constexpr std::uint64_t compact_nop = 0x000100000000;
-  constexpr std::array words{store_fetch, store_decode, nop, nop, nop, nop};
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000; // R8 = 42.
+  const bool fetch = stream == VisaDmStream::full || stream == VisaDmStream::mixed_fetch;
   sharc::CodeSpan span;
-  for (const auto word : words) { fixture::append(span, word); }
-  if (mixed) { fixture::append(span, compact_nop, fixture::Width::short_word); }
+  fixture::append(span, fetch ? store_fetch : absolute_decode);
+  if (stream != VisaDmStream::full) {
+    fixture::append(span, compact_nop, fixture::Width::short_word);
+  }
+  if (stream != VisaDmStream::missing_successor) {
+    fixture::append(span, store_decode);
+    if (stream != VisaDmStream::full) {
+      fixture::append(span, compact_immediate, fixture::Width::wide_word);
+    }
+    for (unsigned slot = 0; slot < 4; ++slot) { fixture::append(span, nop); }
+  }
   fixture::Program program(std::array{nop});
   fixture::add_visa_code(program, visa_linear_entry, span.parcels);
   auto &variant = program.code.variants.front();
@@ -1113,9 +1126,11 @@ fixture::Program visa_dm_pipeline_program(bool mixed) {
   return program;
 }
 
-void check_visa_dm_pipeline(sharc::Core &core, DmWords &ram, LinearCase input) {
-  constexpr auto fetch_address = visa_linear_entry + 12;
+void check_visa_dm_pipeline(sharc::Core &core, DmWords &ram, LinearCase input, bool mixed) {
+  const auto first_address = visa_linear_entry + (mixed ? 4 : 12);
   constexpr auto decode_address = visa_linear_entry + 9;
+  const auto continuation = visa_linear_entry + (mixed ? 7 : 6);
+  const auto instructions = mixed ? 3U : 2U;
   core.reset(visa_linear_entry, sharc::InstructionSet::visa);
   auto before = core.registers();
   before.mode1 = input.mode;
@@ -1129,45 +1144,55 @@ void check_visa_dm_pipeline(sharc::Core &core, DmWords &ram, LinearCase input) {
   ram.fill(untouched_word);
   const auto checkpoint = core.save();
   auto expected = ram;
-  expected[0] = fetch_address;
-  if (input.mode == simd) { expected[1] = fetch_address; }
+  expected[0] = first_address;
+  if (input.mode == simd) { expected[1] = first_address; }
   for (unsigned lane = 0; lane < 2; ++lane) {
     if ((selected & (1U << lane)) != 0) { expected[2 + lane] = decode_address; }
   }
   if (selected != 0) { before.dag[0][1].index += 2; }
-  check(fixture::completed(core.run(2), 2, 2) && ram == expected &&
+  check(fixture::completed(core.run(instructions), instructions, instructions) && ram == expected &&
             core.registers().dag == before.dag && core.registers().pe == before.pe &&
-            core.registers().pc == visa_linear_entry + 6,
-        "Full-width VISA DM stores changed their address, predicate or DAG update");
+            core.registers().pc == continuation,
+        "VISA DM pipeline stores changed their address, predicate or DAG update");
   const auto final = core.state();
   core.restore(checkpoint);
   ram.fill(untouched_word);
-  check(fixture::completed(core.run(1), 1, 1) && fixture::completed(core.run(1), 1, 1) &&
+  const auto remaining = instructions - 1;
+  check(fixture::completed(core.run(1), 1, 1) &&
+            fixture::completed(core.run(remaining), remaining, remaining) &&
             core.state() == final && ram == expected,
-        "Full-width VISA DM pipeline stores changed on bounded replay");
+        "VISA DM pipeline stores changed on bounded replay");
 }
 
 void verify_visa_dm_pipeline(const sharc::CompileOptions &options,
                              bool prepare_only,
                              bool install_only) {
-  const auto mixed = visa_dm_pipeline_program(true);
-  const auto refused = fixture::refusal(mixed.code, "Accepted an unqualified mixed VISA DM store");
-  check(refused.address == visa_linear_entry && refused.instruction == store_fetch,
+  const auto mixed_fetch = visa_dm_pipeline_program(VisaDmStream::mixed_fetch);
+  const auto fetch_fault = fixture::refusal(mixed_fetch.code, "Accepted a mixed VISA FADDR store");
+  check(fetch_fault.address == visa_linear_entry && fetch_fault.instruction == store_fetch,
         "The mixed pipeline-store refusal lost the first instruction");
-  auto program = visa_dm_pipeline_program(false);
-  if (prepare_only) {
-    static_cast<void>(sharc::Core::lower(program.code, options));
-    return;
-  }
-  const auto native = sharc::Core::compile(program.code, options);
-  DmWords ram{};
-  sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
-  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
-  static_cast<void>(core.install(native, fixture::Program::variant_id));
-  if (install_only) { return; }
-  for (const auto mode : {0U, simd}) {
-    for (unsigned predicates = 0; predicates < 4; ++predicates) {
-      check_visa_dm_pipeline(core, ram, {.mode = mode, .predicates = predicates});
+  const auto incomplete = visa_dm_pipeline_program(VisaDmStream::missing_successor);
+  const auto decode_fault =
+      fixture::refusal(incomplete.code, "Accepted DADDR without its successor");
+  check(decode_fault.address == visa_linear_entry && decode_fault.instruction == absolute_decode,
+        "The mixed DADDR refusal lost the issuing store");
+  for (const bool mixed : {false, true}) {
+    const auto stream = mixed ? VisaDmStream::mixed_decode : VisaDmStream::full;
+    auto program = visa_dm_pipeline_program(stream);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const auto mode : {0U, simd}) {
+      for (unsigned predicates = 0; predicates < 4; ++predicates) {
+        check_visa_dm_pipeline(core, ram, {.mode = mode, .predicates = predicates}, mixed);
+      }
     }
   }
 }

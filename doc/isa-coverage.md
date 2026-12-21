@@ -1537,12 +1537,15 @@ DADDR read on a taken path remains guarded. See Tables 4-1 and 4-7.
 The linear full-width VISA cases also admit absolute and postmodified
 normal-word DM stores. Installed fixtures check both parcel samples,
 predicated SIMD lanes, the shared DAG update, bounded replay and mixed-stream
-refusal. The VISA store form remains guarded during an active delay slot.
+FADDR refusal. The VISA store form remains guarded during an active delay slot.
 In a qualified linear mixed-width stream, the DADDR operand follows the
 parcel lengths of the issuing instruction and its first successor. The
 fixture uses 16-bit NOPs and 32-bit immediates between 48-bit DADDR reads,
 checks both parcel addresses and replays at an exact clock bound. Both
-successor instructions must be declared. Mixed FADDR operands and general
+successor instructions must be declared. Absolute and postmodified normal-word
+DM stores use the same Decode address in this stream. Installed fixtures check
+both successor widths, lane selection, the shared DAG update, missing successor
+refusal and bounded replay in both numerical modes. Mixed FADDR operands and general
 instruction alignment buffer state remain open. See Table 4-3.
 Classic Type 5a also permits the qualified reads alongside a fixed ALU
 operation. Installed fixtures compare original register operands, transfer

@@ -1306,17 +1306,19 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   validate_condition(instruction, identity);
 }
 
-void validate_memory_register(const Instruction &instruction, std::string_view identity) {
-  const auto move = memory_move(instruction);
+bool pipeline_address_store(const Instruction &instruction, const MemoryMove &move) {
   const auto &compute = instruction.compute;
   const bool fixed_alu =
       compute.kind == ComputeKind::alu && std::ranges::contains(fixed_operations, compute.opcode);
   const bool classic = instruction.instruction_set == InstructionSet::isa;
   const bool pipeline_compute = compute.kind == ComputeKind::none || (classic && fixed_alu);
-  const bool pipeline_store = pipeline_address_register(move.reg) && move.write &&
-                              move.space == MemorySpace::data && !move.force_long &&
-                              instruction.bits == full_instruction_bits && pipeline_compute;
-  if (pipeline_store) { return; }
+  return pipeline_address_register(move.reg) && move.write && move.space == MemorySpace::data &&
+         !move.force_long && instruction.bits == full_instruction_bits && pipeline_compute;
+}
+
+void validate_memory_register(const Instruction &instruction, std::string_view identity) {
+  const auto move = memory_move(instruction);
+  if (pipeline_address_store(instruction, move)) { return; }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,
            identity,
@@ -12035,6 +12037,10 @@ void collect_continuations(std::vector<Continuation> &continuations,
 bool linear_mixed_decode_packet(const Instruction &op) {
   if (op.type == nop_type) { return true; }
   if (op.type == immediate_move_type) { return data_register(loaded_register(op)); }
+  if (single_memory_transfer(op) || conditional_memory(op)) {
+    const auto move = memory_move(op);
+    return move.reg == daddr_register && pipeline_address_store(op, move);
+  }
   if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
   const auto move = register_move(op);
   return !move.swap && data_register(move.destination) &&
