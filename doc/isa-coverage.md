@@ -1620,6 +1620,10 @@ VISA retains the same qualified Decode sample. Installed premodified and
 postmodified ADD cases check Fetch1 and Decode samples, both lane
 predicates, old arithmetic operands, status, shared DAG update and bounded
 replay in both numerical modes.
+The same Type 3a stores admit fixed products whose destination is a data
+register. Installed cases exercise Classic, full-width VISA and linear
+mixed-width VISA Decode samples. They check the address, old product operands,
+raw result, multiplier status, destination lanes, DAG update and bounded replay.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

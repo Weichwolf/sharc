@@ -1311,7 +1311,9 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
 bool pipeline_address_store(const Instruction &instruction, const MemoryMove &move) {
   return pipeline_address_register(move.reg) && move.write && move.space == MemorySpace::data &&
          !move.force_long && instruction.bits == full_instruction_bits &&
-         pipeline_fixed_compute(instruction.compute);
+         (pipeline_fixed_compute(instruction.compute) ||
+          (fixed_multiplier(instruction.compute) &&
+           multiplier_register_product(instruction.compute)));
 }
 
 void validate_memory_register(const Instruction &instruction, std::string_view identity) {
