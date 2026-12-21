@@ -1108,6 +1108,117 @@ constexpr std::array fixed_products{
                  .sticky = {0x00, 0x00}}, // SSFR
 };
 
+void verify_dm_pipeline_product(sharc::Core &core,
+                                DmWords &ram,
+                                const FixedProduct &form,
+                                LinearCase input,
+                                const LinearPipelineStream &stream,
+                                bool premodified) {
+  core.reset(stream.entry, stream.instruction_set);
+  auto initial_state = core.registers();
+  initial_state.mode1 = input.mode;
+  constexpr std::uint32_t negative_modifier = 0xfffffffe;
+  initial_state.dag[0][1].index = dm_base + (premodified ? 4U : 2U);
+  initial_state.dag[0][3].modifier = premodified ? negative_modifier : 2U;
+  constexpr std::array left{0xf0000001ULL, 0x00000003ULL};
+  constexpr std::array right{0x80000001ULL, 0x40000000ULL};
+  constexpr std::uint32_t preserved_sticky = 1U;
+  const auto selected = input.predicates & (input.mode == simd ? 3U : 1U);
+  DmWords expected_words{};
+  expected_words.fill(untouched_word);
+  ram = expected_words;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto &pe = initial_state.pe[lane];
+    pe.astat = ((input.predicates & (1U << lane)) != 0 ? zero : 0U) | multiplier_negative;
+    pe.stky = preserved_sticky;
+    pe.data[0][1] = (left.at(lane) << raw_bits) | initial;
+    pe.data[0][2] = initial;
+    pe.data[0][3] = (right.at(lane) << raw_bits) | initial;
+    if ((selected & (1U << lane)) != 0) { expected_words[2 + lane] = stream.sampled_address; }
+  }
+  auto expected = initial_state;
+  if (selected != 0 && !premodified) { expected.dag[0][1].index += 2; }
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    if ((selected & (1U << lane)) == 0) { continue; }
+    auto &pe = expected.pe[lane];
+    pe.data[0][2] = form.result.at(lane);
+    pe.astat = (pe.astat & zero) | form.status.at(lane);
+    pe.stky |= form.sticky.at(lane);
+  }
+  core.set_registers(initial_state);
+  const auto checkpoint = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == stream.successor() &&
+            core.registers().pe == expected.pe && core.registers().dag == expected.dag &&
+            ram == expected_words,
+        "A fixed product and DM pipeline store changed old operands, lanes, clocks or writeback");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == stream.continuation,
+        "The instruction after a fixed product and DM pipeline store changed");
+  const auto final = core.state();
+  core.restore(checkpoint);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == final && ram == expected_words,
+        "A grouped fixed product and DM pipeline store changed replay");
+}
+
+void verify_dm_pipeline_product_image(const sharc::CompileOptions &options,
+                                      bool prepare_only,
+                                      bool install_only,
+                                      const FixedProduct &form,
+                                      const LinearPipelineStream &stream,
+                                      bool premodified) {
+  constexpr auto multiplier = std::uint64_t{1} << 20;
+  constexpr auto decode_register_low_bit = std::uint64_t{1} << 23;
+  constexpr unsigned opcode_shift = 12;
+  constexpr unsigned product_registers = 0x213; // R2 = R1 * R3.
+  const auto data_store = premodified ? premodified_decode : store_decode;
+  const auto store = stream.fetch ? data_store & ~decode_register_low_bit : data_store;
+  const auto word = store | multiplier | (form.opcode << opcode_shift) | product_registers;
+  auto program = parallel_pipeline_program(word, stream);
+  program.code.variants.front().layout.regions.push_back(
+      fixture::normal_region(dm_base, dm_cells, dm_id));
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto native = sharc::Core::compile(program.code, options);
+  DmWords ram{};
+  sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  if (install_only) { return; }
+  for (const auto mode : {0U, simd}) {
+    for (unsigned mask = 0; mask < 4; ++mask) {
+      verify_dm_pipeline_product(
+          core, ram, form, {.mode = mode, .predicates = mask}, stream, premodified);
+    }
+  }
+}
+
+void verify_dm_pipeline_products(const sharc::CompileOptions &options,
+                                 bool prepare_only,
+                                 bool install_only) {
+  constexpr auto isa = sharc::InstructionSet::isa;
+  constexpr auto visa = sharc::InstructionSet::visa;
+  constexpr LinearPipelineStream compact_decode{.instruction_set = visa,
+                                                .entry = visa_linear_entry,
+                                                .continuation = visa_linear_entry + 4,
+                                                .sampled_address = visa_linear_entry + 4,
+                                                .compact_successor = true};
+  const std::array streams{full_width_stream(isa, false),
+                           full_width_stream(isa, true),
+                           full_width_stream(visa, false),
+                           full_width_stream(visa, true),
+                           compact_decode};
+  for (const auto &stream : streams) {
+    constexpr std::array modifiers{false, true};
+    for (const bool premodified : modifiers) {
+      for (const auto &form : fixed_products) {
+        verify_dm_pipeline_product_image(
+            options, prepare_only, install_only, form, stream, premodified);
+      }
+    }
+  }
+}
+
 void verify_pipeline_product(sharc::Core &core,
                              const FixedProduct &form,
                              LinearCase input,
@@ -1632,6 +1743,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   }
   verify_dm_programs(options, prepare_only, install_only);
   verify_dm_parallel_programs(options, prepare_only, install_only);
+  verify_dm_pipeline_products(options, prepare_only, install_only);
   verify_dm_delayed_programs(options, prepare_only, install_only);
   verify_register_delay_programs(options, prepare_only, install_only);
   const std::array<std::span<const std::uint64_t>, 3> programs{linear, delay, loop};
