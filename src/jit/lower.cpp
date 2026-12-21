@@ -1284,11 +1284,11 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
 
 void validate_memory_register(const Instruction &instruction, std::string_view identity) {
   const auto move = memory_move(instruction);
-  const bool pipeline_store = pipeline_address_register(move.reg) && move.write &&
-                              move.space == MemorySpace::data && !move.force_long &&
-                              instruction.instruction_set == InstructionSet::isa &&
-                              instruction.compute.kind == ComputeKind::none &&
-                              move.addressing != MemoryAddressing::indexed_offset;
+  const bool pipeline_store =
+      pipeline_address_register(move.reg) && move.write && move.space == MemorySpace::data &&
+      !move.force_long && instruction.instruction_set == InstructionSet::isa &&
+      instruction.compute.kind == ComputeKind::none &&
+      (move.addressing != MemoryAddressing::indexed_offset || instruction.type == memory_move_type);
   if (pipeline_store) { return; }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,
@@ -7324,7 +7324,7 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
     occupied = builder_.CreateOr(occupied, tail);
   }
   llvm::Value *selected = builder_.getTrue();
-  if (op.type != absolute_memory_type) {
+  if (op.type == register_move_type || conditional_memory(op)) {
     selected = builder_.CreateOrReduce(condition(values, op));
   }
   auto *allowed = builder_.CreateNot(builder_.CreateAnd(occupied, selected));

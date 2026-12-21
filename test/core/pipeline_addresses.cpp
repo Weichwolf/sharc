@@ -35,8 +35,10 @@ constexpr std::array loop{count_twice, read_fetch, nop, nop, nop, nop, nop};
 constexpr std::uint32_t dm_base = 0x90000, dm_id = 11;
 constexpr unsigned dm_cells = 6;
 constexpr std::uint32_t untouched_word = 0xa5a5a5a5;
-constexpr std::uint64_t store_fetch = 0x116000090000;  // DM(0x90000) = FADDR.
-constexpr std::uint64_t store_decode = 0x52c0b0800000; // IF EQ DM(I1,M3) = DADDR.
+constexpr std::uint64_t store_fetch = 0x116000090000;    // DM(0x90000) = FADDR.
+constexpr std::uint64_t store_decode = 0x52c0b0800000;   // IF EQ DM(I1,M3) = DADDR.
+constexpr std::uint64_t indexed_fetch = 0xa160fffffffc;  // DM(-4,I0) = FADDR.
+constexpr std::uint64_t indexed_decode = 0xa36100000002; // DM(2,I1) = DADDR.
 constexpr std::uint64_t program_store = 0x136000090000;
 constexpr std::uint64_t load_fetch = 0x106000090000;
 constexpr std::uint64_t long_store = 0x52c0f0800000;
@@ -354,9 +356,97 @@ void verify_dm_delayed_programs(const sharc::CompileOptions &options,
   }
 }
 
+struct IndexedSample {
+  bool taken;
+  std::uint32_t fetch, decode, continuation;
+  unsigned clocks;
+};
+
+constexpr std::array indexed_samples{IndexedSample{.taken = false,
+                                                   .fetch = start + 5,
+                                                   .decode = start + 4,
+                                                   .continuation = start + 3,
+                                                   .clocks = 3},
+                                     IndexedSample{.taken = true,
+                                                   .fetch = start + 6,
+                                                   .decode = start + 5,
+                                                   .continuation = start + 5,
+                                                   .clocks = 4}};
+
+void verify_indexed_samples(sharc::Core &core,
+                            DmWords &ram,
+                            std::uint32_t mode,
+                            IndexedSample sample) {
+  core.reset(start);
+  auto initial_state = core.registers();
+  initial_state.mode1 = mode;
+  initial_state.dag[0][0].index = dm_base + 4;
+  initial_state.dag[0][1].index = dm_base;
+  initial_state.pe[0].astat = initial_state.pe[1].astat = sample.taken ? zero : 0U;
+  core.set_registers(initial_state);
+  ram.fill(untouched_word);
+  const auto beginning = core.save();
+  const auto deadline = core.state().progress.base_cycles + sample.clocks;
+  auto expected = ram;
+  expected[0] = sample.fetch;
+  expected[2] = sample.decode;
+  if (mode == simd) {
+    expected[1] = sample.fetch;
+    expected[3] = sample.decode;
+  }
+  check(fixture::completed(core.run(3), 3, sample.clocks) && ram == expected &&
+            core.registers().pc == sample.continuation && core.registers().dag == initial_state.dag,
+        "An indexed DM store lost its pipeline address, lane or unmodified DAG");
+  const auto completed = core.state();
+  core.restore(beginning);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run_until(deadline), 3, sample.clocks) && ram == expected &&
+            core.state() == completed,
+        "The exact clock bound changed the indexed DM slots or final clock");
+  core.restore(beginning);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run(1), 1, 1) && ram[0] == untouched_word &&
+            core.registers().pc == start + 1,
+        "The delayed jump wrote an indexed DM word before its first slot");
+  check(fixture::completed(core.run(1), 1, 1) && ram[0] == sample.fetch &&
+            ram[2] == untouched_word && core.registers().pc == start + 2,
+        "The first indexed DM slot did not commit before the second");
+  const auto second_slot = core.save();
+  const auto prefix = ram;
+  check(fixture::completed(core.run(1), 1, sample.clocks - 2) && ram == expected &&
+            core.state() == completed,
+        "Stepping changed the second indexed DM slot or delayed refill");
+  core.restore(second_slot);
+  ram = prefix;
+  check(fixture::completed(core.run(1), 1, sample.clocks - 2) && ram == expected &&
+            core.state() == completed,
+        "A snapshot in the second indexed DM slot changed the final result");
+}
+
+void verify_dm_indexed(const sharc::CompileOptions &options, bool prepare_only, bool install_only) {
+  const std::array words{delayed_jump_eq, indexed_fetch, indexed_decode, nop, nop, nop, nop};
+  fixture::Program program(words);
+  program.code.variants.front().layout.regions.push_back(
+      fixture::normal_region(dm_base, dm_cells, dm_id));
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto native = sharc::Core::compile(program.code, options);
+  DmWords ram{};
+  sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+  core.reset(start);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  if (install_only) { return; }
+  for (const auto mode : {0U, simd}) {
+    for (const auto sample : indexed_samples) { verify_indexed_samples(core, ram, mode, sample); }
+  }
+}
+
 void verify_dm_programs(const sharc::CompileOptions &options,
                         bool prepare_only,
                         bool install_only) {
+  verify_dm_indexed(options, prepare_only, install_only);
   for (const auto word : {program_store, load_fetch, long_store}) {
     const fixture::Program program(std::array{word});
     const auto fault = fixture::refusal(program.code, "Accepted an unqualified pipeline transfer");
