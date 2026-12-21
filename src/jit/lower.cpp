@@ -560,13 +560,6 @@ bool writes_flag_bits(const Instruction &op) {
          !tests_system_bits(system_bit_operation(op));
 }
 
-bool writes_timer_enable(const Instruction &op) {
-  return op.type == system_bit_type &&
-         system_bit_register(op) == std::to_underlying(ControlRegister::mode2) &&
-         !tests_system_bits(system_bit_operation(op)) &&
-         static_cast<std::uint32_t>(op.word) == timer_enable;
-}
-
 // Programming Reference rev. 2.4, A-5. Preserve the other bits on full writes.
 constexpr std::uint32_t writable_mode_bits = 0x01e1fcff;
 constexpr std::uint32_t supported_mode_data_bits =
@@ -709,6 +702,23 @@ std::uint32_t immediate_register_value(const Instruction &op) {
     return (value ^ sign) - sign;
   }
   return static_cast<std::uint32_t>(op.word);
+}
+
+bool writes_timer_mode_value(const Instruction &op) {
+  if (op.bits != full_instruction_bits) { return false; }
+  constexpr auto mode2 = std::to_underlying(ControlRegister::mode2);
+  if (op.type == immediate_move_type) { return loaded_register(op) == mode2; }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && move.destination == mode2 && data_register(move.source);
+}
+
+bool writes_timer_enable(const Instruction &op) {
+  if (writes_timer_mode_value(op)) { return true; }
+  return op.type == system_bit_type &&
+         system_bit_register(op) == std::to_underlying(ControlRegister::mode2) &&
+         !tests_system_bits(system_bit_operation(op)) &&
+         static_cast<std::uint32_t>(op.word) == timer_enable;
 }
 
 bool writes_flag_value(const Instruction &op) {
@@ -1237,7 +1247,8 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   const bool readable = ordinary_ureg(move.source) || move.source == px_register ||
                         readable_control_register(move.source) || pipeline_read;
   const bool writable = writable_ureg(move.destination) || writes_mode_value(instruction) ||
-                        writes_flag_value(instruction) || writes_interrupt_move(instruction);
+                        writes_flag_value(instruction) || writes_interrupt_move(instruction) ||
+                        writes_timer_mode_value(instruction);
   if (!readable || !writable || !supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
@@ -1362,7 +1373,7 @@ void validate_immediate_move(const Instruction &instruction, std::string_view id
   }
   const auto reg = loaded_register(instruction);
   if (writable_ureg(reg) || interrupt_control_register(reg) || writes_mode_value(instruction) ||
-      writes_flag_value(instruction)) {
+      writes_flag_value(instruction) || writes_timer_mode_value(instruction)) {
     return;
   }
   reject(instruction,
@@ -2652,6 +2663,7 @@ private:
   void system_instruction(Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void system_bit_instruction(Values &values, const Instruction &op);
   llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
+  void write_timer_mode(const Values &values, const Instruction &op, bool partial);
   void
   write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   llvm::Value *scalar_move_word(const Values &values, const Instruction &op);
@@ -3237,6 +3249,10 @@ void Lowering::write_mode_or_flags(Values &values,
                                    const Instruction &op,
                                    llvm::Value *stall,
                                    bool partial) {
+  if (writes_timer_enable(op)) {
+    write_timer_mode(values, op, partial);
+    return;
+  }
   const auto before = values;
   auto *selected = op.compute.kind == ComputeKind::none ? nullptr : compute_condition(before, op);
   if (writes_mode(op)) {
@@ -4630,20 +4646,37 @@ void Lowering::immediate_instruction(Values &values, const Instruction &op, bool
   write_register(values, reg, raw, selected);
 }
 
+void Lowering::write_timer_mode(const Values &values, const Instruction &op, bool partial) {
+  auto *prior = load(32, mode2_slot);
+  auto *mask = builder_.getInt32(timer_enable);
+  llvm::Value *updated{};
+  if (op.type == system_bit_type) {
+    updated = change_system_bits(prior, mask, system_bit_operation(op));
+  } else {
+    // Only TIMEN writes have a qualified effect on this control path (PRM Table A-2).
+    constexpr std::uint32_t other_writable_mode2 = 0x00380057;
+    auto *word = scalar_move_word(values, op);
+    auto *selected = scalar_move_condition(values, op);
+    auto *change = builder_.CreateAnd(builder_.CreateXor(prior, word),
+                                      builder_.getInt32(other_writable_mode2));
+    auto *allowed = builder_.CreateOr(builder_.CreateNot(selected), builder_.CreateIsNull(change));
+    instruction_guard(values, op, allowed, partial, NativeExit::unsupported_timer_mode_write);
+    auto *next = builder_.CreateOr(builder_.CreateAnd(prior, builder_.CreateNot(mask)),
+                                   builder_.CreateAnd(word, mask));
+    updated = builder_.CreateSelect(selected, next, prior);
+  }
+  store(updated, mode2_slot);
+  auto *event = builder_.CreateSelect(builder_.CreateICmpNE(prior, updated),
+                                      builder_.getInt8(timer_mode_event),
+                                      builder_.getInt8(0));
+  store(builder_.CreateOr(load(8, owner_events_slot), event), owner_events_slot);
+}
+
 void Lowering::system_instruction(Values &values,
                                   const Instruction &op,
                                   llvm::Value *stall,
                                   bool partial) {
-  if (writes_timer_enable(op)) {
-    auto *prior = load(32, mode2_slot);
-    auto *updated =
-        change_system_bits(prior, builder_.getInt32(timer_enable), system_bit_operation(op));
-    store(updated, mode2_slot);
-    auto *event = builder_.CreateSelect(builder_.CreateICmpNE(prior, updated),
-                                        builder_.getInt8(timer_mode_event),
-                                        builder_.getInt8(0));
-    store(builder_.CreateOr(load(8, owner_events_slot), event), owner_events_slot);
-  } else if (writes_flag_bits(op)) {
+  if (writes_flag_bits(op)) {
     write_flag_bits(values, op, partial, stall);
   } else if (writes_interrupt_bits(op) || writes_interrupt_move(op)) {
     const auto before = values;
@@ -4712,7 +4745,7 @@ void Lowering::instruction(Values &values,
     status_stack_instruction(values, op, partial, stall);
     return;
   }
-  if (writes_mode(op) || writes_flag_value(op)) {
+  if (writes_mode(op) || writes_flag_value(op) || writes_timer_enable(op)) {
     write_mode_or_flags(values, op, stall, partial);
     return;
   }

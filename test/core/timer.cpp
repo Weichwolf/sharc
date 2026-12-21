@@ -87,6 +87,64 @@ void programmed_timer(sharc::ExecutionMode mode) {
   }
 }
 
+void timer_mode_transfers(sharc::ExecutionMode mode) {
+  constexpr unsigned mode2_register = 0x74;
+  constexpr auto timer_enable = 1U << 5;
+  constexpr auto cache_disable = 1U << 4;
+  constexpr auto simd = 1U << 21;
+  constexpr auto az = 1U;
+  constexpr auto reserved = 0x42000000U;
+  constexpr auto invalid = fixture::immediate(mode2_register, cache_disable);
+  constexpr std::uint64_t predicated = 0x70013a000000; // IF EQ MODE2 = R2.
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::array words{
+      fixture::immediate(mode2_register, timer_enable), predicated, nop, predicated, nop, invalid};
+  fixture::Program program(words);
+  sharc::CodeSpan parcel_code;
+  for (auto word : words) { fixture::append(parcel_code, word); }
+  fixture::add_visa_code(program, visa, parcel_code.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  const auto native = fixture::compile(program.code, mode);
+  for (auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+    const auto entry = set == sharc::InstructionSet::isa ? fixture::code_address : visa;
+    sharc::Core core(program.memory(), mode);
+    (void)core.install(native, fixture::Program::variant_id);
+    core.reset(entry, set);
+    auto initial = core.registers();
+    initial.mode1 = simd;
+    initial.mode2 = reserved;
+    initial.pe[1].astat = az;
+    initial.pe[0].data[0][2] = std::uint64_t{cache_disable} << 8;
+    initial.tcount = 3;
+    core.set_registers(initial);
+    check(completed(core.run(2), 2, 2) && core.registers().mode2 == (reserved | timer_enable) &&
+              core.registers().tcount == 3,
+          "Immediate TIMEN write or untaken PEx transfer changed timer timing");
+    check(completed(core.run(1), 1, 1) && core.registers().tcount == 2,
+          "Immediate TIMEN write did not start the timer on the second clock");
+    auto selected = core.registers();
+    selected.pe[0].astat = az;
+    selected.pe[0].data[0][2] = 0;
+    core.set_registers(selected);
+    const auto pending = core.save();
+    check(completed(core.run(1), 1, 1) && core.registers().mode2 == reserved &&
+              core.registers().tcount == 1,
+          "Selected MODE2 transfer did not publish TIMEN clear before its effect");
+    check(completed(core.run(1), 1, 1) && core.registers().tcount == 1 && !core.timer_expiry_in() &&
+              core.registers().irptl == 0,
+          "MODE2 register transfer did not stop the timer on the next clock");
+    const auto stopped = core.state();
+    core.restore(pending);
+    check(completed(core.run(2), 2, 2) && core.state() == stopped,
+          "The MODE2 register transfer changed on snapshot replay");
+    const auto refusal = core.run(1);
+    check(refusal.has_fault && refusal.fault.address == stopped.registers.pc &&
+              refusal.fault.instruction == invalid && refusal.progress == sharc::Progress{} &&
+              core.registers() == stopped.registers,
+          "Unsupported MODE2 changes did not stop before timer or cache effects");
+  }
+}
+
 void idle_interrupts(sharc::ExecutionMode mode) {
   constexpr unsigned period = 29;
   constexpr unsigned first_count = 7;
@@ -137,6 +195,51 @@ void idle_interrupts(sharc::ExecutionMode mode) {
   check(core.interrupt_latched(high.source) && core.interrupt_latched(low.source) &&
             core.state().progress == idle_progress,
         "Clocking a restored IDLE image did not reproduce both expiry latches");
+}
+
+void refuse_delayed_timer_exit(sharc::ExecutionMode mode) {
+  constexpr auto entry = fixture::code_address;
+  constexpr auto timer_enable = 1U << 5;
+  constexpr auto period = 29U;
+  constexpr std::uint64_t rti_db = 0x0b3e04000000;
+  constexpr std::uint64_t jump_ci_db = 0x063e05000000 | (entry + 1);
+  const std::array words{idle, nop};
+  fixture::Program program(words);
+  program.add_span(high.vector, std::array{rti_db, nop, nop});
+  program.add_span(low.vector, std::array{jump_ci_db, nop, nop});
+  program.code.variants.front().interrupt_vectors = {high, low};
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  for (const auto request : {high, low}) {
+    core.reset(entry);
+    auto initial = core.registers();
+    initial.mode1 = interrupt_enable;
+    initial.mode2 = timer_enable;
+    initial.imask = request.source == high.source ? high_mask : low_mask;
+    initial.tcount = 1;
+    initial.tperiod = period;
+    core.set_registers(initial);
+    check(completed(core.run(1), 1, 1) && core.interrupt_ready(request),
+          "Timer did not request the selected vector after IDLE");
+    core.interrupt(request);
+    const auto before = core.registers();
+    const auto pulse = core.timer_output_clocks();
+    const auto executed = core.state().progress;
+    const auto encoded = request.source == high.source ? rti_db : jump_ci_db;
+    check(before.status_depth == 1 && before.pc_stack_pointer == 1 && pulse,
+          "Timer interrupt did not push its status and PC with an active pulse");
+    const auto saved = core.save();
+    for (const auto limit : {1U, 3U}) {
+      const auto result = core.run(limit);
+      check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
+                result.fault.address == request.vector && result.fault.instruction == encoded &&
+                result.progress == sharc::Progress{} && core.state().progress == executed &&
+                core.registers() == before && core.timer_output_clocks() == pulse,
+            "Delayed timer exit advanced state before refusing the silicon anomaly");
+      core.restore(saved);
+    }
+  }
 }
 
 void bulk_output_pulse(sharc::ExecutionMode mode) {
@@ -229,7 +332,9 @@ int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
       programmed_timer(mode);
+      timer_mode_transfers(mode);
       idle_interrupts(mode);
+      refuse_delayed_timer_exit(mode);
       delayed_timer_interrupt(mode);
       bulk_output_pulse(mode);
     }

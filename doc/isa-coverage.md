@@ -526,6 +526,12 @@ specifies `TPERIOD + 1` but the zero-period case has no separate silicon trace.
 Reset disables the timer while preserving the count and period registers.
 [Programming Reference 2.4, chapter 5](https://www.analog.com/media/en/dsp-documentation/processor-manuals/ADSP-2136x_2137x_214xx_pgr_rev2.4.pdf#page=243)
 
+Type 17a immediate and Type 5a data-register writes can update TIMEN with
+the same deadlines in Classic and full-width VISA. PEx selects the shared
+transfer. The installed fixture checks reserved-bit preservation, a PEy-only
+predicate, the two timer effect clocks, exact snapshot replay and refusal
+before a change to another documented MODE2 control.
+
 Nominal execution and vector-refill cycles advance the timer internally.
 The owner uses `timer_expiry_in` and `clock_core_timer` for CCLK edges during
 IDLE or an external stall, without charging those edges to instruction
@@ -1501,7 +1507,12 @@ immediate RTI with parallel or ELSE compute. P6 fixtures also qualify the
 delayed form, including a change to the sampled pin after issue, both
 slot effects, source acknowledgement and snapshot replay. IRQ2 immediate
 cases check the automatic status save with the default MMASK and with
-PEYEN retained. Delayed RTI with a saved status frame remains unqualified.
+PEYEN retained. The core refuses a taken RTI (DB) or JUMP (CI) (DB)
+from an IRQx or core timer handler that owns an automatic status frame.
+ADI documents incorrect status popping for those forms on ADSP-21489
+revisions 0.2 and 0.3. The timer fixture checks zero retirement, unchanged
+stack and timer state, and snapshot replay at both affected exits.
+[ADSP-21489 anomaly 15000002](https://www.analog.com/media/en/dsp-documentation/integrated-circuit-anomalies/ADSP-21483_21486_21487_21488_21489_SHARC-anomaly.pdf#page=3)
 Classic Type 5a transfers read FADDR and DADDR into data registers in
 linear code and qualified slots of a direct Classic delayed JUMP.
 Installed fixtures check the two ordinary stage distances, Fetch1 into
