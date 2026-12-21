@@ -1571,6 +1571,10 @@ Classic Type 15a DM stores also accept FADDR and DADDR with 32-bit
 immediate offsets and normal-word destinations. The installed fixture
 checks negative and positive offsets, unchanged DAG state, both SIMD
 lanes, and the exact samples during taken and untaken delayed jumps.
+Register-premodified Type 3a DM stores accept the same sources. A negative
+DAG modifier selects the effective address without updating either DAG
+register. The installed DADDR fixture checks both predicate outcomes for
+each SIMD lane and the same samples under grouped and stepped retirement.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
