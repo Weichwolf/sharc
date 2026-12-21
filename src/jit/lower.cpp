@@ -1255,13 +1255,9 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
                                 multiplier_register_product(compute) ||
                                 (compute.kind == ComputeKind::shifter &&
                                  std::ranges::contains(pipeline_shifts, compute.opcode));
-  const bool classic_pipeline =
-      instruction.instruction_set == InstructionSet::isa && pipeline_compute;
-  const bool visa_pipeline = instruction.instruction_set == InstructionSet::visa &&
-                             instruction.bits == full_instruction_bits && fixed_pipeline;
   const bool pipeline_read = pipeline_address_register(move.source) &&
-                             data_register(move.destination) && !move.swap &&
-                             (classic_pipeline || visa_pipeline);
+                             data_register(move.destination) && !move.swap && pipeline_compute &&
+                             instruction.bits == full_instruction_bits;
   const bool readable = ordinary_ureg(move.source) || move.source == px_register ||
                         readable_control_register(move.source) || pipeline_read;
   const bool writable = writable_ureg(move.destination) || writes_mode_value(instruction) ||

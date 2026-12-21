@@ -1556,24 +1556,25 @@ transfer write priority on an aliased destination, arithmetic flags, SISD
 and SIMD, and the redirected stage samples in bounded execution. The linear
 mixed-width Decode case also checks its compact successor. A selected
 first-slot Decode read on a taken VISA jump stops before its ALU effect.
-Classic Type 5a also admits qualified FADDR and DADDR reads with parallel
-register-count LSHIFT, ASHIFT, ROT, OR LSHIFT and OR ASHIFT. The installed
-tests check directional counts, signed fill, rotate wrap and transfer
+Classic and full-width linear VISA Type 5a also admit qualified FADDR and
+DADDR reads with parallel register-count LSHIFT, ASHIFT, ROT, OR LSHIFT
+and OR ASHIFT. The installed tests check directional counts, signed fill,
+rotate wrap and transfer
 priority on the aliased destination. The OR cases preserve the old
 combined destination and derive SZ from the combined result. Both
 numerical modes check exact retirement and snapshot replay.
-Classic Type 5a also pairs these register reads with floating FADD and FSUB.
+Both instruction sets also pair these register reads with floating FADD and FSUB.
 Installed SISD and SIMD cases compare the old input, ALU type and sign
 flags, the aliased move result, both predicates and exact saved-state replay
 in Strict and FastFP32.
 Floating average, absolute sum and absolute difference use the same port
 and predicate rules. Installed tests check each arithmetic result and
 sign in both lanes, including an aliased move and snapshot replay.
-Floating minimum, maximum and clipping retain the same Classic transfer
+Floating minimum, maximum and clipping retain the same transfer
 priority. The installed cases compare both lane results and flags, the
 bounded pipeline sample and snapshot replay in both numerical modes.
-Classic Type 5a pairs these address reads with floating PASS, NEG, ABS and
-COPYSIGN. Installed cases check the old operands, selected lane results,
+Classic and full-width VISA Type 5a pair these address reads with floating
+PASS, NEG, ABS and COPYSIGN. Installed cases check the old operands, selected lane results,
 sign and input-sign flags, address transfer and snapshot replay.
 A parallel floating product preserves the earlier ALU flags and sets the
 multiplier sign according to the old operand values.

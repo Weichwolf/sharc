@@ -525,7 +525,26 @@ struct LinearPipelineStream {
   sharc::InstructionSet instruction_set;
   std::uint32_t entry, continuation, sampled_address;
   bool fetch{}, compact_successor{};
+
+  [[nodiscard]] std::uint32_t successor() const {
+    return entry + (instruction_set == sharc::InstructionSet::visa ? 3U : 1U);
+  }
 };
+
+LinearPipelineStream full_width_stream(sharc::InstructionSet set, bool fetch) {
+  if (set == sharc::InstructionSet::visa) {
+    return {.instruction_set = set,
+            .entry = visa_linear_entry,
+            .continuation = visa_linear_entry + 6,
+            .sampled_address = visa_linear_entry + (fetch ? 12U : 6U),
+            .fetch = fetch};
+  }
+  return {.instruction_set = set,
+          .entry = start,
+          .continuation = start + 2,
+          .sampled_address = start + (fetch ? 4U : 2U),
+          .fetch = fetch};
+}
 
 void verify_pipeline_compute(sharc::Core &core,
                              LinearCase input,
@@ -549,8 +568,7 @@ void verify_pipeline_compute(sharc::Core &core,
               actual.stky == initial_lane.stky && actual.data[0][3] == 2 * one,
           "Pipeline read or parallel ADD changed its predicate, old operand or transfer priority");
   }
-  const auto width = stream.instruction_set == sharc::InstructionSet::visa ? 3U : 1U;
-  check(output.pc == stream.entry + width && fixture::completed(core.run(1), 1, 1) &&
+  check(output.pc == stream.successor() && fixture::completed(core.run(1), 1, 1) &&
             core.registers().pc == stream.continuation,
         "The continuation after a parallel pipeline read changed");
   const auto exact = core.state();
@@ -798,8 +816,12 @@ constexpr std::array pipeline_shifts{
         .opcode = 0x24000, .answers = {0x00550055, 0xe0550055}, .left_flags = shift_overflow},
 };
 
-void verify_pipeline_shift(sharc::Core &core, PipelineShift shift, bool fetch, LinearCase input) {
-  seed_parallel(core, input);
+void verify_pipeline_shift(sharc::Core &core,
+                           PipelineShift shift,
+                           LinearCase input,
+                           const LinearPipelineStream &stream) {
+  seed_parallel(core, input, stream.entry, stream.instruction_set);
+  const auto fetch = stream.fetch;
   constexpr std::array<std::uint32_t, 2> operands{0x40000000, 0x80000000};
   constexpr std::array<std::uint32_t, 2> counts{2, 0xfffffffe};
   constexpr auto old_shift_sign = 0x2000U;
@@ -822,7 +844,7 @@ void verify_pipeline_shift(sharc::Core &core, PipelineShift shift, bool fetch, L
     auto expected = prior.data;
     if (selected) {
       if (fetch) { expected[0][2] = shift.answers[lane] * one; }
-      expected[0][fetch ? 0 : 1] = (start + (fetch ? 4 : 2)) * one;
+      expected[0][fetch ? 0 : 1] = stream.sampled_address * one;
     }
     const auto status = selected
                             ? (prior.astat & ~old_shift_sign) | (lane == 0 ? shift.left_flags : 0U)
@@ -830,7 +852,8 @@ void verify_pipeline_shift(sharc::Core &core, PipelineShift shift, bool fetch, L
     check(actual.data == expected && actual.astat == status && actual.stky == prior.stky,
           "Parallel pipeline shift lost old input, raw data priority or selected flags");
   }
-  check(after.pc == start + 1 && fixture::completed(core.run(1), 1, 1),
+  check(after.pc == stream.successor() && fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pc == stream.continuation,
         "Parallel pipeline shift changed its continuation");
   const auto exact = core.state();
   core.restore(saved);
@@ -839,23 +862,25 @@ void verify_pipeline_shift(sharc::Core &core, PipelineShift shift, bool fetch, L
 }
 
 void verify_pipeline_shift_programs(const sharc::CompileOptions &options,
+                                    sharc::InstructionSet set,
                                     bool prepare_only,
                                     bool install_only) {
   for (const auto shift : pipeline_shifts) {
     for (const auto move : {fetch_shift, decode_shift}) {
-      fixture::Program program(std::array{move | shift.opcode, nop, nop, nop, nop});
+      const auto stream = full_width_stream(set, move == fetch_shift);
+      auto program = parallel_pipeline_program(move | shift.opcode, stream);
       if (prepare_only) {
         static_cast<void>(sharc::Core::lower(program.code, options));
         continue;
       }
       const auto image = sharc::Core::compile(program.code, options);
       sharc::Core core(program.memory(), options.mode);
+      core.reset(stream.entry, stream.instruction_set);
       static_cast<void>(core.install(image, fixture::Program::variant_id));
       if (install_only) { continue; }
       for (const auto mode : {0U, simd}) {
         for (unsigned mask = 0; mask < 4; ++mask) {
-          verify_pipeline_shift(
-              core, shift, move == fetch_shift, {.mode = mode, .predicates = mask});
+          verify_pipeline_shift(core, shift, {.mode = mode, .predicates = mask}, stream);
         }
       }
     }
@@ -955,8 +980,11 @@ std::uint32_t expected_pipeline_float_status(const FloatingParallel &form,
          ((form.input_sign_lanes & lane_mask) != 0 ? input_sign : 0U);
 }
 
-void verify_pipeline_float(sharc::Core &core, FloatingParallel form, LinearCase input) {
-  core.reset(start);
+void verify_pipeline_float(sharc::Core &core,
+                           FloatingParallel form,
+                           LinearCase input,
+                           const LinearPipelineStream &stream) {
+  core.reset(stream.entry, stream.instruction_set);
   auto before = core.registers();
   before.mode1 = input.mode;
   constexpr std::array left_add{0x3fc0000000ULL, 0xc088000000ULL}; // 1.5, -4.25.
@@ -974,7 +1002,7 @@ void verify_pipeline_float(sharc::Core &core, FloatingParallel form, LinearCase 
   const auto snapshot = core.save();
   check(fixture::completed(core.run(1), 1, 1), "Pipeline floating compute changed the issue clock");
   const auto &after = core.registers();
-  const auto address = std::uint64_t{start + (form.fetch ? 4U : 2U)} << raw_bits;
+  const auto address = std::uint64_t{stream.sampled_address} << raw_bits;
   const auto destination = form.fetch ? 0U : 1U;
   for (unsigned lane = 0; lane < 2; ++lane) {
     const auto &wanted = before.pe[lane];
@@ -989,7 +1017,8 @@ void verify_pipeline_float(sharc::Core &core, FloatingParallel form, LinearCase 
               actual.stky == wanted.stky,
           "Pipeline floating compute lost old operands, flags or aliased transfer priority");
   }
-  check(after.pc == start + 1 && fixture::completed(core.run(1), 1, 1),
+  check(after.pc == stream.successor() && fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pc == stream.continuation,
         "The continuation after the floating packet changed");
   const auto exact = core.state();
   core.restore(snapshot);
@@ -998,21 +1027,24 @@ void verify_pipeline_float(sharc::Core &core, FloatingParallel form, LinearCase 
 }
 
 void verify_pipeline_float_programs(const sharc::CompileOptions &options,
+                                    sharc::InstructionSet set,
                                     bool prepare_only,
                                     bool install_only) {
   for (const auto form : floating_cases) {
-    fixture::Program program(std::array{form.word, nop, nop, nop, nop});
+    const auto stream = full_width_stream(set, form.fetch);
+    auto program = parallel_pipeline_program(form.word, stream);
     if (prepare_only) {
       static_cast<void>(sharc::Core::lower(program.code, options));
       continue;
     }
     const auto image = sharc::Core::compile(program.code, options);
     sharc::Core core(program.memory(), options.mode);
+    core.reset(stream.entry, stream.instruction_set);
     static_cast<void>(core.install(image, fixture::Program::variant_id));
     if (install_only) { continue; }
     for (const auto mode : {0U, simd}) {
       for (unsigned mask = 0; mask < 4; ++mask) {
-        verify_pipeline_float(core, form, {.mode = mode, .predicates = mask});
+        verify_pipeline_float(core, form, {.mode = mode, .predicates = mask}, stream);
       }
     }
   }
@@ -1078,9 +1110,10 @@ constexpr std::array fixed_products{
 
 void verify_pipeline_product(sharc::Core &core,
                              const FixedProduct &form,
-                             bool fetch,
-                             LinearCase input) {
-  core.reset(start);
+                             LinearCase input,
+                             const LinearPipelineStream &stream) {
+  core.reset(stream.entry, stream.instruction_set);
+  const auto fetch = stream.fetch;
   auto before = core.registers();
   before.mode1 = input.mode;
   constexpr std::array left{0xf0000001ULL, 0x00000003ULL};
@@ -1099,7 +1132,7 @@ void verify_pipeline_product(sharc::Core &core,
   const auto snapshot = core.save();
   check(fixture::completed(core.run(1), 1, 1), "Parallel fixed product changed the issue clock");
   const auto after = core.registers();
-  const auto address = std::uint64_t{start + (fetch ? 4U : 2U)} << raw_bits;
+  const auto address = std::uint64_t{stream.sampled_address} << raw_bits;
   for (unsigned lane = 0; lane < 2; ++lane) {
     auto wanted = before.pe[lane];
     const bool active = lane == 0 || input.mode == simd;
@@ -1113,7 +1146,8 @@ void verify_pipeline_product(sharc::Core &core,
     check(after.pe[lane] == wanted,
           "Parallel fixed product changed old operands, flags, lane mask or transfer");
   }
-  check(after.pc == start + 1 && fixture::completed(core.run(1), 1, 1),
+  check(after.pc == stream.successor() && fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pc == stream.continuation,
         "The continuation after the fixed product changed");
   const auto exact = core.state();
   core.restore(snapshot);
@@ -1122,6 +1156,7 @@ void verify_pipeline_product(sharc::Core &core,
 }
 
 void verify_pipeline_product_programs(const sharc::CompileOptions &options,
+                                      sharc::InstructionSet set,
                                       bool prepare_only,
                                       bool install_only) {
   constexpr auto multiplier = std::uint64_t{1} << 20;
@@ -1129,20 +1164,22 @@ void verify_pipeline_product_programs(const sharc::CompileOptions &options,
   for (const bool fetch : {true, false}) {
     const auto read = fetch ? read_fetch : read_decode;
     const auto registers = fetch ? 0x203U : 0x213U;
+    const auto stream = full_width_stream(set, fetch);
     for (const auto &form : fixed_products) {
       const auto word = read | multiplier | (form.opcode << opcode_shift) | registers;
-      fixture::Program program(std::array{word, nop, nop, nop, nop});
+      auto program = parallel_pipeline_program(word, stream);
       if (prepare_only) {
         static_cast<void>(sharc::Core::lower(program.code, options));
         continue;
       }
       const auto image = sharc::Core::compile(program.code, options);
       sharc::Core core(program.memory(), options.mode);
+      core.reset(stream.entry, stream.instruction_set);
       static_cast<void>(core.install(image, fixture::Program::variant_id));
       if (install_only) { continue; }
       for (const auto mode : {0U, simd}) {
         for (unsigned mask = 0; mask < 4; ++mask) {
-          verify_pipeline_product(core, form, fetch, {.mode = mode, .predicates = mask});
+          verify_pipeline_product(core, form, {.mode = mode, .predicates = mask}, stream);
         }
       }
     }
@@ -1588,9 +1625,11 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_mixed_pipeline(options, prepare_only, install_only);
   verify_visa_pipeline_compute(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
-  verify_pipeline_shift_programs(options, prepare_only, install_only);
-  verify_pipeline_float_programs(options, prepare_only, install_only);
-  verify_pipeline_product_programs(options, prepare_only, install_only);
+  for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+    verify_pipeline_shift_programs(options, set, prepare_only, install_only);
+    verify_pipeline_float_programs(options, set, prepare_only, install_only);
+    verify_pipeline_product_programs(options, set, prepare_only, install_only);
+  }
   verify_dm_programs(options, prepare_only, install_only);
   verify_dm_parallel_programs(options, prepare_only, install_only);
   verify_dm_delayed_programs(options, prepare_only, install_only);
