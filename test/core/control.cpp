@@ -1181,6 +1181,127 @@ void cache_rejects_program_follower() {
         "a PM follower retired or changed the flush before the refused access");
 }
 
+constexpr std::uint32_t cadis = 1U << 4;
+constexpr std::uint32_t timen = 1U << 5;
+constexpr std::uint64_t set_cadis = 0x140400000010;
+constexpr std::uint64_t clear_cadis = 0x142400000010;
+constexpr std::uint64_t toggle_cadis = 0x144400000010;
+
+void check_cache_mode_changes(sharc::Core &core) {
+  constexpr unsigned count = 100;
+  auto initial = core.registers();
+  const auto original_mode = initial.mode2;
+  initial.tcount = count;
+  core.set_registers(initial);
+  const auto start = core.save();
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().mode2 == (original_mode | cadis | timen) &&
+            core.registers().tcount == count && core.instruction_cache().known_empty,
+        "Immediate MODE2 write did not publish CADIS and TIMEN together");
+  check(fixture::completed(core.run(4), 4, 4) && core.registers().tcount == count - 3 &&
+            core.instruction_cache().known_empty,
+        "Disabled cache filled or the unchanged CADIS write blocked its following PM read");
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().mode2 == original_mode &&
+            core.registers().tcount == count - 4 && core.instruction_cache().known_empty,
+        "Clearing CADIS or TIMEN changed cache contents or the timer stop clock");
+  check(fixture::completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+        "The re-enabled cache missed the next possible fill");
+  const auto filled = core.save();
+  const auto result = core.run(3);
+  const auto stopped = core.state();
+  check(fixture::completed(result, 3, 3) && core.registers().mode2 == (original_mode | cadis) &&
+            !core.instruction_cache().known_empty && !core.instruction_cache().invalidation_pending,
+        "Toggling CADIS invalidated the existing cache contents");
+  core.restore(filled);
+  check(fixture::completed(core.run(1), 1, 1), "Could not save the CADIS follower boundary");
+  const auto pending = core.save();
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == stopped,
+        "The CADIS follower changed across a split run");
+  core.restore(pending);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == stopped &&
+            !core.instruction_cache().known_empty,
+        "Restoring the CADIS follower lost its cache state");
+  core.restore(start);
+  check(fixture::completed(core.run(11), 11, 11) && core.state() == stopped &&
+            !core.instruction_cache().known_empty,
+        "A grouped MODE2 run differed from the split cache and timer execution");
+}
+
+void check_cache_mode_follower(sharc::Core &core, bool disabling) {
+  constexpr unsigned instruction_bits = 48;
+  auto initial = core.registers();
+  initial.mode2 = disabling ? 0 : cadis;
+  initial.pe[0].data[0][2] = 0;
+  core.set_registers(initial);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().mode2 == (disabling ? cadis : 0),
+        "The cache mode change did not retire before its refused PM follower");
+  const auto pending = core.save();
+  const auto before = core.registers();
+  for (unsigned replay = 0; replay < 2; ++replay) {
+    const auto result = core.run(1);
+    check(result.has_fault && result.fault.address == before.pc &&
+              result.fault.instruction == pm_load &&
+              result.fault.instruction_bits == instruction_bits &&
+              result.fault.detail.find("CADIS change") != std::string::npos &&
+              result.progress == sharc::Progress{} && core.registers() == before &&
+              core.instruction_cache().known_empty,
+          "A PM follower after enabling or disabling the cache retired or affected state");
+    core.restore(pending);
+  }
+}
+
+void cache_mode_transfers() {
+  constexpr std::uint32_t base = fixture::code_address;
+  constexpr std::uint32_t visa = 0x124000;
+  constexpr std::uint64_t nop = 0;
+  constexpr unsigned disable_index = 11;
+  constexpr unsigned enable_index = 13;
+  constexpr unsigned visa_width = 3;
+  constexpr unsigned mode2 = 0x74;
+  constexpr std::uint64_t write_mode2 = 0x703f3a000000; // MODE2 = R2.
+  constexpr std::array words{fixture::immediate(mode2, cadis | timen),
+                             nop,
+                             pm_load,
+                             set_cadis,
+                             pm_load,
+                             clear_cadis | timen,
+                             nop,
+                             pm_load,
+                             toggle_cadis,
+                             nop,
+                             pm_load,
+                             set_cadis,
+                             pm_load,
+                             write_mode2,
+                             pm_load};
+  auto program = cache_program(words, base);
+  sharc::CodeSpan parcels;
+  for (auto word : words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa, parcels.parcels);
+  auto &entries = program.code.variants.front().entries;
+  entries.insert(entries.end(),
+                 {base + disable_index,
+                  base + enable_index,
+                  visa,
+                  visa + (disable_index * visa_width),
+                  visa + (enable_index * visa_width)});
+  for (auto mode : {sharc::ExecutionMode::strict, sharc::ExecutionMode::fast_fp32}) {
+    const auto native = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    for (auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      const auto entry = set == sharc::InstructionSet::isa ? base : visa;
+      const auto width = set == sharc::InstructionSet::isa ? 1U : visa_width;
+      core.reset(entry, set);
+      check_cache_mode_changes(core);
+      core.reset(entry + (disable_index * width), set);
+      check_cache_mode_follower(core, true);
+      core.reset(entry + (enable_index * width), set);
+      check_cache_mode_follower(core, false);
+    }
+  }
+}
+
 void counted_turn_index_updates() {
   constexpr std::uint64_t counted_do = 0x0c0007000006;
   constexpr std::uint64_t modify_i0 = 0x160000000002;
@@ -2145,6 +2266,7 @@ void additional_sequencer_cases() {
   outer_fractional_range();
   cache_invalidation();
   cache_rejects_program_follower();
+  cache_mode_transfers();
   cache_observes_grouped_parallel_reads();
   cache_observes_grouped_parallel_reads(true);
   linear_dag_parallel_loop_grants();
@@ -8219,6 +8341,7 @@ int main(int argc, char **argv) {
       cache_observes_grouped_parallel_reads();
       cache_observes_grouped_parallel_reads(true);
       cache_rejects_program_follower();
+      cache_mode_transfers();
       linear_dag_parallel_loop_grants();
     } else if (option == "--visa-carry-loops") {
       visa_carry_loops();

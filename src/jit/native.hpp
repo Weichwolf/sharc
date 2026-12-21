@@ -107,6 +107,8 @@ inline constexpr std::uint32_t lirptl_pointer_mask = lirptl_latch_mask << lirptl
 inline constexpr std::uint8_t owner_yield_event = 1;
 inline constexpr std::uint8_t code_write_event = 2;
 inline constexpr std::uint8_t timer_mode_event = 4;
+inline constexpr std::uint8_t cache_mode_event = 8;
+inline constexpr std::uint32_t cache_disable = 1U << 4;
 
 [[nodiscard]] constexpr std::size_t mr_slot(unsigned lane, unsigned bank, unsigned limb) {
   return accumulator_slot + (((std::size_t{lane} * accumulator_banks) + bank) * accumulator_limbs) +
@@ -264,7 +266,7 @@ enum class NativeExit : std::uint8_t {
   interrupt_clear_indirect,
   invalid_interrupt_clear,
   reduced_interrupt_return,
-  unsupported_timer_mode_write
+  unsupported_mode2_write
 };
 using NativeEntry = void (*)(void **, std::uint64_t *);
 using RegisterPointers = std::vector<void *>;

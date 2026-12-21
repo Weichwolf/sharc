@@ -525,13 +525,15 @@ struct ModeMaskEffect {
   }
 };
 
+enum class CacheFollower : std::uint8_t { unrestricted, flush, mode_change };
+
 struct CacheControl {
   std::uint64_t invalidate_at{};
-  std::uint8_t forbid_program_access{};
+  CacheFollower follower{};
   bool may_contain_entries{};
 
   [[nodiscard]] bool needs_step(std::uint64_t now) const {
-    return forbid_program_access != 0 || invalidate_at > now;
+    return follower != CacheFollower::unrestricted || invalidate_at > now;
   }
 };
 
@@ -623,7 +625,7 @@ struct Core::Impl {
     pointers[detail::earlier_mode_mask_slot] = &mode_mask_effect.earlier.previous;
     pointers[detail::earlier_mode_mask_effect_slot] = &mode_mask_effect.earlier.deadline;
     pointers[detail::lirptl_mask_effect_slot] = &lirptl_mask_effect;
-    pointers[detail::cache_follower_slot] = &cache.forbid_program_access;
+    pointers[detail::cache_follower_slot] = &cache.follower;
     pointers[detail::timer_period_slot] = &state.registers.tperiod;
     pointers[detail::timer_count_slot] = &state.registers.tcount;
     pointers[detail::io_slot] = &memory.io;
@@ -816,8 +818,9 @@ struct Core::Impl {
         result = encoded_failure(
             control, "MODE1 write needs qualified data controls and a mode-independent successor");
         break;
-      case detail::NativeExit::unsupported_timer_mode_write:
-        result = encoded_failure(control, "MODE2 transfer changes a control other than TIMEN");
+      case detail::NativeExit::unsupported_mode2_write:
+        result =
+            encoded_failure(control, "MODE2 transfer changes a control other than TIMEN or CADIS");
         break;
       case detail::NativeExit::unsupported_lirptl_write:
         result = encoded_failure(control, "LIRPTL write overlaps interrupt activity");
@@ -826,11 +829,10 @@ struct Core::Impl {
         result = encoded_failure(control, "FADDR or DADDR read during a loop or delayed transfer");
         break;
       case detail::NativeExit::invalid_cache_follower:
-        result = fail(FaultReason::unsupported_feature,
-                      "program data access immediately after FLUSH CACHE");
-        result.fault.instruction = control[detail::fault_instruction];
-        result.fault.instruction_bits = detail::full_instruction_bits;
-        state.fault = result.fault;
+        result = encoded_failure(control,
+                                 cache.follower == CacheFollower::mode_change
+                                     ? "program data access immediately after a CADIS change"
+                                     : "program data access immediately after FLUSH CACHE");
         break;
       case detail::NativeExit::undeclared:
         result = fail(FaultReason::undeclared_entry, "execution reached an undeclared instruction");
@@ -2106,7 +2108,11 @@ std::optional<RunResult> Core::Impl::native_stop(const detail::ControlWords &con
 }
 
 void Core::Impl::observe_cache(const detail::ControlWords &control, Progress retired) {
-  if (retired.instructions != 0) { cache.forbid_program_access = 0; }
+  if (retired.instructions != 0) { cache.follower = CacheFollower::unrestricted; }
+  if ((owner_events & detail::cache_mode_event) != 0) {
+    cache.follower = CacheFollower::mode_change;
+    owner_events &= static_cast<std::uint8_t>(~detail::cache_mode_event);
+  }
   const auto now = state.progress.base_cycles;
   if (cache.invalidate_at != 0 && cache.invalidate_at <= now) {
     cache.may_contain_entries = false;
@@ -2116,7 +2122,7 @@ void Core::Impl::observe_cache(const detail::ControlWords &control, Progress ret
   const auto latency = control[detail::cache_flush_latency];
   if (latency != 0) {
     cache.invalidate_at = now + std::min(latency, std::numeric_limits<std::uint64_t>::max() - now);
-    cache.forbid_program_access = 1;
+    cache.follower = CacheFollower::flush;
   }
 }
 
@@ -2244,13 +2250,14 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
     progress.base_cycles += retired.base_cycles;
     state.progress.instructions += retired.instructions;
     state.progress.base_cycles += retired.base_cycles;
+    constexpr auto mode2_events = detail::timer_mode_event | detail::cache_mode_event;
+    const bool mode2_transition = (owner_events & mode2_events) != 0;
     observe_cache(control, retired);
-    const bool timer_transition = (owner_events & detail::timer_mode_event) != 0;
     const bool timer_expired = observe_timer(control, retired, previous_count, previous_period);
     remember_resume(control);
     if (const auto result = native_stop(control, progress)) { return *result; }
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
-    const bool can_continue = continue_after(reason, single_step || timer_transition, retired);
+    const bool can_continue = continue_after(reason, single_step || mode2_transition, retired);
     if (timer_interrupt_on_return(timer_expired)) { return yield(progress); }
     if (!can_continue || owner_events != 0 || progress.instructions == instructions ||
         progress.base_cycles >= cycles) {
