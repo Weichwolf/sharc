@@ -1545,6 +1545,10 @@ check masks, postmodify, grouped and stepped retirement, replay and
 the ordinary sample after an untaken branch. Buffered, remaining
 delayed, VISA and PM forms remain open. The simulator probes give
 separately qualified expectations for the program-fetch cache conflict.
+Classic Type 15a DM stores also accept FADDR and DADDR with 32-bit
+immediate offsets and normal-word destinations. The installed fixture
+checks negative and positive offsets, unchanged DAG state, both SIMD
+lanes, and the exact samples during taken and untaken delayed jumps.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
