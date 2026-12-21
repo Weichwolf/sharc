@@ -468,6 +468,8 @@ conflict-dependent fetch timing and delay-slot forms remain open.
 
 Classic and full-width VISA MODE2 bit operations and qualified immediate and
 data-register transfers change CADIS without invalidating retained entries.
+A compact VISA Type 17b immediate or Type 5b data-register transfer supports
+the same qualified changes.
 A change prevents a PM data access in the immediately following instruction
 (Programming Reference 2.4, pp. 4-89–4-90). Once disabled, PM reads do not
 mark the cache as possibly filled. Installed fixtures cover both execution
@@ -539,6 +541,9 @@ the same deadlines in Classic and full-width VISA. PEx selects the shared
 transfer. The installed fixture checks reserved-bit preservation, a PEy-only
 predicate, the two timer effect clocks, exact snapshot replay and refusal
 before a change to another documented MODE2 control.
+Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
+16-/32-/48-bit fixture checks the resulting count and the CADIS follower
+constraint in both execution modes.
 
 Nominal execution and vector-refill cycles advance the timer internally.
 The owner uses `timer_expiry_in` and `clock_core_timer` for CCLK edges during

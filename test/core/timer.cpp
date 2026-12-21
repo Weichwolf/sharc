@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <limits>
 #include <sharc/core.hpp>
+#include <sharc/memory.hpp>
 
 namespace {
 using fixture::check;
@@ -143,6 +144,72 @@ void timer_mode_transfers(sharc::ExecutionMode mode) {
               refusal.fault.instruction == invalid && refusal.progress == sharc::Progress{} &&
               core.registers() == stopped.registers,
           "Unsupported MODE2 changes did not stop before timer or cache effects");
+  }
+}
+
+void compact_cache_timer_modes(sharc::ExecutionMode mode) {
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint32_t cache_disable = 1U << 4;
+  constexpr std::uint32_t timer_enable = 1U << 5;
+  constexpr std::uint32_t condition_equal = 1U;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t count = 8;
+  constexpr unsigned full_bits = 48;
+  constexpr std::uint32_t pm_address = 0x94000;
+  constexpr std::uint64_t pm_load = 0x120000000000 | pm_address;
+  constexpr std::array<std::uint16_t, 8> parcels{0x0ff4,
+                                                 0x0030, // MODE2 = CADIS | TIMEN (32-bit Type 17b).
+                                                 0x0001, // 16-bit NOP.
+                                                 0x7001,
+                                                 0x3a3f, // IF EQ MODE2 = R2 (32-bit Type 5b).
+                                                 0x1200,
+                                                 0x0009,
+                                                 0x4000};
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, visa, parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(visa);
+  variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
+                                    .first = pm_address,
+                                    .count = 2,
+                                    .storage_id = fixture::Program::storage_id,
+                                    .byte_stride = fixture::Program::word_bytes,
+                                    .writable = false,
+                                    .initialized = true});
+  const auto native = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  (void)core.install(native, fixture::Program::variant_id);
+  core.reset(visa, sharc::InstructionSet::visa);
+  auto initial = core.registers();
+  initial.mode1 = simd;
+  initial.pe[1].astat = condition_equal;
+  initial.tcount = count;
+  core.set_registers(initial);
+  const auto enabled = initial.mode2 | cache_disable | timer_enable;
+  check(completed(core.run(2), 2, 2) && core.registers().pc == visa + 3 &&
+            core.registers().mode2 == enabled && core.registers().tcount == count,
+        "Compact MODE2 immediate did not publish both controls over mixed instruction widths");
+  const auto before = core.save();
+  check(completed(core.run(2), 2, 2) && core.registers().pc == visa + 8 &&
+            core.registers().mode2 == enabled && core.registers().tcount == count - 2 &&
+            core.instruction_cache().known_empty,
+        "A PEy-only compact MODE2 move changed CADIS, TIMEN or the following PM read");
+  core.restore(before);
+  auto selected = core.registers();
+  selected.pe[0].astat = condition_equal;
+  selected.pe[0].data[0][2] = 0;
+  core.set_registers(selected);
+  check(completed(core.run(1), 1, 1) && core.registers().pc == visa + 5 &&
+            core.registers().mode2 == initial.mode2 && core.registers().tcount == count - 1,
+        "The selected compact MODE2 transfer failed to clear CADIS and TIMEN at issue");
+  const auto pending = core.save();
+  for (unsigned replay = 0; replay < 2; ++replay) {
+    const auto stopped = core.run(1);
+    check(stopped.has_fault && stopped.fault.address == visa + 5 &&
+              stopped.fault.instruction_bits == full_bits && stopped.fault.instruction == pm_load &&
+              stopped.progress == sharc::Progress{} && core.instruction_cache().known_empty,
+          "The compact MODE2 transfer did not keep its refused PM follower across replay");
+    core.restore(pending);
   }
 }
 
@@ -421,6 +488,7 @@ int main() {
     for (const auto mode : fixture::numeric_modes) {
       programmed_timer(mode);
       timer_mode_transfers(mode);
+      compact_cache_timer_modes(mode);
       parallel_timer_transfer(mode);
       idle_interrupts(mode);
       refuse_delayed_timer_exit(mode);
