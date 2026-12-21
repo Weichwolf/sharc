@@ -503,8 +503,11 @@ constexpr auto fetch_shift = read_fetch | 0x200203;
 // IF EQ R1 = LSHIFT R1 BY R3 (DADDR and the shifter both write R1).
 constexpr auto decode_shift = read_decode | 0x200113;
 
-void seed_parallel(sharc::Core &core, LinearCase input) {
-  core.reset(start);
+void seed_parallel(sharc::Core &core,
+                   LinearCase input,
+                   std::uint32_t entry = start,
+                   sharc::InstructionSet set = sharc::InstructionSet::isa) {
+  core.reset(entry, set);
   auto state = core.registers();
   state.mode1 = input.mode;
   for (unsigned lane = 0; lane < 2; ++lane) {
@@ -518,14 +521,23 @@ void seed_parallel(sharc::Core &core, LinearCase input) {
   core.set_registers(state);
 }
 
-void verify_pipeline_compute(sharc::Core &core, bool fetch, LinearCase input) {
-  seed_parallel(core, input);
+struct LinearPipelineStream {
+  sharc::InstructionSet instruction_set;
+  std::uint32_t entry, continuation, sampled_address;
+  bool fetch{}, compact_successor{};
+};
+
+void verify_pipeline_compute(sharc::Core &core,
+                             LinearCase input,
+                             const LinearPipelineStream &stream) {
+  seed_parallel(core, input, stream.entry, stream.instruction_set);
+  const auto fetch = stream.fetch;
   const auto before = core.registers();
   const auto saved = core.save();
   check(fixture::completed(core.run(1), 1, 1), "Parallel pipeline read changed its issue clock");
   const auto output = core.registers();
   const auto destination = fetch ? 0U : 1U;
-  const auto address = std::uint64_t{start + (fetch ? 4U : 2U)} << raw_bits;
+  const auto address = std::uint64_t{stream.sampled_address} << raw_bits;
   for (unsigned lane = 0; lane < 2; ++lane) {
     const auto &initial_lane = before.pe[lane];
     const auto &actual = output.pe[lane];
@@ -537,7 +549,9 @@ void verify_pipeline_compute(sharc::Core &core, bool fetch, LinearCase input) {
               actual.stky == initial_lane.stky && actual.data[0][3] == 2 * one,
           "Pipeline read or parallel ADD changed its predicate, old operand or transfer priority");
   }
-  check(output.pc == start + 1 && fixture::completed(core.run(1), 1, 1),
+  const auto width = stream.instruction_set == sharc::InstructionSet::visa ? 3U : 1U;
+  check(output.pc == stream.entry + width && fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pc == stream.continuation,
         "The continuation after a parallel pipeline read changed");
   const auto exact = core.state();
   core.restore(saved);
@@ -598,23 +612,24 @@ void verify_pipeline_compute_programs(const sharc::CompileOptions &options,
         continue;
       }
       for (unsigned mask = 0; mask < 4; ++mask) {
-        verify_pipeline_compute(core, word == fetch_add, {.mode = mode, .predicates = mask});
+        const bool fetch = word == fetch_add;
+        verify_pipeline_compute(core,
+                                {.mode = mode, .predicates = mask},
+                                {.instruction_set = sharc::InstructionSet::isa,
+                                 .entry = start,
+                                 .continuation = start + 2,
+                                 .sampled_address = start + (fetch ? 4U : 2U),
+                                 .fetch = fetch});
       }
     }
   }
 }
 
-struct ParallelDmStream {
-  sharc::InstructionSet instruction_set;
-  std::uint32_t entry, continuation, sampled_address;
-  bool fetch{}, compact_successor{};
-};
-
 void verify_dm_parallel(sharc::Core &core,
                         DmWords &ram,
                         LinearCase input,
                         bool premodified,
-                        const ParallelDmStream &stream) {
+                        const LinearPipelineStream &stream) {
   core.reset(stream.entry, stream.instruction_set);
   auto before = core.registers();
   before.mode1 = input.mode;
@@ -654,14 +669,14 @@ void verify_dm_parallel(sharc::Core &core,
         "A bounded fixed ADD and pipeline store changed the final state");
 }
 
-fixture::Program parallel_dm_program(std::uint64_t store, const ParallelDmStream &stream) {
+fixture::Program parallel_pipeline_program(std::uint64_t word, const LinearPipelineStream &stream) {
   constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint64_t compact_immediate = 0x0f88002a0000; // R8 = 42.
   if (stream.instruction_set == sharc::InstructionSet::isa) {
-    return fixture::Program(std::array{store, nop, nop, nop});
+    return fixture::Program(std::array{word, nop, nop, nop});
   }
   sharc::CodeSpan span;
-  fixture::append(span, store);
+  fixture::append(span, word);
   if (stream.compact_successor) {
     fixture::append(span, compact_nop, fixture::Width::short_word);
     fixture::append(span, compact_immediate, fixture::Width::wide_word);
@@ -680,29 +695,29 @@ void verify_dm_parallel_programs(const sharc::CompileOptions &options,
   constexpr auto add = fixture::add(6, 1, 2) & compute_field;
   constexpr std::uint64_t decode_register_low_bit = 1ULL << 23;
   constexpr auto visa = sharc::InstructionSet::visa;
-  constexpr std::array streams{ParallelDmStream{.instruction_set = sharc::InstructionSet::isa,
-                                                .entry = start,
-                                                .continuation = start + 2,
-                                                .sampled_address = start + 2},
-                               ParallelDmStream{.instruction_set = visa,
-                                                .entry = visa_linear_entry,
-                                                .continuation = visa_linear_entry + 6,
-                                                .sampled_address = visa_linear_entry + 6},
-                               ParallelDmStream{.instruction_set = visa,
-                                                .entry = visa_linear_entry,
-                                                .continuation = visa_linear_entry + 6,
-                                                .sampled_address = visa_linear_entry + 12,
-                                                .fetch = true},
-                               ParallelDmStream{.instruction_set = visa,
-                                                .entry = visa_linear_entry,
-                                                .continuation = visa_linear_entry + 4,
-                                                .sampled_address = visa_linear_entry + 4,
-                                                .compact_successor = true}};
+  constexpr std::array streams{LinearPipelineStream{.instruction_set = sharc::InstructionSet::isa,
+                                                    .entry = start,
+                                                    .continuation = start + 2,
+                                                    .sampled_address = start + 2},
+                               LinearPipelineStream{.instruction_set = visa,
+                                                    .entry = visa_linear_entry,
+                                                    .continuation = visa_linear_entry + 6,
+                                                    .sampled_address = visa_linear_entry + 6},
+                               LinearPipelineStream{.instruction_set = visa,
+                                                    .entry = visa_linear_entry,
+                                                    .continuation = visa_linear_entry + 6,
+                                                    .sampled_address = visa_linear_entry + 12,
+                                                    .fetch = true},
+                               LinearPipelineStream{.instruction_set = visa,
+                                                    .entry = visa_linear_entry,
+                                                    .continuation = visa_linear_entry + 4,
+                                                    .sampled_address = visa_linear_entry + 4,
+                                                    .compact_successor = true}};
   for (const auto &stream : streams) {
     for (const bool premodified : {false, true}) {
       auto store = add | (premodified ? premodified_decode : store_decode);
       if (stream.fetch) { store &= ~decode_register_low_bit; }
-      auto program = parallel_dm_program(store, stream);
+      auto program = parallel_pipeline_program(store, stream);
       program.code.variants.front().layout.regions.push_back(
           fixture::normal_region(dm_base, dm_cells, dm_id));
       if (prepare_only) {
@@ -720,6 +735,43 @@ void verify_dm_parallel_programs(const sharc::CompileOptions &options,
           verify_dm_parallel(
               core, ram, {.mode = mode, .predicates = predicates}, premodified, stream);
         }
+      }
+    }
+  }
+}
+
+void verify_visa_pipeline_compute(const sharc::CompileOptions &options,
+                                  bool prepare_only,
+                                  bool install_only) {
+  constexpr auto visa = sharc::InstructionSet::visa;
+  constexpr std::array streams{LinearPipelineStream{.instruction_set = visa,
+                                                    .entry = visa_linear_entry,
+                                                    .continuation = visa_linear_entry + 6,
+                                                    .sampled_address = visa_linear_entry + 12,
+                                                    .fetch = true},
+                               LinearPipelineStream{.instruction_set = visa,
+                                                    .entry = visa_linear_entry,
+                                                    .continuation = visa_linear_entry + 6,
+                                                    .sampled_address = visa_linear_entry + 6},
+                               LinearPipelineStream{.instruction_set = visa,
+                                                    .entry = visa_linear_entry,
+                                                    .continuation = visa_linear_entry + 4,
+                                                    .sampled_address = visa_linear_entry + 4,
+                                                    .compact_successor = true}};
+  for (const auto &stream : streams) {
+    auto program = parallel_pipeline_program(stream.fetch ? fetch_add : decode_add, stream);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto image = sharc::Core::compile(program.code, options);
+    sharc::Core core(program.memory(), options.mode);
+    core.reset(stream.entry, visa);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const auto mode : {0U, simd}) {
+      for (unsigned mask = 0; mask < 4; ++mask) {
+        verify_pipeline_compute(core, {.mode = mode, .predicates = mask}, stream);
       }
     }
   }
@@ -1263,32 +1315,53 @@ fixture::Program visa_delayed_pipeline_program(std::uint64_t first, std::uint64_
   return program;
 }
 
-void verify_visa_delay(sharc::Core &core, bool second_fetch, bool taken) {
+void verify_visa_delay(sharc::Core &core, bool second_fetch, bool taken, bool parallel) {
   // Programming Reference 2.4, Tables 4-1 and 4-7. The destination advances by
   // one fetch burst in each slot, and reaches Decode in the second slot.
   constexpr auto parcel_word = 3U;
   constexpr auto first_slot = visa_linear_entry + parcel_word;
   constexpr auto second_slot = first_slot + parcel_word;
-  const auto first_fetch = taken ? visa_delay_target + 3 : first_slot + 12;
-  const auto next_fetch = taken ? visa_delay_target + 6 : second_slot + 12;
-  const auto decode = taken ? visa_delay_target : second_slot + 6;
-  const auto next_pc = taken ? visa_delay_target : second_slot + parcel_word;
-  const unsigned cycles = taken ? 4 : 3;
+
+  struct DelayTiming {
+    std::uint32_t first_fetch, next_fetch, decode, next_pc;
+    unsigned cycles;
+  };
+
+  constexpr DelayTiming fallthrough{.first_fetch = first_slot + 12,
+                                    .next_fetch = second_slot + 12,
+                                    .decode = second_slot + 6,
+                                    .next_pc = second_slot + parcel_word,
+                                    .cycles = 3};
+  constexpr DelayTiming redirect{.first_fetch = visa_delay_target + 3,
+                                 .next_fetch = visa_delay_target + 6,
+                                 .decode = visa_delay_target,
+                                 .next_pc = visa_delay_target,
+                                 .cycles = 4};
+  const auto [first_fetch, next_fetch, decode, next_pc, cycles] = taken ? redirect : fallthrough;
 
   core.reset(visa_linear_entry, sharc::InstructionSet::visa);
   auto registers = core.registers();
   registers.mode1 = simd;
   registers.pe[0].astat = zero;
   registers.pe[1].astat = taken ? zero : 0;
-  for (auto &peer : registers.pe) { peer.data[0][0] = peer.data[0][1] = initial; }
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    auto &data = registers.pe[lane].data[0];
+    data[0] = (lane + 1U) * one;
+    data[1] = initial;
+    data[2] = initial;
+    data[3] = 2U * one;
+  }
   core.set_registers(registers);
   const auto beginning = core.save();
   const auto clock = core.state().progress.base_cycles;
   check(fixture::completed(core.run_until(clock + 2), 2, 2) && core.registers().pc == second_slot,
         "A full-width VISA JUMP missed the bounded second slot");
-  for (const auto &peer : core.registers().pe) {
-    check(peer.data[0][0] == std::uint64_t{first_fetch} << raw_bits && peer.data[0][1] == initial,
-          "The first full-width VISA slot sampled the wrong fetch burst");
+  const auto first = core.registers();
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const auto &data = first.pe[lane].data[0];
+    check(data[0] == std::uint64_t{first_fetch} << raw_bits && data[1] == initial &&
+              data[2] == (parallel ? (lane + 3U) * one : initial),
+          "The first full-width VISA slot changed the fetch burst or old arithmetic operand");
   }
   const auto second = core.save();
   check(fixture::completed(core.run_until(clock + cycles), 1, cycles - 2),
@@ -1298,10 +1371,14 @@ void verify_visa_delay(sharc::Core &core, bool second_fetch, bool taken) {
   for (unsigned lane = 0; lane < 2; ++lane) {
     const auto &peer = final.registers.pe[lane];
     const auto fetch = std::uint64_t{second_fetch ? next_fetch : first_fetch} << raw_bits;
-    const auto decoded =
-        !second_fetch && (lane == 0 || taken) ? std::uint64_t{decode} << raw_bits : initial;
-    check(peer.data[0][0] == fetch && peer.data[0][1] == decoded &&
-              peer.astat == registers.pe[lane].astat,
+    const auto decoded = !second_fetch && (parallel || lane == 0 || taken)
+                             ? std::uint64_t{decode} << raw_bits
+                             : initial;
+    const auto result =
+        parallel && second_fetch ? (first_fetch + 2) * one : first.pe[lane].data[0][2];
+    check(peer.data[0][0] == fetch && peer.data[0][1] == decoded && peer.data[0][2] == result &&
+              peer.data[0][3] == 2U * one &&
+              peer.astat == (parallel ? 0U : registers.pe[lane].astat),
           "The second full-width VISA slot changed an address, predicate or arithmetic flag");
   }
   core.restore(second);
@@ -1315,7 +1392,7 @@ void verify_visa_delay(sharc::Core &core, bool second_fetch, bool taken) {
 void check_visa_first_decode(const sharc::CompileOptions &options,
                              bool prepare_only,
                              bool install_only) {
-  for (const auto word : {read_decode, store_decode}) {
+  for (const auto word : {read_decode, decode_add, store_decode}) {
     auto program = visa_delayed_pipeline_program(word, nop);
     program.code.variants.front().layout.regions.push_back(
         fixture::normal_region(dm_base, dm_cells, dm_id));
@@ -1341,6 +1418,7 @@ void check_visa_first_decode(const sharc::CompileOptions &options,
     check(stopped.has_fault && stopped.fault.reason == sharc::FaultReason::unsupported_feature &&
               stopped.fault.address == visa_linear_entry + 3 && stopped.fault.instruction == word &&
               stopped.progress.instructions == 1 && core.registers().pe[0].data[0][1] == initial &&
+              core.registers().pe[0].astat == registers.pe[0].astat &&
               core.registers().dag == registers.dag && ram == expected,
           "A taken full-width VISA JUMP exposed a first-slot DADDR effect");
   }
@@ -1350,19 +1428,24 @@ void verify_visa_delayed_pipeline(const sharc::CompileOptions &options,
                                   bool prepare_only,
                                   bool install_only) {
   check_visa_first_decode(options, prepare_only, install_only);
-  for (const bool second_fetch : {false, true}) {
-    auto program =
-        visa_delayed_pipeline_program(read_fetch, second_fetch ? read_fetch : read_decode);
-    if (prepare_only) {
-      static_cast<void>(sharc::Core::lower(program.code, options));
-      continue;
+  for (const bool parallel : {false, true}) {
+    const auto fetch = parallel ? fetch_add : read_fetch;
+    const auto decode = parallel ? decode_slot_add : read_decode;
+    for (const bool second_fetch : {false, true}) {
+      auto program = visa_delayed_pipeline_program(fetch, second_fetch ? fetch : decode);
+      if (prepare_only) {
+        static_cast<void>(sharc::Core::lower(program.code, options));
+        continue;
+      }
+      const auto native = sharc::Core::compile(program.code, options);
+      sharc::Core core(program.memory(), options.mode);
+      core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+      static_cast<void>(core.install(native, fixture::Program::variant_id));
+      if (install_only) { continue; }
+      for (const bool taken : {false, true}) {
+        verify_visa_delay(core, second_fetch, taken, parallel);
+      }
     }
-    const auto native = sharc::Core::compile(program.code, options);
-    sharc::Core core(program.memory(), options.mode);
-    core.reset(visa_linear_entry, sharc::InstructionSet::visa);
-    static_cast<void>(core.install(native, fixture::Program::variant_id));
-    if (install_only) { continue; }
-    for (const bool taken : {false, true}) { verify_visa_delay(core, second_fetch, taken); }
   }
 }
 
@@ -1503,6 +1586,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_delayed_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_dm_pipeline(options, prepare_only, install_only);
   verify_visa_mixed_pipeline(options, prepare_only, install_only);
+  verify_visa_pipeline_compute(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_pipeline_shift_programs(options, prepare_only, install_only);
   verify_pipeline_float_programs(options, prepare_only, install_only);
