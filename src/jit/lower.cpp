@@ -1317,7 +1317,7 @@ bool pipeline_address_store(const Instruction &instruction, const MemoryMove &mo
   return pipeline_address_register(move.reg) && move.write && move.space == MemorySpace::data &&
          !move.force_long && width &&
          (pipeline_fixed_compute(instruction.compute) ||
-          (fixed_multiplier(instruction.compute) &&
+          ((instruction.bits == full_instruction_bits || fixed_multiplier(instruction.compute)) &&
            multiplier_register_product(instruction.compute)));
 }
 

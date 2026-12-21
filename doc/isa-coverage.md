@@ -1642,6 +1642,9 @@ The same Type 3a stores admit fixed products whose destination is a data
 register. Installed cases exercise Classic, full-width VISA and linear
 mixed-width VISA Decode samples. They check the address, old product operands,
 raw result, multiplier status, destination lanes, DAG update and bounded replay.
+The same Type 3a store forms accept a floating product. The premodified and
+postmodified fixtures check distinct lane signs, preservation of ALU state
+and the old operands through the memory effect in both numerical modes.
 A two-parcel Type 3b normal-word DM store also admits DADDR in the qualified
 linear stream. Installed cases check separate SIMD lane predicates, both
 addressing forms, the Decode sample after the compact successor, and exact
