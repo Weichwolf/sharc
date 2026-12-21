@@ -708,7 +708,11 @@ bool writes_timer_mode_value(const Instruction &op) {
   if (op.bits != full_instruction_bits) { return false; }
   constexpr auto mode2 = std::to_underlying(ControlRegister::mode2);
   if (op.type == immediate_move_type) { return loaded_register(op) == mode2; }
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  if (op.type != register_move_type) { return false; }
+  const auto &compute = op.compute;
+  const bool fixed_alu =
+      compute.kind == ComputeKind::alu && std::ranges::contains(fixed_operations, compute.opcode);
+  if (compute.kind != ComputeKind::none && !fixed_alu) { return false; }
   const auto move = register_move(op);
   return !move.swap && move.destination == mode2 && data_register(move.source);
 }
@@ -3261,13 +3265,11 @@ void Lowering::write_mode_or_flags(Values &values,
                                    const Instruction &op,
                                    llvm::Value *stall,
                                    bool partial) {
-  if (writes_timer_enable(op)) {
-    write_timer_mode(values, op, partial);
-    return;
-  }
   const auto before = values;
   auto *selected = op.compute.kind == ComputeKind::none ? nullptr : compute_condition(before, op);
-  if (writes_mode(op)) {
+  if (writes_timer_enable(op)) {
+    write_timer_mode(before, op, partial);
+  } else if (writes_mode(op)) {
     auto *pex = selected == nullptr ? nullptr
                                     : builder_.CreateExtractElement(selected, builder_.getInt32(0));
     write_mode(before, op, stall, partial, {.selected = pex});

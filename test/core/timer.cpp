@@ -145,6 +145,93 @@ void timer_mode_transfers(sharc::ExecutionMode mode) {
   }
 }
 
+struct ParallelTimerTransfer {
+  static constexpr auto timer_enable = 1U << 5;
+  static constexpr auto cache_disable = 1U << 4;
+  static constexpr auto simd = 1U << 21;
+  static constexpr auto az = 1U;
+  static constexpr auto reserved = 0x42000000U;
+  static constexpr auto initial_count = 7U;
+  static constexpr std::uint64_t one = 1U << 8;
+  static constexpr std::uint64_t compute_field = 0x7fffff;
+  // IF EQ MODE2 = R2, R6 = R0 + R1.
+  static constexpr std::uint64_t packet = 0x70013a000000 | (fixture::add(6, 0, 1) & compute_field);
+};
+
+void check_parallel_timer_transfer(sharc::Core &core) {
+  using Case = ParallelTimerTransfer;
+  auto initial = core.registers();
+  initial.mode1 = Case::simd;
+  initial.mode2 = Case::reserved;
+  initial.tcount = Case::initial_count;
+  initial.pe[1].astat = Case::az;
+  for (unsigned lane = 0; lane < initial.pe.size(); ++lane) {
+    auto &pe = initial.pe[lane];
+    pe.data[0][0] = (2U + lane) * Case::one;
+    pe.data[0][1] = (4U + lane) * Case::one;
+    pe.data[0][2] = Case::timer_enable * Case::one;
+  }
+  core.set_registers(initial);
+  check(completed(core.run(1), 1, 1) && core.registers().mode2 == Case::reserved &&
+            core.registers().tcount == Case::initial_count && !core.timer_expiry_in() &&
+            core.registers().pe[0].data[0][6] == 0 &&
+            core.registers().pe[1].data[0][6] == 8 * Case::one && core.registers().pe[1].astat == 0,
+        "PEy compute changed TIMEN or lost the first selected result");
+
+  auto selected = core.registers();
+  selected.pe[0].astat = Case::az;
+  core.set_registers(selected);
+  const auto before = core.save();
+  check(completed(core.run(1), 1, 1) &&
+            core.registers().mode2 == (Case::reserved | Case::timer_enable) &&
+            core.registers().tcount == Case::initial_count &&
+            core.registers().pe[0].data[0][6] == 6 * Case::one &&
+            core.registers().pe[0].astat == 0 && core.registers().pe[1].data[0][6] == 8 * Case::one,
+        "PEx compute or TIMEN moved to a different instruction boundary");
+  const auto pending = core.save();
+  check(completed(core.run(1), 1, 1) && core.registers().tcount == Case::initial_count &&
+            completed(core.run(1), 1, 1) && core.registers().tcount == Case::initial_count - 1,
+        "A parallel ALU operation changed the two-clock timer enable latency");
+  const auto started = core.state();
+  core.restore(pending);
+  check(completed(core.run(2), 2, 2) && core.state() == started,
+        "A pending parallel TIMEN write changed on snapshot replay");
+  core.restore(before);
+  check(completed(core.run(3), 3, 3) && core.state() == started,
+        "Grouping a parallel TIMEN write changed the timer or arithmetic results");
+
+  auto invalid = core.registers();
+  invalid.pe[0].astat = invalid.pe[1].astat = Case::az;
+  invalid.pe[0].data[0][2] = Case::cache_disable * Case::one;
+  invalid.pe[0].data[0][0] = Case::one;
+  core.set_registers(invalid);
+  const auto stopped = core.state();
+  const auto result = core.run(1);
+  check(result.has_fault && result.fault.address == stopped.registers.pc &&
+            result.fault.instruction == Case::packet && result.progress == sharc::Progress{} &&
+            core.registers() == stopped.registers && core.state().progress == stopped.progress,
+        "An unsupported MODE2 change published a timer or parallel arithmetic effect");
+}
+
+void parallel_timer_transfer(sharc::ExecutionMode mode) {
+  constexpr auto packet = ParallelTimerTransfer::packet;
+  constexpr std::array words{packet, packet, nop, nop, packet};
+  constexpr std::uint32_t visa = 0x120400;
+  fixture::Program program(words);
+  sharc::CodeSpan parcels;
+  for (const auto word : words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa, parcels.parcels);
+  program.code.variants.front().entries.push_back(visa);
+  const auto native = fixture::compile(program.code, mode);
+  for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+    const auto entry = set == sharc::InstructionSet::isa ? fixture::code_address : visa;
+    sharc::Core core(program.memory(), mode);
+    (void)core.install(native, fixture::Program::variant_id);
+    core.reset(entry, set);
+    check_parallel_timer_transfer(core);
+  }
+}
+
 void idle_interrupts(sharc::ExecutionMode mode) {
   constexpr unsigned period = 29;
   constexpr unsigned first_count = 7;
@@ -333,6 +420,7 @@ int main() {
     for (const auto mode : fixture::numeric_modes) {
       programmed_timer(mode);
       timer_mode_transfers(mode);
+      parallel_timer_transfer(mode);
       idle_interrupts(mode);
       refuse_delayed_timer_exit(mode);
       delayed_timer_interrupt(mode);
