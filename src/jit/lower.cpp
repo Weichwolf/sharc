@@ -1310,8 +1310,7 @@ bool pipeline_address_store(const Instruction &instruction, const MemoryMove &mo
   const auto &compute = instruction.compute;
   const bool fixed_alu =
       compute.kind == ComputeKind::alu && std::ranges::contains(fixed_operations, compute.opcode);
-  const bool classic = instruction.instruction_set == InstructionSet::isa;
-  const bool pipeline_compute = compute.kind == ComputeKind::none || (classic && fixed_alu);
+  const bool pipeline_compute = compute.kind == ComputeKind::none || fixed_alu;
   return pipeline_address_register(move.reg) && move.write && move.space == MemorySpace::data &&
          !move.force_long && instruction.bits == full_instruction_bits && pipeline_compute;
 }

@@ -16,6 +16,7 @@ namespace {
 
 using fixture::check;
 constexpr auto start = fixture::code_address;
+constexpr std::uint32_t visa_linear_entry = 0x1203d0;
 constexpr std::uint64_t read_fetch = 0x763e00000000;  // R0 = FADDR.
 constexpr std::uint64_t read_decode = 0x760080800000; // IF EQ R1 = DADDR.
 constexpr std::uint64_t write_fetch = 0x703e30000000; // FADDR = R0.
@@ -603,8 +604,18 @@ void verify_pipeline_compute_programs(const sharc::CompileOptions &options,
   }
 }
 
-void verify_dm_parallel(sharc::Core &core, DmWords &ram, LinearCase input, bool premodified) {
-  core.reset(start);
+struct ParallelDmStream {
+  sharc::InstructionSet instruction_set;
+  std::uint32_t entry, continuation, sampled_address;
+  bool fetch{}, compact_successor{};
+};
+
+void verify_dm_parallel(sharc::Core &core,
+                        DmWords &ram,
+                        LinearCase input,
+                        bool premodified,
+                        const ParallelDmStream &stream) {
+  core.reset(stream.entry, stream.instruction_set);
   auto before = core.registers();
   before.mode1 = input.mode;
   constexpr std::uint32_t negative_modifier = 0xfffffffe;
@@ -624,47 +635,91 @@ void verify_dm_parallel(sharc::Core &core, DmWords &ram, LinearCase input, bool 
     seed.data[0][6] = initial;
     expected.pe[lane] = seed;
     if ((selected & (1U << lane)) != 0) {
-      expected_words[2 + lane] = start + 2;
+      expected_words[2 + lane] = stream.sampled_address;
       expected.pe[lane].data[0][6] = (7U + 2 * lane) * one;
       expected.pe[lane].astat = 0;
     }
   }
   core.set_registers(before);
   const auto checkpoint = core.save();
-  check(fixture::completed(core.run(2), 2, 2), "A fixed ADD and DADDR store changed retirement");
+  check(fixture::completed(core.run(2), 2, 2), "A fixed ADD and pipeline store changed retirement");
   const auto final = core.state();
   check(ram == expected_words && final.registers.pe == expected.pe &&
-            final.registers.dag == expected.dag && final.registers.pc == start + 2,
-        "A fixed ADD and DADDR store changed operands, predicates, flags or postmodify");
+            final.registers.dag == expected.dag && final.registers.pc == stream.continuation,
+        "A fixed ADD and pipeline store changed operands, predicates, flags or postmodify");
   core.restore(checkpoint);
   ram.fill(untouched_word);
   check(fixture::completed(core.run(1), 1, 1) && fixture::completed(core.run(1), 1, 1) &&
             core.state() == final && ram == expected_words,
-        "A bounded fixed ADD and DADDR store changed the final state");
+        "A bounded fixed ADD and pipeline store changed the final state");
+}
+
+fixture::Program parallel_dm_program(std::uint64_t store, const ParallelDmStream &stream) {
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000; // R8 = 42.
+  if (stream.instruction_set == sharc::InstructionSet::isa) {
+    return fixture::Program(std::array{store, nop, nop, nop});
+  }
+  sharc::CodeSpan span;
+  fixture::append(span, store);
+  if (stream.compact_successor) {
+    fixture::append(span, compact_nop, fixture::Width::short_word);
+    fixture::append(span, compact_immediate, fixture::Width::wide_word);
+  } else {
+    for (unsigned next = 0; next < 4; ++next) { fixture::append(span, nop); }
+  }
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, stream.entry, span.parcels);
+  program.code.variants.front().entries.push_back(stream.entry);
+  return program;
 }
 
 void verify_dm_parallel_programs(const sharc::CompileOptions &options,
                                  bool prepare_only,
                                  bool install_only) {
   constexpr auto add = fixture::add(6, 1, 2) & compute_field;
-  for (const bool premodified : {false, true}) {
-    const auto store = add | (premodified ? premodified_decode : store_decode);
-    fixture::Program program(std::array{store, nop, nop, nop});
-    program.code.variants.front().layout.regions.push_back(
-        fixture::normal_region(dm_base, dm_cells, dm_id));
-    if (prepare_only) {
-      static_cast<void>(sharc::Core::lower(program.code, options));
-      continue;
-    }
-    const auto native = sharc::Core::compile(program.code, options);
-    DmWords ram{};
-    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
-    core.reset(start);
-    static_cast<void>(core.install(native, fixture::Program::variant_id));
-    if (install_only) { continue; }
-    for (const auto mode : {0U, simd}) {
-      for (unsigned predicates = 0; predicates < 4; ++predicates) {
-        verify_dm_parallel(core, ram, {.mode = mode, .predicates = predicates}, premodified);
+  constexpr std::uint64_t decode_register_low_bit = 1ULL << 23;
+  constexpr auto visa = sharc::InstructionSet::visa;
+  constexpr std::array streams{ParallelDmStream{.instruction_set = sharc::InstructionSet::isa,
+                                                .entry = start,
+                                                .continuation = start + 2,
+                                                .sampled_address = start + 2},
+                               ParallelDmStream{.instruction_set = visa,
+                                                .entry = visa_linear_entry,
+                                                .continuation = visa_linear_entry + 6,
+                                                .sampled_address = visa_linear_entry + 6},
+                               ParallelDmStream{.instruction_set = visa,
+                                                .entry = visa_linear_entry,
+                                                .continuation = visa_linear_entry + 6,
+                                                .sampled_address = visa_linear_entry + 12,
+                                                .fetch = true},
+                               ParallelDmStream{.instruction_set = visa,
+                                                .entry = visa_linear_entry,
+                                                .continuation = visa_linear_entry + 4,
+                                                .sampled_address = visa_linear_entry + 4,
+                                                .compact_successor = true}};
+  for (const auto &stream : streams) {
+    for (const bool premodified : {false, true}) {
+      auto store = add | (premodified ? premodified_decode : store_decode);
+      if (stream.fetch) { store &= ~decode_register_low_bit; }
+      auto program = parallel_dm_program(store, stream);
+      program.code.variants.front().layout.regions.push_back(
+          fixture::normal_region(dm_base, dm_cells, dm_id));
+      if (prepare_only) {
+        static_cast<void>(sharc::Core::lower(program.code, options));
+        continue;
+      }
+      const auto native = sharc::Core::compile(program.code, options);
+      DmWords ram{};
+      sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+      core.reset(stream.entry, stream.instruction_set);
+      static_cast<void>(core.install(native, fixture::Program::variant_id));
+      if (install_only) { continue; }
+      for (const auto mode : {0U, simd}) {
+        for (unsigned predicates = 0; predicates < 4; ++predicates) {
+          verify_dm_parallel(
+              core, ram, {.mode = mode, .predicates = predicates}, premodified, stream);
+        }
       }
     }
   }
@@ -1041,8 +1096,6 @@ void verify_pipeline_product_programs(const sharc::CompileOptions &options,
     }
   }
 }
-
-constexpr std::uint32_t visa_linear_entry = 0x1203d0;
 
 fixture::Program visa_pipeline_program(bool mixed) {
   constexpr std::uint64_t compact_nop = 0x000100000000;
