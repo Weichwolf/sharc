@@ -91,10 +91,11 @@ void timer_mode_transfers(sharc::ExecutionMode mode) {
   constexpr unsigned mode2_register = 0x74;
   constexpr auto timer_enable = 1U << 5;
   constexpr auto cache_disable = 1U << 4;
+  constexpr auto external_cache_disable = 1U << 6;
   constexpr auto simd = 1U << 21;
   constexpr auto az = 1U;
   constexpr auto reserved = 0x42000000U;
-  constexpr auto invalid = fixture::immediate(mode2_register, cache_disable);
+  constexpr auto invalid = fixture::immediate(mode2_register, external_cache_disable);
   constexpr std::uint64_t predicated = 0x70013a000000; // IF EQ MODE2 = R2.
   constexpr std::uint32_t visa = 0x120400;
   constexpr std::array words{
@@ -147,7 +148,7 @@ void timer_mode_transfers(sharc::ExecutionMode mode) {
 
 struct ParallelTimerTransfer {
   static constexpr auto timer_enable = 1U << 5;
-  static constexpr auto cache_disable = 1U << 4;
+  static constexpr auto external_cache_disable = 1U << 6;
   static constexpr auto simd = 1U << 21;
   static constexpr auto az = 1U;
   static constexpr auto reserved = 0x42000000U;
@@ -202,7 +203,7 @@ void check_parallel_timer_transfer(sharc::Core &core) {
 
   auto invalid = core.registers();
   invalid.pe[0].astat = invalid.pe[1].astat = Case::az;
-  invalid.pe[0].data[0][2] = Case::cache_disable * Case::one;
+  invalid.pe[0].data[0][2] = Case::external_cache_disable * Case::one;
   invalid.pe[0].data[0][0] = Case::one;
   core.set_registers(invalid);
   const auto stopped = core.state();

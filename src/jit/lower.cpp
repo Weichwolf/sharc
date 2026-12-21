@@ -704,7 +704,7 @@ std::uint32_t immediate_register_value(const Instruction &op) {
   return static_cast<std::uint32_t>(op.word);
 }
 
-bool writes_timer_mode_value(const Instruction &op) {
+bool writes_mode2_value(const Instruction &op) {
   if (op.bits != full_instruction_bits) { return false; }
   constexpr auto mode2 = std::to_underlying(ControlRegister::mode2);
   if (op.type == immediate_move_type) { return loaded_register(op) == mode2; }
@@ -717,12 +717,13 @@ bool writes_timer_mode_value(const Instruction &op) {
   return !move.swap && move.destination == mode2 && data_register(move.source);
 }
 
-bool writes_timer_enable(const Instruction &op) {
-  if (writes_timer_mode_value(op)) { return true; }
+bool writes_mode2(const Instruction &op) {
+  if (writes_mode2_value(op)) { return true; }
+  const auto mask = static_cast<std::uint32_t>(op.word);
   return op.type == system_bit_type &&
          system_bit_register(op) == std::to_underlying(ControlRegister::mode2) &&
-         !tests_system_bits(system_bit_operation(op)) &&
-         static_cast<std::uint32_t>(op.word) == timer_enable;
+         !tests_system_bits(system_bit_operation(op)) && mask != 0 &&
+         (mask & ~(timer_enable | cache_disable)) == 0;
 }
 
 bool writes_flag_value(const Instruction &op) {
@@ -1262,7 +1263,7 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
                         readable_control_register(move.source) || pipeline_read;
   const bool writable = writable_ureg(move.destination) || writes_mode_value(instruction) ||
                         writes_flag_value(instruction) || writes_interrupt_move(instruction) ||
-                        writes_timer_mode_value(instruction);
+                        writes_mode2_value(instruction);
   if (!readable || !writable || !supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
@@ -1388,7 +1389,7 @@ void validate_immediate_move(const Instruction &instruction, std::string_view id
   }
   const auto reg = loaded_register(instruction);
   if (writable_ureg(reg) || interrupt_control_register(reg) || writes_mode_value(instruction) ||
-      writes_flag_value(instruction) || writes_timer_mode_value(instruction)) {
+      writes_flag_value(instruction) || writes_mode2_value(instruction)) {
     return;
   }
   reject(instruction,
@@ -1406,7 +1407,7 @@ void validate_system_bit(const Instruction &op, std::string_view identity) {
   }
   const auto reg = system_bit_register(op);
   if (writes_mode_bits(op) || writes_interrupt_bits(op) || writes_lirptl_bits(op) ||
-      writes_timer_enable(op)) {
+      writes_mode2(op)) {
     return;
   }
   if (writes_flag_bits(op)) {
@@ -2011,7 +2012,7 @@ public:
                                                  })),
         deferred_loops_(loops.deferred),
         tracks_mode_writes_(writes.mode),
-        tracks_timer_enable_(std::ranges::any_of(instructions, writes_timer_enable)),
+        tracks_mode2_writes_(std::ranges::any_of(instructions, writes_mode2)),
         abi_(abi),
         linked_io_(linked_io),
         unit_(unit),
@@ -2051,7 +2052,7 @@ private:
   }
 
   bool owner_events_possible() const {
-    return runtime_io_ || tracks_timer_enable_ ||
+    return runtime_io_ || tracks_mode2_writes_ ||
            (code_transitions_ && (code_alias_buses_[0] || code_alias_buses_[1]));
   }
 
@@ -2678,7 +2679,7 @@ private:
   void system_instruction(Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void system_bit_instruction(Values &values, const Instruction &op);
   llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
-  void write_timer_mode(const Values &values, const Instruction &op, bool partial);
+  void write_mode2(const Values &values, const Instruction &op, bool partial);
   void
   write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   llvm::Value *scalar_move_word(const Values &values, const Instruction &op);
@@ -2849,7 +2850,7 @@ private:
   bool loop_address_writes_{};
   bool deferred_loops_{};
   bool tracks_mode_writes_{};
-  bool tracks_timer_enable_{};
+  bool tracks_mode2_writes_{};
   bool narrow_q31_{};
   std::array<bool, 2> code_alias_buses_{};
   std::array<llvm::MDNode *, 2> memory_alias_scopes_{};
@@ -3267,8 +3268,8 @@ void Lowering::write_mode_or_flags(Values &values,
                                    bool partial) {
   const auto before = values;
   auto *selected = op.compute.kind == ComputeKind::none ? nullptr : compute_condition(before, op);
-  if (writes_timer_enable(op)) {
-    write_timer_mode(before, op, partial);
+  if (writes_mode2(op)) {
+    write_mode2(before, op, partial);
   } else if (writes_mode(op)) {
     auto *pex = selected == nullptr ? nullptr
                                     : builder_.CreateExtractElement(selected, builder_.getInt32(0));
@@ -4676,30 +4677,37 @@ void Lowering::immediate_instruction(Values &values, const Instruction &op, bool
   write_register(values, reg, raw, selected);
 }
 
-void Lowering::write_timer_mode(const Values &values, const Instruction &op, bool partial) {
+void Lowering::write_mode2(const Values &values, const Instruction &op, bool partial) {
   auto *prior = load(32, mode2_slot);
-  auto *mask = builder_.getInt32(timer_enable);
+  constexpr auto supported = timer_enable | cache_disable;
+  auto *mask = builder_.getInt32(supported);
   llvm::Value *updated{};
   if (op.type == system_bit_type) {
-    updated = change_system_bits(prior, mask, system_bit_operation(op));
+    auto *bits = builder_.getInt32(static_cast<std::uint32_t>(op.word));
+    updated = change_system_bits(prior, bits, system_bit_operation(op));
   } else {
-    // Only TIMEN writes have a qualified effect on this control path (PRM Table A-2).
-    constexpr std::uint32_t other_writable_mode2 = 0x00380057;
+    // Refuse changes to the other writable controls (PRM Table A-2).
+    constexpr std::uint32_t writable_mode2 = 0x00380077;
     auto *word = scalar_move_word(values, op);
     auto *selected = scalar_move_condition(values, op);
     auto *change = builder_.CreateAnd(builder_.CreateXor(prior, word),
-                                      builder_.getInt32(other_writable_mode2));
+                                      builder_.getInt32(writable_mode2 & ~supported));
     auto *allowed = builder_.CreateOr(builder_.CreateNot(selected), builder_.CreateIsNull(change));
-    instruction_guard(values, op, allowed, partial, NativeExit::unsupported_timer_mode_write);
+    instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode2_write);
     auto *next = builder_.CreateOr(builder_.CreateAnd(prior, builder_.CreateNot(mask)),
                                    builder_.CreateAnd(word, mask));
     updated = builder_.CreateSelect(selected, next, prior);
   }
   store(updated, mode2_slot);
-  auto *event = builder_.CreateSelect(builder_.CreateICmpNE(prior, updated),
-                                      builder_.getInt8(timer_mode_event),
-                                      builder_.getInt8(0));
-  store(builder_.CreateOr(load(8, owner_events_slot), event), owner_events_slot);
+  auto *changed = builder_.CreateXor(prior, updated);
+  const auto event = [&](std::uint32_t bit, std::uint8_t kind) {
+    auto *affected = builder_.CreateAnd(changed, builder_.getInt32(bit));
+    return builder_.CreateSelect(
+        builder_.CreateIsNotNull(affected), builder_.getInt8(kind), builder_.getInt8(0));
+  };
+  auto *events = builder_.CreateOr(event(timer_enable, timer_mode_event),
+                                   event(cache_disable, cache_mode_event));
+  store(builder_.CreateOr(load(8, owner_events_slot), events), owner_events_slot);
 }
 
 void Lowering::system_instruction(Values &values,
@@ -4775,7 +4783,7 @@ void Lowering::instruction(Values &values,
     status_stack_instruction(values, op, partial, stall);
     return;
   }
-  if (writes_mode(op) || writes_flag_value(op) || writes_timer_enable(op)) {
+  if (writes_mode(op) || writes_flag_value(op) || writes_mode2(op)) {
     write_mode_or_flags(values, op, stall, partial);
     return;
   }
@@ -9819,9 +9827,8 @@ void Lowering::finish_mode_write(Values values, std::uint32_t next, bool partial
 }
 
 void Lowering::observe_program_cache_access() {
-  constexpr std::uint32_t disable = 1U << 4;
   constexpr std::uint32_t freeze = 1U << 19;
-  auto *mode2 = builder_.CreateAnd(load(32, mode2_slot), builder_.getInt32(disable | freeze));
+  auto *mode2 = builder_.CreateAnd(load(32, mode2_slot), builder_.getInt32(cache_disable | freeze));
   auto *possible = builder_.CreateZExt(builder_.CreateIsNull(mode2), builder_.getInt64Ty());
   auto *marker = builder_.CreateGEP(builder_.getInt64Ty(),
                                     function_->getArg(unit_controls),
@@ -11187,7 +11194,7 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
-        writes_mode(op) || writes_lirptl_bits(op) || writes_timer_enable(op)) {
+        writes_mode(op) || writes_lirptl_bits(op) || writes_mode2(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op) ||

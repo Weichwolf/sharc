@@ -466,6 +466,14 @@ both the effect deadline and the follower restriction. A PM data access
 can make entry validity unknown until the next flush. Cache tags and
 conflict-dependent fetch timing and delay-slot forms remain open.
 
+Classic and full-width VISA MODE2 bit operations and qualified immediate and
+data-register transfers change CADIS without invalidating retained entries.
+A change prevents a PM data access in the immediately following instruction
+(Programming Reference 2.4, pp. 4-89–4-90). Once disabled, PM reads do not
+mark the cache as possibly filled. Installed fixtures cover both execution
+modes, joint TIMEN changes, unchanged writes and follower replay. Writes to
+CAFRZ and EXTCADIS and cache hit/miss timing remain open.
+
 Single fixed multiplier computations include register and MR destinations,
 integer and fractional signedness combinations, MAC, MSUB, convergent rounding,
 saturation, clear, and MR0/MR1/MR2 transfers. Native code carries both logical
