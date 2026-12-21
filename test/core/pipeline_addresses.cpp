@@ -35,10 +35,11 @@ constexpr std::array loop{count_twice, read_fetch, nop, nop, nop, nop, nop};
 constexpr std::uint32_t dm_base = 0x90000, dm_id = 11;
 constexpr unsigned dm_cells = 6;
 constexpr std::uint32_t untouched_word = 0xa5a5a5a5;
-constexpr std::uint64_t store_fetch = 0x116000090000;    // DM(0x90000) = FADDR.
-constexpr std::uint64_t store_decode = 0x52c0b0800000;   // IF EQ DM(I1,M3) = DADDR.
-constexpr std::uint64_t indexed_fetch = 0xa160fffffffc;  // DM(-4,I0) = FADDR.
-constexpr std::uint64_t indexed_decode = 0xa36100000002; // DM(2,I1) = DADDR.
+constexpr std::uint64_t store_fetch = 0x116000090000;        // DM(0x90000) = FADDR.
+constexpr std::uint64_t store_decode = 0x52c0b0800000;       // IF EQ DM(I1,M3) = DADDR.
+constexpr std::uint64_t premodified_decode = 0x42c0b0800000; // IF EQ DM(M3,I1) = DADDR.
+constexpr std::uint64_t indexed_fetch = 0xa160fffffffc;      // DM(-4,I0) = FADDR.
+constexpr std::uint64_t indexed_decode = 0xa36100000002;     // DM(2,I1) = DADDR.
 constexpr std::uint64_t program_store = 0x136000090000;
 constexpr std::uint64_t load_fetch = 0x106000090000;
 constexpr std::uint64_t long_store = 0x52c0f0800000;
@@ -128,13 +129,14 @@ void verify_held(sharc::Core &core, std::uint64_t instruction, bool delayed) {
 static_assert(std::endian::native == std::endian::little);
 using DmWords = std::array<std::uint32_t, dm_cells>;
 
-void verify_dm_linear(sharc::Core &core, DmWords &ram, LinearCase input) {
+void verify_dm_linear(sharc::Core &core, DmWords &ram, LinearCase input, bool premodified) {
+  constexpr std::uint32_t negative_modifier = 0xfffffffe;
   const auto [mode, predicates] = input;
   core.reset(start);
   auto before = core.registers();
   before.mode1 = mode;
-  before.dag[0][1].index = dm_base + 2;
-  before.dag[0][3].modifier = 2;
+  before.dag[0][1].index = dm_base + (premodified ? 4U : 2U);
+  before.dag[0][3].modifier = premodified ? negative_modifier : 2U;
   before.pe[0].astat = predicates & 1U;
   before.pe[1].astat = predicates >> 1U;
   core.set_registers(before);
@@ -144,6 +146,8 @@ void verify_dm_linear(sharc::Core &core, DmWords &ram, LinearCase input) {
   auto expected = seed;
   const bool both_lanes = mode == simd;
   const auto selected = predicates & (both_lanes ? 3U : 1U);
+  auto expected_dag = before.dag;
+  if (!premodified && selected != 0) { expected_dag[0][1].index += 2; }
   expected[0] = start + 4;
   if (both_lanes) { expected[1] = start + 4; }
   for (unsigned lane = 0; lane < 2; ++lane) {
@@ -159,8 +163,7 @@ void verify_dm_linear(sharc::Core &core, DmWords &ram, LinearCase input) {
             "A bounded DM sample changed retirement");
     }
     const auto &after = core.registers();
-    check(ram == expected && after.pc == start + 2 &&
-              after.dag[0][1].index == dm_base + (selected != 0 ? 4U : 2U) &&
+    check(ram == expected && after.pc == start + 2 && after.dag == expected_dag &&
               after.pe[0].astat == before.pe[0].astat && after.pe[1].astat == before.pe[1].astat,
           "A DM pipeline sample changed its address, selected memory lane or postmodify");
   }
@@ -454,9 +457,12 @@ void verify_dm_programs(const sharc::CompileOptions &options,
               fault.instruction_bits == full_instruction_bits,
           "A rejected pipeline transfer lost its raw instruction or issuing PC");
   }
-  for (const auto first : {store_fetch, delayed_jump, count_twice}) {
-    const std::array words{
-        first, first == count_twice ? store_fetch : store_decode, nop, nop, nop, nop, nop};
+  constexpr std::array prefixes{std::array{store_fetch, store_decode},
+                                std::array{store_fetch, premodified_decode},
+                                std::array{delayed_jump, store_decode},
+                                std::array{count_twice, store_fetch}};
+  for (const auto &[first, second] : prefixes) {
+    const std::array words{first, second, nop, nop, nop, nop, nop};
     fixture::Program program(words);
     program.code.variants.front().layout.regions.push_back(
         fixture::normal_region(dm_base, dm_cells, dm_id));
@@ -476,7 +482,8 @@ void verify_dm_programs(const sharc::CompileOptions &options,
     }
     for (const auto mode : {0U, simd}) {
       for (unsigned predicates = 0; predicates < 4; ++predicates) {
-        verify_dm_linear(core, ram, {.mode = mode, .predicates = predicates});
+        verify_dm_linear(
+            core, ram, {.mode = mode, .predicates = predicates}, second == premodified_decode);
       }
     }
   }
