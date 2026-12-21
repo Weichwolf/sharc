@@ -1262,26 +1262,35 @@ void verify_visa_delay(sharc::Core &core, bool second_fetch, bool taken) {
 void check_visa_first_decode(const sharc::CompileOptions &options,
                              bool prepare_only,
                              bool install_only) {
-  auto program = visa_delayed_pipeline_program(read_decode, nop);
-  if (prepare_only) {
-    static_cast<void>(sharc::Core::lower(program.code, options));
-    return;
+  for (const auto word : {read_decode, store_decode}) {
+    auto program = visa_delayed_pipeline_program(word, nop);
+    program.code.variants.front().layout.regions.push_back(
+        fixture::normal_region(dm_base, dm_cells, dm_id));
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    ram.fill(untouched_word);
+    const auto expected = ram;
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    auto registers = core.registers();
+    registers.pe[0].astat = zero;
+    registers.pe[0].data[0][1] = initial;
+    registers.dag[0][1].index = dm_base;
+    registers.dag[0][3].modifier = 2;
+    core.set_registers(registers);
+    const auto stopped = core.run(3);
+    check(stopped.has_fault && stopped.fault.reason == sharc::FaultReason::unsupported_feature &&
+              stopped.fault.address == visa_linear_entry + 3 && stopped.fault.instruction == word &&
+              stopped.progress.instructions == 1 && core.registers().pe[0].data[0][1] == initial &&
+              core.registers().dag == registers.dag && ram == expected,
+          "A taken full-width VISA JUMP exposed a first-slot DADDR effect");
   }
-  const auto native = sharc::Core::compile(program.code, options);
-  sharc::Core core(program.memory(), options.mode);
-  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
-  static_cast<void>(core.install(native, fixture::Program::variant_id));
-  if (install_only) { return; }
-  auto registers = core.registers();
-  registers.pe[0].astat = zero;
-  registers.pe[0].data[0][1] = initial;
-  core.set_registers(registers);
-  const auto stopped = core.run(3);
-  check(stopped.has_fault && stopped.fault.reason == sharc::FaultReason::unsupported_feature &&
-            stopped.fault.address == visa_linear_entry + 3 &&
-            stopped.fault.instruction == read_decode && stopped.progress.instructions == 1 &&
-            core.registers().pe[0].data[0][1] == initial,
-        "A taken full-width VISA JUMP exposed a first-slot DADDR result");
 }
 
 void verify_visa_delayed_pipeline(const sharc::CompileOptions &options,
@@ -1301,6 +1310,69 @@ void verify_visa_delayed_pipeline(const sharc::CompileOptions &options,
     static_cast<void>(core.install(native, fixture::Program::variant_id));
     if (install_only) { continue; }
     for (const bool taken : {false, true}) { verify_visa_delay(core, second_fetch, taken); }
+  }
+}
+
+void check_visa_dm_delay(sharc::Core &core, DmWords &ram, bool taken, bool second_fetch) {
+  constexpr auto first_slot = visa_linear_entry + 3;
+  constexpr auto second_slot = visa_linear_entry + 6;
+  const auto first_sample = taken ? visa_delay_target + 3 : first_slot + 12;
+  const auto second_fetch_sample = taken ? visa_delay_target + 6 : second_slot + 12;
+  const auto second_decode_sample = taken ? visa_delay_target : second_slot + 6;
+  const auto second_sample = second_fetch ? second_fetch_sample : second_decode_sample;
+  const auto continuation = taken ? visa_delay_target : second_slot + 3;
+  const auto cycles = taken ? 4U : 3U;
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.mode1 = simd;
+  registers.pe[0].astat = zero;
+  registers.pe[1].astat = taken ? zero : 0;
+  registers.dag[0][0].index = dm_base + 6;
+  registers.dag[0][1].index = dm_base + 2;
+  registers.dag[0][3].modifier = 2;
+  core.set_registers(registers);
+  ram.fill(untouched_word);
+  const auto beginning = core.save();
+  const auto clock = core.state().progress.base_cycles;
+  auto expected = ram;
+  expected[0] = expected[1] = first_sample;
+  check(fixture::completed(core.run_until(clock + 2), 2, 2) && core.registers().pc == second_slot &&
+            ram == expected,
+        "The first VISA delay slot stored the wrong fetch burst");
+  expected[2] = second_sample;
+  if (taken || second_fetch) { expected[3] = second_sample; }
+  if (!second_fetch) { registers.dag[0][1].index += 2; }
+  check(fixture::completed(core.run_until(clock + cycles), 1, cycles - 2) &&
+            core.registers().pc == continuation && core.registers().dag == registers.dag &&
+            core.registers().pe == registers.pe && ram == expected,
+        "The second VISA delay slot changed the stage sample, lane or DAG state");
+  const auto final = core.state();
+  core.restore(beginning);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run_until(clock + cycles), 3, cycles) && core.state() == final &&
+            ram == expected,
+        "VISA delayed DM stores changed on grouped snapshot replay");
+}
+
+void verify_visa_delayed_dm_pipeline(const sharc::CompileOptions &options,
+                                     bool prepare_only,
+                                     bool install_only) {
+  for (const bool second_fetch : {false, true}) {
+    auto program =
+        visa_delayed_pipeline_program(store_fetch, second_fetch ? indexed_fetch : store_decode);
+    program.code.variants.front().layout.regions.push_back(
+        fixture::normal_region(dm_base, dm_cells, dm_id));
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const bool taken : {false, true}) { check_visa_dm_delay(core, ram, taken, second_fetch); }
   }
 }
 
@@ -1376,6 +1448,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_pipeline(options, prepare_only, install_only);
   verify_visa_dm_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_pipeline(options, prepare_only, install_only);
+  verify_visa_delayed_dm_pipeline(options, prepare_only, install_only);
   verify_visa_mixed_pipeline(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_pipeline_shift_programs(options, prepare_only, install_only);

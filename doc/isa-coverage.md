@@ -1537,7 +1537,10 @@ DADDR read on a taken path remains guarded. See Tables 4-1 and 4-7.
 The linear full-width VISA cases also admit absolute and postmodified
 normal-word DM stores. Installed fixtures check both parcel samples,
 predicated SIMD lanes, the shared DAG update, bounded replay and mixed-stream
-FADDR refusal. The VISA store form remains guarded during an active delay slot.
+FADDR refusal. Full-width direct delayed JUMP also admits normal-word DM stores
+of FADDR in both slots and redirected DADDR in the second slot. Installed
+fixtures check taken and untaken branch timing, the two parcel bursts, SIMD
+selection, DAG update and bounded snapshot replay in both numerical modes.
 In a qualified linear mixed-width stream, the DADDR operand follows the
 parcel lengths of the issuing instruction and its first successor. The
 fixture uses 16-bit NOPs and 32-bit immediates between 48-bit DADDR reads,
