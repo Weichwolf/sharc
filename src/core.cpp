@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -177,6 +178,7 @@ struct NativeImage::Impl {
   std::vector<RegisterStep> register_steps;
   std::vector<FixedPointBranch> fixed_point_branches;
   std::map<std::uint64_t, unsigned> compressed_widths;
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> units_by_entry;
 };
 
 std::span<const std::byte> SemanticImage::bitcode() const noexcept {
@@ -938,12 +940,14 @@ struct Core::Impl {
     if (selection && selection->entry == entry && selection->mode == mode) {
       return selection->index;
     }
-    const auto unit = std::ranges::find_if(units, [&](const auto &candidate) {
-      return candidate.variant == variant && candidate.entry == entry &&
-             (mode & candidate.mask) == candidate.context;
-    });
-    if (unit == units.end()) { return std::nullopt; }
-    return static_cast<std::size_t>(unit - units.begin());
+    const auto &entries = installed->units_by_entry;
+    const auto found = entries.find(instruction_key(variant, entry));
+    if (found == entries.end()) { return std::nullopt; }
+    for (const auto index : found->second) {
+      const auto &candidate = units[index];
+      if ((mode & candidate.mask) == candidate.context) { return index; }
+    }
+    return std::nullopt;
   }
 
   RunResult execute(std::uint64_t instructions,
@@ -1115,6 +1119,12 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   auto bound = std::make_shared<NativeImage::Impl>();
   bound->image = image.impl_->image;
   bound->lifetime = symbols.lifetime;
+  // Preserve the prepared order of masked MODE1 contexts for each entry.
+  const auto &units = bound->image->units;
+  for (std::size_t index = 0; index < units.size(); ++index) {
+    const auto &unit = units[index];
+    bound->units_by_entry[instruction_key(unit.variant, unit.entry)].push_back(index);
+  }
   bound->report.identity = bound->image->identity;
   bound->text_ranges.assign(symbols.fault_map.text_ranges.begin(),
                             symbols.fault_map.text_ranges.end());
