@@ -1032,11 +1032,77 @@ void verify_visa_pipeline(const sharc::CompileOptions &options,
   for (const auto mode : {0U, simd}) { verify_visa_linear(core, mode); }
 }
 
+fixture::Program visa_mixed_decode_program(bool truncated) {
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000; // R8 = 42.
+  sharc::CodeSpan span;
+  fixture::append(span, read_decode);
+  fixture::append(span, compact_nop, fixture::Width::short_word);
+  if (!truncated) {
+    fixture::append(span, compact_immediate, fixture::Width::wide_word);
+    fixture::append(span, read_decode);
+    fixture::append(span, compact_immediate, fixture::Width::wide_word);
+    fixture::append(span, compact_nop, fixture::Width::short_word);
+  }
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, visa_linear_entry, span.parcels);
+  program.code.variants.front().entries.push_back(visa_linear_entry);
+  return program;
+}
+
+void verify_mixed_decode(sharc::Core &core, std::uint32_t mode) {
+  constexpr auto first = std::uint64_t{visa_linear_entry + 4} << raw_bits;
+  constexpr auto second = std::uint64_t{visa_linear_entry + 11} << raw_bits;
+  constexpr auto marker = std::uint64_t{42} << raw_bits;
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.mode1 = mode;
+  registers.pe[0].astat = zero;
+  for (auto &lane : registers.pe) { lane.data[0][1] = initial; }
+  core.set_registers(registers);
+  const auto deadline = core.state().progress.base_cycles + 4;
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa_linear_entry + 3 &&
+            core.registers().pe[0].data[0][1] == first &&
+            core.registers().pe[1].data[0][1] == initial,
+        "DADDR did not sample the instruction following a single parcel");
+  const auto checkpoint = core.save();
+  check(fixture::completed(core.run(3), 3, 3) && core.registers().pc == visa_linear_entry + 9 &&
+            core.registers().pe[0].data[0][8] == marker &&
+            core.registers().pe[0].data[0][1] == second &&
+            core.registers().pe[1].data[0][1] == initial,
+        "DADDR did not sample the instruction following two parcels");
+  const auto final = core.state();
+  core.restore(checkpoint);
+  check(fixture::completed(core.run_until(deadline), 3, 3) && core.state() == final,
+        "Exact bounded replay changed the mixed-width DADDR sample");
+}
+
+void verify_visa_mixed_pipeline(const sharc::CompileOptions &options,
+                                bool prepare_only,
+                                bool install_only) {
+  const auto truncated = visa_mixed_decode_program(true);
+  const auto fault = fixture::refusal(truncated.code, "Accepted DADDR without both successors");
+  check(fault.address == visa_linear_entry && fault.instruction == read_decode,
+        "The missing decode successor changed the issuing instruction");
+  auto program = visa_mixed_decode_program(false);
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto native = sharc::Core::compile(program.code, options);
+  sharc::Core core(program.memory(), options.mode);
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  if (install_only) { return; }
+  for (const auto mode : {0U, simd}) { verify_mixed_decode(core, mode); }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
   check_read_only(options);
   verify_visa_pipeline(options, prepare_only, install_only);
+  verify_visa_mixed_pipeline(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_pipeline_shift_programs(options, prepare_only, install_only);
   verify_pipeline_float_programs(options, prepare_only, install_only);

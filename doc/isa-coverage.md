@@ -1524,9 +1524,13 @@ Full-width VISA Type 5a can read FADDR and DADDR through a register move
 in a linear full-width VISA variant without PM data accesses. The fetch
 stages advance in three-parcel units. The installed fixture checks both
 stage addresses, per-lane predicates and exact clock-bound replay in
-Strict and FastFP32. Mixed-width variants still require qualified
-instruction alignment buffer timing. See Programming Reference 2.4,
-Table 4-2.
+Strict and FastFP32. See Programming Reference 2.4, Table 4-2.
+In a qualified linear mixed-width stream, the DADDR operand follows the
+parcel lengths of the issuing instruction and its first successor. The
+fixture uses 16-bit NOPs and 32-bit immediates between 48-bit DADDR reads,
+checks both parcel addresses and replays at an exact clock bound. Both
+successor instructions must be declared. Mixed FADDR operands and general
+instruction alignment buffer state remain open. See Table 4-3.
 Classic Type 5a also permits the qualified reads alongside a fixed ALU
 operation. Installed fixtures compare original register operands, transfer
 write priority on an aliased destination, arithmetic flags, SISD and SIMD,

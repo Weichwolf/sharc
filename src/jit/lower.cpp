@@ -2697,6 +2697,7 @@ private:
   std::optional<DelayedPipelineRead> delayed_pipeline_read(const Instruction &op,
                                                            unsigned reg) const;
   void guard_pipeline_address(const Values &values, const Instruction &op, bool partial);
+  [[nodiscard]] std::uint32_t linear_pipeline_address(const Instruction &op, unsigned reg) const;
   llvm::Value *read_stack_register(const Values &values, unsigned reg);
   llvm::Value *pc_stack_depth(const Values &values);
   llvm::Value *pc_stack_top_present(llvm::Value *depth);
@@ -3556,6 +3557,18 @@ std::optional<DelayedPipelineRead> Lowering::delayed_pipeline_read(const Instruc
                              .value = reg == faddr_register ? fetch : target};
 }
 
+std::uint32_t Lowering::linear_pipeline_address(const Instruction &op, unsigned reg) const {
+  if (op.instruction_set == InstructionSet::visa && reg == daddr_register) {
+    const auto following = addresses_.find(next_pc(op));
+    if (following != addresses_.end()) {
+      const auto &successor = instructions_[following->second];
+      if (successor.instruction_set == InstructionSet::visa) { return next_pc(successor); }
+    }
+  }
+  const auto distance = reg == faddr_register ? loop_fetch_distance : loop_decode_distance;
+  return (op.address + distance * fetch_address_units(op.instruction_set)) & maximum_pc;
+}
+
 llvm::Value *Lowering::read_register(const Values &values, const Instruction &op, unsigned reg) {
   if (dag_register(reg)) {
     auto *word = values[index_value + dag_number(reg)];
@@ -3575,9 +3588,7 @@ llvm::Value *Lowering::read_register(const Values &values, const Instruction &op
   }
   if (reg == pc_register) { return vector(64, std::uint64_t{op.address} << raw_extension_bits); }
   if (pipeline_address_register(reg)) {
-    const auto distance = reg == faddr_register ? loop_fetch_distance : loop_decode_distance;
-    const auto address =
-        (op.address + distance * fetch_address_units(op.instruction_set)) & maximum_pc;
+    const auto address = linear_pipeline_address(op, reg);
     auto *linear = vector(64, std::uint64_t{address} << raw_extension_bits);
     if (const auto redirected = delayed_pipeline_read(op, reg)) {
       auto *pending = load(64, delayed_target_slot);
@@ -12007,6 +12018,50 @@ void collect_continuations(std::vector<Continuation> &continuations,
   }
 }
 
+bool linear_mixed_decode_packet(const Instruction &op) {
+  if (op.type == nop_type) { return true; }
+  if (op.type == immediate_move_type) { return data_register(loaded_register(op)); }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && data_register(move.destination) &&
+         (data_register(move.source) || move.source == daddr_register);
+}
+
+bool declared_visa_decode_successors(const InstructionMap &code, const Instruction &op) {
+  const auto first = code.find(next_pc(op));
+  if (first == code.end() || first->second->instruction_set != InstructionSet::visa) {
+    return false;
+  }
+  const auto decode = code.find(next_pc(*first->second));
+  return decode != code.end() && decode->second->instruction_set == InstructionSet::visa;
+}
+
+void validate_mixed_visa_reads(const InstructionMap &code,
+                               const Instruction &observer,
+                               std::string_view identity) {
+  for (const auto &entry : code) {
+    const auto &op = *entry.second;
+    if (op.instruction_set != InstructionSet::visa) { continue; }
+    const auto reg = data_source_register(op);
+    if (reg == faddr_register) {
+      reject(
+          op, identity, FaultReason::unsupported_instruction, "Mixed VISA FADDR needs IAB timing");
+    }
+    if (!linear_mixed_decode_packet(op)) {
+      reject(observer,
+             identity,
+             FaultReason::unsupported_instruction,
+             "Mixed VISA DADDR requires a qualified linear decode stream");
+    }
+    if (reg == daddr_register && !declared_visa_decode_successors(code, op)) {
+      reject(op,
+             identity,
+             FaultReason::unsupported_instruction,
+             "Mixed VISA DADDR needs both declared successor instructions");
+    }
+  }
+}
+
 void validate_visa_pipeline_reads(const InstructionMap &code, std::string_view identity) {
   const auto observer = std::ranges::find_if(code, [](const auto &entry) {
     const auto &op = *entry.second;
@@ -12017,13 +12072,19 @@ void validate_visa_pipeline_reads(const InstructionMap &code, std::string_view i
   if (std::ranges::any_of(code, [](const auto &entry) {
         const auto &op = *entry.second;
         return op.instruction_set == InstructionSet::visa &&
-               (op.bits != full_instruction_bits || branch(op) || idle(op) || loop_setup(op) ||
-                flush_cache(op) || program_data_access(op));
+               (branch(op) || idle(op) || loop_setup(op) || flush_cache(op) ||
+                program_data_access(op));
       })) {
     reject(*observer->second,
            identity,
            FaultReason::unsupported_instruction,
-           "VISA pipeline address requires linear full-width code without PM data access");
+           "VISA pipeline address requires linear code without PM data access");
+  }
+  if (std::ranges::any_of(code, [](const auto &entry) {
+        return entry.second->instruction_set == InstructionSet::visa &&
+               entry.second->bits != full_instruction_bits;
+      })) {
+    validate_mixed_visa_reads(code, *observer->second, identity);
   }
 }
 
