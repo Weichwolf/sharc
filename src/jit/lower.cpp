@@ -2320,10 +2320,17 @@ private:
                              const Instruction &op,
                              const MemoryMove &move,
                              const MemoryOperands &operands);
+  llvm::Value *uses_callback(const MemoryOperands &operands);
   void guard_owner_io(const Values &values,
                       const Instruction &op,
-                      const MemoryOperands &operands,
+                      llvm::Value *uses_owner,
                       bool partial);
+  void route_stores(const Values &values,
+                    const Instruction &op,
+                    const MemoryMove &move,
+                    MemoryOperands &operands,
+                    llvm::Value *uses_owner,
+                    bool partial);
   llvm::Value *direct_word(const MemoryMove &move, const MemoryWord &word, llvm::Value *payload);
   llvm::Value *memory_word(const Values &values,
                            const Instruction &op,
@@ -4994,7 +5001,7 @@ void Lowering::memory_instruction(Values &values,
                                   const MemoryRead *program_read) {
   const auto move = memory_move(op);
   auto *selected = conditional_memory(op) ? compute_condition(values, op) : nullptr;
-  const auto operands = memory_operands(values, op, move, partial, selected);
+  auto operands = memory_operands(values, op, move, partial, selected);
   if (!move.write && move.reg == pcstk_register && move.addressing != MemoryAddressing::absolute) {
     auto *wide = wide_memory_view(move, operands.words[0].view);
     if (wide != builder_.getFalse()) {
@@ -5010,7 +5017,9 @@ void Lowering::memory_instruction(Values &values,
       guard_loop_address_write(values, op, writes_address, partial);
     }
   }
-  guard_owner_io(values, op, operands, partial);
+  auto *uses_owner = uses_callback(operands);
+  guard_owner_io(values, op, uses_owner, partial);
+  route_stores(values, op, move, operands, uses_owner, partial);
   const auto read =
       program_read == nullptr ? memory_transfer(values, op, move, operands) : *program_read;
   const bool mode_load = loads_mode_from_memory(op);
@@ -5059,10 +5068,13 @@ void Lowering::parallel_memory_instruction(Values &values,
                                            bool partial,
                                            HardwareTurnPlan plan) {
   const auto [data, program] = memory_moves(op).transfers;
-  const auto data_operands = memory_operands(values, op, data, partial);
-  const auto program_operands = memory_operands(values, op, program, partial);
-  guard_owner_io(values, op, data_operands, partial);
-  guard_owner_io(values, op, program_operands, partial);
+  auto data_operands = memory_operands(values, op, data, partial);
+  auto program_operands = memory_operands(values, op, program, partial);
+  auto *uses_owner =
+      builder_.CreateOr(uses_callback(data_operands), uses_callback(program_operands));
+  guard_owner_io(values, op, uses_owner, partial);
+  route_stores(values, op, data, data_operands, uses_owner, partial);
+  route_stores(values, op, program, program_operands, uses_owner, partial);
   // A contended memory block completes the DM access before the PM access.
   const auto data_read = memory_transfer(values, op, data, data_operands);
   const auto program_read = plan.program_read == nullptr
@@ -5108,7 +5120,9 @@ Lowering::effective_address(const MemoryMove &move, llvm::Value *index, llvm::Va
 }
 
 void Lowering::select_memory_callback(const MemoryMove &move, MemoryOperands &operands) {
-  if (!runtime_io_ || std::ranges::none_of(variant_.layout.regions, [&](const auto &layout) {
+  if (!runtime_io_) { return; }
+  const bool journal = move.write && variant_.layout.journal_mixed_stores;
+  if (!journal && std::ranges::none_of(variant_.layout.regions, [&](const auto &layout) {
         return callback_region(layout) && !native_backing(layout, move.write) &&
                layout.space == move.space && (move.write ? layout.writable : layout.readable);
       })) {
@@ -5510,11 +5524,11 @@ MemoryRead Lowering::memory_transfer(const Values &values,
   return read;
 }
 
-void Lowering::guard_owner_io(const Values &values,
-                              const Instruction &op,
-                              const MemoryOperands &operands,
-                              bool partial) {
-  if (!owner_io_boundaries_ || operands.callback == nullptr) { return; }
+llvm::Value *Lowering::uses_callback(const MemoryOperands &operands) {
+  if ((!owner_io_boundaries_ && !variant_.layout.journal_mixed_stores) ||
+      operands.callback == nullptr) {
+    return builder_.getFalse();
+  }
   const std::array enabled{operands.first_enabled, operands.paired, operands.short_px};
   llvm::Value *uses_owner = builder_.getFalse();
   for (std::size_t cell = 0; cell < enabled.size(); ++cell) {
@@ -5524,7 +5538,37 @@ void Lowering::guard_owner_io(const Values &values,
         builder_.CreateSelect(enabled[cell], builder_.CreateIsNull(host), builder_.getFalse());
     uses_owner = builder_.CreateOr(uses_owner, selected);
   }
-  if (uses_owner == builder_.getFalse()) { return; }
+  return uses_owner;
+}
+
+void Lowering::route_stores(const Values &values,
+                            const Instruction &op,
+                            const MemoryMove &move,
+                            MemoryOperands &operands,
+                            llvm::Value *uses_owner,
+                            bool partial) {
+  if (!move.write || !variant_.layout.journal_mixed_stores || uses_owner == builder_.getFalse() ||
+      operands.callback == nullptr) {
+    return;
+  }
+  // Resolve every enabled lane first. A later callback may refuse its
+  // access, so the owner must see even the first store of a mixed packet.
+  auto *available = builder_.CreateOr(builder_.CreateNot(uses_owner),
+                                      builder_.CreateIsNotNull(operands.callback));
+  instruction_guard(values, op, available, partial, NativeExit::unsupported_memory);
+  auto *callback = llvm::ConstantPointerNull::get(builder_.getPtrTy());
+  for (auto &word : operands.words) {
+    if (word.host != nullptr) {
+      word.host = builder_.CreateSelect(uses_owner, callback, word.host);
+    }
+  }
+}
+
+void Lowering::guard_owner_io(const Values &values,
+                              const Instruction &op,
+                              llvm::Value *uses_owner,
+                              bool partial) {
+  if (!owner_io_boundaries_ || uses_owner == builder_.getFalse()) { return; }
   auto *limit = builder_.CreateGEP(builder_.getInt64Ty(),
                                    function_->getArg(unit_controls),
                                    builder_.getInt64(owner_boundary_mask));

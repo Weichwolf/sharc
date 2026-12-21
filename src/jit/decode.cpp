@@ -421,6 +421,7 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
       digest.number(static_cast<std::uint64_t>(loop->program_store_before_fetch));
     }
     digest.number(static_cast<std::uint64_t>(variant.layout.ordinary_regions));
+    digest.number(static_cast<std::uint64_t>(variant.layout.journal_mixed_stores));
     digest.number(variant.layout.regions.size());
     for (const auto &region : variant.layout.regions) {
       digest.number(static_cast<std::uint8_t>(region.space));

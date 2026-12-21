@@ -1586,6 +1586,13 @@ repeated refusal to advance the untouched packet, selected SIMD lanes and
 parallel PM I/O with a native DM store. A regular grant then observes the
 same issue clock and ordered effects in Strict and FastFP32.
 
+Ordinary regions can select `journal_mixed_stores`. A pure RAM packet
+uses native stores. If any active lane on either bus uses a callback,
+all stores in that packet use the owner's write callback in issue order.
+The owner updates aliased storage and journals effects through retirement.
+The parallel SIMD fixture checks direct PM readback after DM stores, an
+owner fence, missing write callback and rejection of the last PM lane.
+
 The owner-local callback fixtures check private RAM access, declared and
 timed control stops, and the issue clock after a grouped absolute or indirect
 JUMP. A DAG dependency adds two CCLKs to a grouped prefix before JUMP.

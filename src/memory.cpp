@@ -155,6 +155,13 @@ std::string_view complete_views_error(const Memory::Views &views) {
 }
 
 void validate_memory_layout(const CodeVariant &variant, std::string_view identity) {
+  if (variant.layout.journal_mixed_stores && !variant.layout.ordinary_regions) {
+    refuse(FaultReason::invalid_image,
+           identity,
+           variant.id,
+           0,
+           "mixed store journals require ordinary memory regions");
+  }
   const auto &regions = variant.layout.regions;
   for (std::size_t i = 0; i < regions.size(); ++i) {
     const auto &a = regions[i];
