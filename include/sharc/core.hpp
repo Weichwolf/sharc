@@ -358,6 +358,12 @@ public:
   // The owner still executes through the native grant before publishing state.
   [[nodiscard]] unsigned int fixed_point_branch_cycles() const;
 
+  // Nominal cycles for the stopped BIT TST / IF NOT TF JUMP pair when one
+  // sampled input is already low and the pair preserves the bit test flag.
+  // The owner preserves the pin sample and checks asynchronous events. It
+  // still executes both instructions before publishing state. Zero is uncertified.
+  [[nodiscard]] unsigned int fixed_flag_poll_cycles() const;
+
   // Available inside a synchronous data callback on this core's thread.
   // Both transfers of one guest instruction report the same preceding clock.
   [[nodiscard]] std::optional<IoInstruction> current_io_instruction() const noexcept;

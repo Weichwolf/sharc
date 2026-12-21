@@ -67,6 +67,90 @@ void declared_owner_boundary(sharc::ExecutionMode mode) {
         "Ordinary grants did not preserve the complete guest loop");
 }
 
+void fixed_flag_poll(sharc::ExecutionMode mode, sharc::InstructionSet set, bool paired) {
+  constexpr std::uint32_t visa_entry = 0x120d00;
+  constexpr std::uint64_t nop = 0;
+  constexpr std::uint64_t test_pin = 0x148500000004; // BIT TST FLAGS, FLAG1 level.
+  constexpr std::uint64_t branch = 0x063a00000000;   // IF NOT TF JUMP.
+  constexpr std::uint32_t flag = 1U << 2;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint32_t btf = 1U << 18;
+  constexpr unsigned period = 6;
+  constexpr std::uint64_t repeated = 4;
+  const bool visa = set == sharc::InstructionSet::visa;
+  const auto base = visa ? visa_entry : fixture::code_address;
+  const auto width = visa ? 3U : 1U;
+  const auto entry = base + width;
+  const std::array words{nop, test_pin, branch | entry, nop};
+  fixture::Program program(words);
+  if (visa) {
+    sharc::CodeSpan parcels;
+    for (const auto word : words) { fixture::append(parcels, word); }
+    fixture::add_visa_code(program, base, parcels.parcels);
+    program.code.variants.front().entries = {base};
+  }
+  const auto image = sharc::Core::compile(
+      program.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
+  sharc::Core core(program.memory(), mode);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  core.reset(base, set);
+  auto regs = core.registers();
+  if (paired) { regs.mode1 |= simd; }
+  core.set_registers(regs);
+  check(core.fixed_flag_poll_cycles() == 0 && fixture::completed(core.run(3), 3, 1 + period) &&
+            core.registers().pc == entry,
+        "The first real FLAG-test branch did not establish its repeatable head and cycle");
+  check(core.fixed_flag_poll_cycles() == period && core.fixed_point_branch_cycles() == 0,
+        "The stopped low input should certify the pair and only the pair");
+  const auto parked = core.save();
+  regs = core.registers();
+  constexpr auto clocks = repeated * period;
+  const auto deadline = core.state().progress.base_cycles + clocks;
+  regs.emuclk += clocks;
+  const auto fixed = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  check(fixture::completed(fixed, 2 * repeated, clocks) && !fixed.before_owner_io &&
+            core.registers() == regs && core.fixed_flag_poll_cycles() == period,
+        std::string("The FLAG poll lost its native continuation: ") +
+            " instructions=" + std::to_string(fixed.progress.instructions) +
+            " clocks=" + std::to_string(fixed.progress.base_cycles) + " EMUCLK=" +
+            std::to_string(core.registers().emuclk) + "/" + std::to_string(regs.emuclk) +
+            " PC=" + std::to_string(core.registers().pc) + "/" + std::to_string(regs.pc));
+  core.restore(parked);
+  auto changed = core.registers();
+  changed.flags |= flag;
+  core.set_registers(changed);
+  check(core.fixed_flag_poll_cycles() == 0 && fixture::completed(core.run(2), 2, 3) &&
+            core.registers().pc == entry + (2 * width) && (core.registers().pe[0].astat & btf) != 0,
+        "A high input was certified or the original branch did not fall through");
+  core.restore(parked);
+  changed = core.registers();
+  changed.flags |= flag << 1;
+  core.set_registers(changed);
+  check(core.fixed_flag_poll_cycles() == 0, "An output pin was certified as a parked input");
+  core.restore(parked);
+  changed = core.registers();
+  changed.pe[0].astat |= btf;
+  core.set_registers(changed);
+  check(core.fixed_flag_poll_cycles() == 0, "A FLAG test that changes BTF was certified unchanged");
+  core.restore(parked);
+  constexpr auto timer_control = 1U << 5;
+  constexpr auto timer_clocks = 100U;
+  changed = core.registers();
+  changed.mode2 |= timer_control;
+  changed.tcount = timer_clocks;
+  core.set_registers(changed);
+  check(core.timer_expiry_in() == timer_clocks && core.fixed_flag_poll_cycles() == 0,
+        "A running timer must retain its own FLAG poll boundary");
+}
+
+void fixed_flag_polls() {
+  for (const auto mode : fixture::numeric_modes) {
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      for (const auto paired : {false, true}) { fixed_flag_poll(mode, set, paired); }
+    }
+  }
+}
+
 void visa_owner_boundary(sharc::ExecutionMode mode) {
   constexpr std::uint32_t entry = 0x120d00;
   constexpr std::uint64_t deadline = 8;
@@ -8444,6 +8528,7 @@ int run_control_suite() {
 int main(int argc, char **argv) {
   if (argc == 1) {
     const auto loop_conditions = fixture::run_test([] {
+      fixed_flag_polls();
       visa_carry_loops();
       visa_overflow_loops();
       visa_shifter_loops(zero_sample);
@@ -8454,7 +8539,9 @@ int main(int argc, char **argv) {
   return fixture::run_test([&] {
     check(argc == 2, "Expected one loop fixture option or no arguments");
     const std::string_view option(argv[1]);
-    if (option == "--counted-index-updates") {
+    if (option == "--fixed-flag-polls") {
+      fixed_flag_polls();
+    } else if (option == "--counted-index-updates") {
       counted_turn_index_updates();
     } else if (option == "--counted-terminal-prefix") {
       for (const auto length : {2U, 3U, 8U}) { counted_terminal_fetch_prefix(length); }

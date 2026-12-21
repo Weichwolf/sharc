@@ -910,6 +910,14 @@ wait states, as described on pages 4-90 and 4-91 of Programming Reference 2.4.
 It checks distinct latch and sample values, unselected pins and snapshot
 replay. A level write to an input faults before retirement. A single operation
 that selects both the direction and level of the same pin is invalid.
+The stopped-owner query certifies a six-clock `BIT TST FLAGS` and backward
+`IF NOT TF JUMP` turn when the selected input and bit-test flags are already
+low. Classic and full-width VISA fixtures check the Address interlock,
+branch refill, exact owner grant and snapshot continuation in both arithmetic
+modes and in SISD and SIMD. They also check that a new input sample, output
+direction or an existing bit-test flag prevents certification. The owner
+also keeps a separate boundary for an active or transitioning timer and
+executes certified work before publishing the core state.
 Classic and full-width VISA Type 2a compute accepts FLAG0_IN through FLAG3_IN
 and their complements. It samples the owner's pin level for PEx and both
 SIMD lanes. The installed fixture varies pin levels independently of the
