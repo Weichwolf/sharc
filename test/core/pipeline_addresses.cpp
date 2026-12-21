@@ -1374,6 +1374,86 @@ fixture::Program compact_pipeline_move_program(std::uint64_t word, bool complete
   return program;
 }
 
+constexpr std::uint64_t compact_dm_post = 0x52c0b0bf0000; // IF EQ DM(I1,M3) = DADDR.
+constexpr std::uint64_t compact_dm_pre = 0x42c0b0bf0000;  // IF EQ DM(M3,I1) = DADDR.
+constexpr std::uint64_t compact_dm_fetch = 0x52c0b03f0000;
+constexpr std::uint64_t compact_dm_long = 0x52c0f0bf0000;
+constexpr std::uint64_t compact_pm_decode = 0x52c1b0bf0000;
+
+void check_compact_pipeline_store(sharc::Core &core,
+                                  DmWords &ram,
+                                  LinearCase input,
+                                  bool premodified) {
+  seed_parallel(core, input, visa_linear_entry, sharc::InstructionSet::visa);
+  auto before = core.registers();
+  constexpr std::uint32_t negative_two = 0xfffffffe;
+  before.dag[0][1].index = dm_base + (premodified ? 4U : 2U);
+  before.dag[0][3].modifier = premodified ? negative_two : 2U;
+  core.set_registers(before);
+  const auto saved = core.save();
+  const auto deadline = core.state().progress.base_cycles + 2;
+  const auto selected = input.predicates & (input.mode == simd ? 3U : 1U);
+  ram.fill(untouched_word);
+  auto expected = ram;
+  constexpr auto decode = visa_linear_entry + 3;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    if ((selected & (1U << lane)) != 0) { expected[2 + lane] = decode; }
+  }
+  auto dag = before.dag;
+  if (!premodified && selected != 0) { dag[0][1].index += 2; }
+  check(fixture::completed(core.run(1), 1, 1) && ram == expected &&
+            core.registers().pe == before.pe && core.registers().dag == dag &&
+            core.registers().pc == visa_linear_entry + 2,
+        "Compact DADDR store changed an unselected word, sample, predicate or DAG");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == decode,
+        "The successor of the compact DADDR store did not retire at its parcel boundary");
+  const auto after = core.state();
+  core.restore(saved);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run_until(deadline), 2, 2) && core.state() == after &&
+            ram == expected,
+        "An absolute grant changed the compact DADDR store or scheduler clocks");
+}
+
+void verify_compact_pipeline_stores(const sharc::CompileOptions &options,
+                                    bool prepare_only,
+                                    bool install_only) {
+  const std::array refused{std::pair{compact_dm_fetch, true},
+                           std::pair{compact_dm_long, true},
+                           std::pair{compact_pm_decode, true},
+                           std::pair{compact_dm_post, false}};
+  for (const auto &[word, complete] : refused) {
+    const auto program = compact_pipeline_move_program(word, complete);
+    const auto error =
+        fixture::refusal(program.code, "Accepted an unqualified compact pipeline store");
+    check(error.address == visa_linear_entry && error.instruction == word &&
+              error.instruction_bits == 32,
+          "Compact pipeline store refusal lost the raw encoding or PC");
+  }
+  for (const bool premodified : {false, true}) {
+    const auto word = premodified ? compact_dm_pre : compact_dm_post;
+    auto program = compact_pipeline_move_program(word, true);
+    program.code.variants.front().layout.regions.push_back(
+        fixture::normal_region(dm_base, dm_cells, dm_id));
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto native = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (const auto mode : {0U, simd}) {
+      for (unsigned predicates = 0; predicates < 4; ++predicates) {
+        check_compact_pipeline_store(
+            core, ram, {.mode = mode, .predicates = predicates}, premodified);
+      }
+    }
+  }
+}
+
 void check_compact_pipeline_move(sharc::Core &core, LinearCase input) {
   seed_parallel(core, input, visa_linear_entry, sharc::InstructionSet::visa);
   auto expected = core.registers().pe;
@@ -1807,6 +1887,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   check_read_only(options);
   verify_visa_pipeline(options, prepare_only, install_only);
   verify_compact_pipeline_moves(options, prepare_only, install_only);
+  verify_compact_pipeline_stores(options, prepare_only, install_only);
   verify_visa_dm_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_dm_pipeline(options, prepare_only, install_only);
