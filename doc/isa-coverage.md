@@ -1550,10 +1550,12 @@ DM stores use the same Decode address in this stream. Installed fixtures check
 both successor widths, lane selection, the shared DAG update, missing successor
 refusal and bounded replay in both numerical modes. Mixed FADDR operands and general
 instruction alignment buffer state remain open. See Table 4-3.
-Classic Type 5a also permits the qualified reads alongside a fixed ALU
-operation. Installed fixtures compare original register operands, transfer
-write priority on an aliased destination, arithmetic flags, SISD and SIMD,
-and the redirected stage samples in bounded execution.
+Classic and full-width VISA Type 5a admit the qualified reads alongside a
+fixed ALU operation. Installed fixtures compare original register operands,
+transfer write priority on an aliased destination, arithmetic flags, SISD
+and SIMD, and the redirected stage samples in bounded execution. The linear
+mixed-width Decode case also checks its compact successor. A selected
+first-slot Decode read on a taken VISA jump stops before its ALU effect.
 Classic Type 5a also admits qualified FADDR and DADDR reads with parallel
 register-count LSHIFT, ASHIFT, ROT, OR LSHIFT and OR ASHIFT. The installed
 tests check directional counts, signed fill, rotate wrap and transfer

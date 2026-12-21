@@ -1222,6 +1222,12 @@ void validate_computed_branch(const Instruction &instruction, std::string_view i
   validate_condition(instruction, identity);
 }
 
+bool pipeline_fixed_compute(const Compute &compute) {
+  return compute.kind == ComputeKind::none ||
+         (compute.kind == ComputeKind::alu &&
+          std::ranges::contains(fixed_operations, compute.opcode));
+}
+
 void validate_register_move(const Instruction &instruction, std::string_view identity) {
   const auto move = register_move(instruction);
   constexpr auto swap_allowed = std::uint64_t{0x78} << 40 | (std::uint64_t{15} << 38) |
@@ -1241,19 +1247,18 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
                                                  FloatingOp::absolute,
                                                  FloatingOp::copy_sign};
   const auto floating = static_cast<FloatingOp>(compute.opcode);
-  const bool pipeline_compute =
-      compute.kind == ComputeKind::none ||
-      (compute.kind == ComputeKind::alu &&
-       (std::ranges::contains(fixed_operations, compute.opcode) || floating_arithmetic(floating) ||
-        std::ranges::contains(pipeline_float_operations, floating))) ||
-      multiplier_register_product(compute) ||
-      (compute.kind == ComputeKind::shifter &&
-       std::ranges::contains(pipeline_shifts, compute.opcode));
+  const bool fixed_pipeline = pipeline_fixed_compute(compute);
+  const bool pipeline_compute = fixed_pipeline ||
+                                (compute.kind == ComputeKind::alu &&
+                                 (floating_arithmetic(floating) ||
+                                  std::ranges::contains(pipeline_float_operations, floating))) ||
+                                multiplier_register_product(compute) ||
+                                (compute.kind == ComputeKind::shifter &&
+                                 std::ranges::contains(pipeline_shifts, compute.opcode));
   const bool classic_pipeline =
       instruction.instruction_set == InstructionSet::isa && pipeline_compute;
   const bool visa_pipeline = instruction.instruction_set == InstructionSet::visa &&
-                             instruction.bits == full_instruction_bits &&
-                             compute.kind == ComputeKind::none;
+                             instruction.bits == full_instruction_bits && fixed_pipeline;
   const bool pipeline_read = pipeline_address_register(move.source) &&
                              data_register(move.destination) && !move.swap &&
                              (classic_pipeline || visa_pipeline);
@@ -1307,12 +1312,9 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
 }
 
 bool pipeline_address_store(const Instruction &instruction, const MemoryMove &move) {
-  const auto &compute = instruction.compute;
-  const bool fixed_alu =
-      compute.kind == ComputeKind::alu && std::ranges::contains(fixed_operations, compute.opcode);
-  const bool pipeline_compute = compute.kind == ComputeKind::none || fixed_alu;
   return pipeline_address_register(move.reg) && move.write && move.space == MemorySpace::data &&
-         !move.force_long && instruction.bits == full_instruction_bits && pipeline_compute;
+         !move.force_long && instruction.bits == full_instruction_bits &&
+         pipeline_fixed_compute(instruction.compute);
 }
 
 void validate_memory_register(const Instruction &instruction, std::string_view identity) {
@@ -12041,10 +12043,11 @@ bool linear_mixed_decode_packet(const Instruction &op) {
     const auto move = memory_move(op);
     return move.reg == daddr_register && pipeline_address_store(op, move);
   }
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  if (op.type != register_move_type) { return false; }
   const auto move = register_move(op);
-  return !move.swap && data_register(move.destination) &&
-         (data_register(move.source) || move.source == daddr_register);
+  if (move.swap || !data_register(move.destination)) { return false; }
+  if (move.source == daddr_register) { return pipeline_fixed_compute(op.compute); }
+  return data_register(move.source) && op.compute.kind == ComputeKind::none;
 }
 
 bool declared_visa_decode_successors(const InstructionMap &code, const Instruction &op) {
