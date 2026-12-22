@@ -40,6 +40,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string>
@@ -12215,17 +12216,17 @@ void collect_continuations(std::vector<Continuation> &continuations,
   }
 }
 
-bool linear_mixed_decode_packet(const Instruction &op) {
+bool linear_mixed_pipeline_packet(const Instruction &op) {
   if (op.type == nop_type) { return true; }
   if (op.type == immediate_move_type) { return data_register(loaded_register(op)); }
   if (single_memory_transfer(op) || conditional_memory(op)) {
     const auto move = memory_move(op);
-    return move.reg == daddr_register && pipeline_address_store(op, move);
+    return pipeline_address_store(op, move);
   }
   if (op.type != register_move_type) { return false; }
   const auto move = register_move(op);
   if (move.swap || !data_register(move.destination)) { return false; }
-  if (move.source == daddr_register) { return pipeline_fixed_compute(op.compute); }
+  if (pipeline_address_register(move.source)) { return pipeline_fixed_compute(op.compute); }
   return data_register(move.source) && op.compute.kind == ComputeKind::none;
 }
 
@@ -12238,22 +12239,56 @@ bool declared_visa_decode_successors(const InstructionMap &code, const Instructi
   return decode != code.end() && decode->second->instruction_set == InstructionSet::visa;
 }
 
+bool declared_visa_full_fetch(const InstructionMap &code, const Instruction &op) {
+  auto address = next_pc(op);
+  for (unsigned i = 0; i < loop_fetch_distance; ++i) {
+    const auto next = code.find(address);
+    if (next == code.end() || next->second->instruction_set != InstructionSet::visa ||
+        next->second->bits != full_instruction_bits) {
+      return false;
+    }
+    address = next_pc(*next->second);
+  }
+  return true;
+}
+
+bool compact_visa_reaches_pc_wrap(const InstructionMap &code) {
+  if (!code.contains(0)) { return false; }
+  auto next = std::uint32_t{};
+  for (const auto &[address, packet] : code | std::views::reverse) {
+    if (packet->instruction_set != InstructionSet::visa || next_pc(*packet) != next) { break; }
+    if (packet->bits != full_instruction_bits) { return true; }
+    next = address;
+  }
+  return false;
+}
+
 void validate_mixed_visa_reads(const InstructionMap &code,
                                const Instruction &observer,
                                std::string_view identity) {
+  // A contiguous predecessor can reach parcel zero from the top of PC space.
+  std::optional<std::uint32_t> previous_next{0U};
+  auto full_width_prefix = !compact_visa_reaches_pc_wrap(code);
   for (const auto &entry : code) {
     const auto &op = *entry.second;
-    if (op.instruction_set != InstructionSet::visa) { continue; }
+    if (op.instruction_set != InstructionSet::visa) {
+      previous_next.reset();
+      continue;
+    }
+    if (previous_next != op.address) { full_width_prefix = true; }
+    full_width_prefix &= op.bits == full_instruction_bits;
+    previous_next = next_pc(op);
     const auto reg = data_source_register(op);
-    if (reg == faddr_register) {
+    // Table 4-2 applies before a compact packet reaches the alignment buffer.
+    if (reg == faddr_register && (!full_width_prefix || !declared_visa_full_fetch(code, op))) {
       reject(
           op, identity, FaultReason::unsupported_instruction, "Mixed VISA FADDR needs IAB timing");
     }
-    if (!linear_mixed_decode_packet(op)) {
+    if (!linear_mixed_pipeline_packet(op)) {
       reject(observer,
              identity,
              FaultReason::unsupported_instruction,
-             "Mixed VISA DADDR requires a qualified linear decode stream");
+             "Mixed VISA pipeline addresses require a qualified linear stream");
     }
     if (reg == daddr_register && !declared_visa_decode_successors(code, op)) {
       reject(op,
