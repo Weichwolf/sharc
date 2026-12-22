@@ -2010,6 +2010,7 @@ public:
       : module_(module),
         memory_mode_(options.memory_mode),
         owner_io_boundaries_(options.owner_io_boundaries),
+        local_cycle_fences_(options.local_cycle_fences),
         execution_mode_(options.mode),
         code_transitions_(code_transitions),
         partition_calls_(partition_calls),
@@ -2786,6 +2787,8 @@ private:
                                                        llvm::Value *address);
   void emit_instruction(std::size_t i, const std::optional<BlockCost> &grant, bool dead_status);
   void emit_partial_instruction(std::size_t i);
+  [[nodiscard]] std::pair<llvm::BasicBlock *, llvm::Value *> emit_local_cycle_fence(
+      const Values &values, llvm::Value *may_continue, llvm::BasicBlock &execute);
   [[nodiscard]] std::vector<bool> dead_alu_status() const;
   void plan_loops();
   void plan_outer_counted_loops();
@@ -2852,7 +2855,7 @@ private:
 
   llvm::Module &module_;
   CompileOptions::MemoryMode memory_mode_;
-  bool owner_io_boundaries_;
+  bool owner_io_boundaries_, local_cycle_fences_;
   ExecutionMode execution_mode_;
   bool runtime_io_{};
   bool code_transitions_{}, partition_calls_{}, code_storage_known_{};
@@ -11154,16 +11157,34 @@ void Lowering::emit_partial_instruction(std::size_t i) {
       module_.getContext(), "cold.execute." + std::to_string(i), function_);
   auto *bound =
       llvm::BasicBlock::Create(module_.getContext(), "cold.stop." + std::to_string(i), function_);
-  llvm::Value *available = builder_.CreateAnd(
-      builder_.CreateICmpNE(values[instruction_remaining_value], builder_.getInt64(0)),
-      builder_.CreateICmpNE(values[cycle_remaining_value], builder_.getInt64(0)));
+  llvm::Value *may_continue =
+      builder_.CreateICmpNE(values[instruction_remaining_value], builder_.getInt64(0));
   if (owner_events_possible()) {
-    available = builder_.CreateAnd(available, builder_.CreateNot(owner_stop_pending()));
+    may_continue = builder_.CreateAnd(may_continue, builder_.CreateNot(owner_stop_pending()));
   }
+  auto *available = builder_.CreateAnd(
+      may_continue, builder_.CreateICmpNE(values[cycle_remaining_value], builder_.getInt64(0)));
+  auto *ordinary = builder_.GetInsertBlock();
   builder_.CreateCondBr(available, execute, bound);
   builder_.SetInsertPoint(bound);
+  const bool continue_locally = local_cycle_fences_ && !sequencer_boundary(op.address);
+  const auto [resumed, remaining] = continue_locally
+                                        ? emit_local_cycle_fence(values, may_continue, *execute)
+                                        : std::pair<llvm::BasicBlock *, llvm::Value *>{};
   exit(values, builder_.getInt32(op.address), NativeExit::bound);
   builder_.SetInsertPoint(execute);
+  if (resumed != nullptr) {
+    // Both paths have the same guest SSA values. Send only the adjusted
+    // cycle counters to issue rather than feeding every register back.
+    auto *cycles = builder_.CreatePHI(builder_.getInt64Ty(), 2);
+    cycles->addIncoming(values[cycle_remaining_value], ordinary);
+    cycles->addIncoming(remaining, resumed);
+    values[cycle_remaining_value] = cycles;
+    auto *overrun = builder_.CreatePHI(builder_.getInt64Ty(), 2);
+    overrun->addIncoming(values[cycle_overrun_value], ordinary);
+    overrun->addIncoming(builder_.getInt64(0), resumed);
+    values[cycle_overrun_value] = overrun;
+  }
   guard_native_instruction(values, op, true);
   if (branch(op)) { delayed_slot(values, op, true, values[status_value]); }
   check_loop_end(values, op, true);
@@ -11185,6 +11206,58 @@ void Lowering::emit_partial_instruction(std::size_t i) {
   } else {
     complete(values, op, true, lanes, {.pipeline = pipeline, .old_status = old_status});
   }
+}
+
+std::pair<llvm::BasicBlock *, llvm::Value *> Lowering::emit_local_cycle_fence(
+    const Values &values, llvm::Value *may_continue, llvm::BasicBlock &execute) {
+  const auto control = [&](ControlSlot slot) {
+    return builder_.CreateGEP(
+        builder_.getInt64Ty(), function_->getArg(unit_controls), builder_.getInt64(slot));
+  };
+  const auto integer = [&](ControlSlot slot) {
+    return builder_.CreateLoad(builder_.getInt64Ty(), control(slot));
+  };
+  auto *address = integer(local_cycle_callback);
+  auto *budget = integer(cycle_budget);
+  auto *limit = integer(local_cycle_limit);
+  auto *elapsed = builder_.CreateAdd(budget, values[cycle_overrun_value]);
+  auto *possible = builder_.CreateAnd(may_continue, builder_.CreateIsNotNull(address));
+  possible = builder_.CreateAnd(possible, builder_.CreateICmpULT(elapsed, limit));
+  // A DAG overflow or invalid access can latch an interrupt in native SSA.
+  // The owner must see that state before the next packet issues.
+  if (stack_written_ || interrupt_latch_written_) {
+    auto *original_latch =
+        builder_.CreateTrunc(integer(local_cycle_irq_latch), builder_.getInt32Ty());
+    possible = builder_.CreateAnd(
+        possible, builder_.CreateICmpEQ(values[interrupt_latch_value], original_latch));
+  }
+  auto *service = llvm::BasicBlock::Create(module_.getContext(), "cold.fence.service", function_);
+  auto *resume = llvm::BasicBlock::Create(module_.getContext(), "cold.fence.resume", function_);
+  auto *stop = llvm::BasicBlock::Create(module_.getContext(), "cold.fence.stop", function_);
+  builder_.CreateCondBr(possible, service, stop);
+  builder_.SetInsertPoint(service);
+  auto *native_type =
+      llvm::FunctionType::get(builder_.getInt64Ty(),
+                              {builder_.getPtrTy(), builder_.getInt64Ty(), builder_.getInt64Ty()},
+                              false);
+  auto *origin = load(64, progress_cycle_slot);
+  auto *settled = builder_.CreateAdd(origin, elapsed);
+  auto *next = builder_.CreateCall(
+      native_type,
+      builder_.CreateIntToPtr(address, builder_.getPtrTy()),
+      {builder_.CreateIntToPtr(integer(local_cycle_context), builder_.getPtrTy()),
+       builder_.CreateAdd(origin, budget),
+       settled});
+  next->setDoesNotThrow();
+  auto *valid = builder_.CreateAnd(builder_.CreateICmpUGT(next, settled),
+                                   builder_.CreateICmpULE(next, builder_.CreateAdd(origin, limit)));
+  builder_.CreateCondBr(valid, resume, stop);
+  builder_.SetInsertPoint(resume);
+  auto *remaining = builder_.CreateSub(next, settled);
+  builder_.CreateStore(builder_.CreateSub(next, origin), control(cycle_budget));
+  builder_.CreateBr(&execute);
+  builder_.SetInsertPoint(stop);
+  return {resume, remaining};
 }
 
 void Lowering::plan_code_writes() {

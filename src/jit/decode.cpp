@@ -346,6 +346,10 @@ void validate_options(const CodeImage &image,
       options.memory_mode != CompileOptions::MemoryMode::direct) {
     refuse(FaultReason::invalid_image, identity, 0, 0, "unknown memory mode");
   }
+  if (!options.owner_io_boundaries && options.local_cycle_fences) {
+    refuse(
+        FaultReason::invalid_image, identity, 0, 0, "local cycle fences require owner I/O support");
+  }
   if (!options.owner_io_boundaries) {
     for (const auto &variant : image.variants) {
       if (variant.owner_boundaries.empty()) { continue; }
@@ -387,6 +391,7 @@ std::string input_identity(const CodeImage &image, const CompileOptions &options
   digest.number(static_cast<std::uint8_t>(options.mode));
   digest.number(static_cast<std::uint8_t>(options.memory_mode));
   digest.number(static_cast<std::uint64_t>(options.owner_io_boundaries));
+  if (options.local_cycle_fences) { digest.text("local_cycle_fences"); }
   digest.number(static_cast<std::uint64_t>(options.mode1_context.has_value()));
   digest.number(options.mode1_context.value_or(0));
   const auto contexts = mode1_contexts(options);

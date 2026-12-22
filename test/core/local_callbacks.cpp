@@ -9,6 +9,7 @@
 #include <optional>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
+#include <span>
 #include <string_view>
 
 namespace {
@@ -152,6 +153,149 @@ void check_local_callbacks(sharc::ExecutionMode mode, sharc::InstructionSet isa)
   const auto timer = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
   check(timer.before_owner_io && fixture::completed(timer, 0, 0),
         "A local grant moved an active core timer");
+}
+
+struct TransferFences {
+  static constexpr std::uint32_t second_word = 0x76543210;
+  static constexpr std::uint32_t third_word = 0x5a2b1c;
+  static constexpr unsigned first_fence = 2, second_fence = 4, end = 6;
+  std::array<std::uint32_t, 4> cells{word};
+  unsigned delivered{};
+  bool stop{};
+
+  static std::uint64_t transfer(void *opaque, std::uint64_t fence, std::uint64_t settled) noexcept {
+    auto &event = *static_cast<TransferFences *>(opaque);
+    if (fence != settled) { return 0; }
+    if (event.delivered == 0 && fence == first_fence && event.cells[1] == word) {
+      ++event.delivered;
+      event.cells[0] = second_word;
+      return event.stop ? 0 : second_fence;
+    }
+    if (event.delivered == 1 && fence == second_fence && event.cells[2] == second_word) {
+      ++event.delivered;
+      event.cells[0] = third_word;
+      return end;
+    }
+    return 0;
+  }
+};
+
+void check_local_cycle_fences(sharc::ExecutionMode mode, sharc::InstructionSet isa) {
+  constexpr unsigned storage = 3;
+  constexpr std::array words{load, store, load, store + 1, load, store + 2, nop};
+  constexpr auto finish = TransferFences::end;
+  constexpr auto first = TransferFences::first_fence;
+  fixture::Program program(words);
+  auto &variant = program.code.variants.front();
+  auto entry = fixture::code_address;
+  auto width = 1U;
+  if (isa == sharc::InstructionSet::visa) {
+    constexpr std::uint32_t visa_entry = 0x120a40;
+    sharc::CodeSpan body;
+    for (const auto instruction : words) { fixture::append(body, instruction); }
+    fixture::add_visa_code(program, visa_entry, body.parcels);
+    entry = visa_entry;
+    width = 3;
+    variant.entries = {entry};
+  }
+  variant.layout.regions.push_back(fixture::normal_region(ram, 4, storage));
+  const auto image = sharc::Core::compile(program.code,
+                                          {.mode = mode,
+                                           .memory_mode = sharc::CompileOptions::MemoryMode::direct,
+                                           .callbacks = {},
+                                           .owner_io_boundaries = true,
+                                           .local_cycle_fences = true});
+  TransferFences fences;
+  sharc::Core core(program.memory(storage, std::as_writable_bytes(std::span(fences.cells))), mode);
+  core.reset(entry, isa);
+  static_cast<void>(core.install(image, variant.id));
+  constexpr auto latched_dag_overflow = 1U << 20;
+  auto registers = core.registers();
+  registers.irptl = latched_dag_overflow;
+  core.set_registers(registers);
+  const auto initial = core.save();
+  const auto run = [&] {
+    return core.run_until_before_io(
+        finish,
+        sharc::OwnerIoPolicy::local_callbacks,
+        {.context = &fences, .advance = TransferFences::transfer, .first = first});
+  };
+  const auto complete = run();
+  check(fixture::completed(complete, finish, finish) &&
+            complete.last_instruction_start == finish - 1 && fences.delivered == 2 &&
+            fences.cells == std::array{TransferFences::third_word,
+                                       word,
+                                       TransferFences::second_word,
+                                       TransferFences::third_word} &&
+            core.registers().pc == entry + (finish * width) &&
+            core.registers().irptl == latched_dag_overflow,
+        "Native fence did not order both local writes before the next packet");
+  core.restore(initial);
+  fences = {.stop = true};
+  const auto stopped = run();
+  check(fixture::completed(stopped, first, first) && fences.delivered == 1 &&
+            core.registers().pc == entry + first * width && fences.cells[2] == 0,
+        "Native fence did not return at the owner's requested stop");
+
+  // A pending timer remains an instruction boundary even while masked.
+  core.restore(initial);
+  fences = {};
+  constexpr auto latched_timer = 1U << 4;
+  registers = core.registers();
+  registers.irptl = latched_timer;
+  core.set_registers(registers);
+  const auto masked_timer = run();
+  check(fixture::completed(masked_timer, first, first) && fences.delivered == 0 &&
+            core.registers().pc == entry + (first * width) &&
+            core.registers().irptl == latched_timer,
+        "Native fence bypassed the pending timer's existing instruction boundary");
+}
+
+void check_local_cycle_interrupt_boundary(sharc::ExecutionMode mode, sharc::InstructionSet isa) {
+  constexpr auto alignment_monitor = 1U << 21;
+  constexpr auto illegal_input = 1U << 2;
+  constexpr auto odd_word = ram + 1;
+  constexpr std::uint64_t odd_long_load = 0x108000000000 | odd_word;
+  constexpr std::array words{odd_long_load, nop, nop, nop};
+  constexpr unsigned storage = 5;
+  constexpr unsigned finish = 4;
+  fixture::Program program(words);
+  auto &variant = program.code.variants.front();
+  auto entry = fixture::code_address;
+  auto width = 1U;
+  if (isa == sharc::InstructionSet::visa) {
+    constexpr std::uint32_t visa_entry = 0x120a80;
+    sharc::CodeSpan body;
+    for (const auto instruction : words) { fixture::append(body, instruction); }
+    fixture::add_visa_code(program, visa_entry, body.parcels);
+    entry = visa_entry;
+    width = 3;
+    variant.entries = {entry};
+  }
+  variant.layout.regions.push_back(fixture::normal_region(ram, 3, storage));
+  const auto native = sharc::Core::compile(
+      program.code,
+      {.mode = mode, .callbacks = {}, .owner_io_boundaries = true, .local_cycle_fences = true});
+  std::array<std::uint32_t, 3> memory{0, 14, 9};
+  sharc::Core core(program.memory(storage, std::as_writable_bytes(std::span(memory))), mode);
+  core.reset(entry, isa);
+  static_cast<void>(core.install(native, variant.id));
+  auto registers = core.registers();
+  registers.mode2 = alignment_monitor;
+  core.set_registers(registers);
+  bool called{};
+  const sharc::LocalCycleFence fence{
+      .context = &called,
+      .advance = [](void *opaque, std::uint64_t, std::uint64_t) noexcept -> std::uint64_t {
+        *static_cast<bool *>(opaque) = true;
+        return finish;
+      },
+      .first = 1};
+  const auto stopped =
+      core.run_until_before_io(finish, sharc::OwnerIoPolicy::local_callbacks, fence);
+  check(fixture::completed(stopped, 1, 1) && !called && core.registers().pc == entry + width &&
+            core.registers().irptl == illegal_input,
+        "A native memory interrupt was hidden behind a local clock continuation");
 }
 
 void check_external_owner_handoff() {
@@ -379,6 +523,15 @@ void check_interrupt_return_boundary(bool prepare_only) {
 }
 
 int main(int argc, char **argv) try {
+  if (argc == 2 && std::string_view(argv[1]) == "--local-cycle-fences") {
+    for (const auto mode : fixture::numeric_modes) {
+      for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+        check_local_cycle_fences(mode, isa);
+        check_local_cycle_interrupt_boundary(mode, isa);
+      }
+    }
+    return 0;
+  }
   const bool prepare_only = argc == 2 && std::string_view(argv[1]) == "--prepare-only";
   check(prepare_only || argc == 1, "Expected --prepare-only or no arguments");
   for (const auto jump : {Jump::absolute, Jump::dag}) {
