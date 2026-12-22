@@ -888,6 +888,103 @@ void verify_pipeline_shift_programs(const sharc::CompileOptions &options,
   }
 }
 
+void verify_dm_pipeline_shift(sharc::Core &core,
+                              DmWords &ram,
+                              PipelineShift shift,
+                              LinearCase input,
+                              const LinearPipelineStream &stream,
+                              bool premodified) {
+  constexpr std::array<std::uint32_t, 2> operands{0x40000000, 0x80000000};
+  constexpr std::array<std::uint32_t, 2> counts{2, 0xfffffffe};
+  constexpr auto old_shift_sign = 0x2000U;
+  constexpr std::uint32_t negative_modifier = 0xfffffffe;
+  core.reset(stream.entry, stream.instruction_set);
+  auto before = core.registers();
+  before.mode1 = input.mode;
+  before.dag[0][1].index = dm_base + (premodified ? 4U : 2U);
+  before.dag[0][3].modifier = premodified ? negative_modifier : 2U;
+  const auto selected = input.predicates & (input.mode == simd ? 3U : 1U);
+  DmWords expected_words{};
+  expected_words.fill(untouched_word);
+  ram = expected_words;
+  for (unsigned lane = 0; lane < before.pe.size(); ++lane) {
+    auto &pe = before.pe[lane];
+    pe.astat = old_shift_sign | ((input.predicates & (1U << lane)) != 0 ? zero : 0U);
+    pe.data[0][1] = operands[lane] * one;
+    pe.data[0][2] = (old_destination * one) | initial;
+    pe.data[0][3] = counts[lane] * one;
+  }
+  auto expected = before;
+  if (selected != 0 && !premodified) { expected.dag[0][1].index += 2; }
+  for (unsigned lane = 0; lane < before.pe.size(); ++lane) {
+    if ((selected & (1U << lane)) == 0) { continue; }
+    auto &pe = expected.pe[lane];
+    pe.data[0][2] = shift.answers[lane] * one;
+    pe.astat = (pe.astat & ~old_shift_sign) | (lane == 0 ? shift.left_flags : 0U);
+    expected_words[2 + lane] = stream.sampled_address;
+  }
+  core.set_registers(before);
+  const auto initial_state = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == stream.successor() &&
+            core.registers().pe == expected.pe && core.registers().dag == expected.dag &&
+            ram == expected_words,
+        "Parallel shift and DM pipeline store changed the operands, stages or DAG");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == stream.continuation,
+        "Parallel shift and DM pipeline store changed the next instruction");
+  const auto final = core.state();
+  core.restore(initial_state);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run(2), 2, 2) && core.state() == final && ram == expected_words,
+        "Grouped and bounded shift and DM pipeline store differed");
+}
+
+void verify_dm_pipeline_shift_image(const sharc::CompileOptions &options,
+                                    PipelineShift shift,
+                                    const LinearPipelineStream &stream,
+                                    bool premodified) {
+  constexpr auto decode_low_bit = std::uint64_t{1} << 23;
+  constexpr std::uint64_t shift_registers = 0x200213; // R2 = SHIFT R1 BY R3.
+  const auto data_store = premodified ? premodified_decode : store_decode;
+  const auto store = stream.fetch ? data_store & ~decode_low_bit : data_store;
+  auto program = parallel_pipeline_program(store | shift_registers | shift.opcode, stream);
+  program.code.variants.front().layout.regions.push_back(
+      fixture::normal_region(dm_base, dm_cells, dm_id));
+  const auto image = sharc::Core::compile(program.code, options);
+  DmWords ram{};
+  sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  for (const auto mode : {0U, simd}) {
+    for (unsigned mask = 0; mask < 4; ++mask) {
+      verify_dm_pipeline_shift(
+          core, ram, shift, {.mode = mode, .predicates = mask}, stream, premodified);
+    }
+  }
+}
+
+void verify_dm_pipeline_shifts(sharc::ExecutionMode mode) {
+  constexpr auto isa = sharc::InstructionSet::isa;
+  constexpr auto visa = sharc::InstructionSet::visa;
+  constexpr LinearPipelineStream compact_decode{.instruction_set = visa,
+                                                .entry = visa_linear_entry,
+                                                .continuation = visa_linear_entry + 4,
+                                                .sampled_address = visa_linear_entry + 4,
+                                                .compact_successor = true};
+  const std::array streams{full_width_stream(isa, false),
+                           full_width_stream(isa, true),
+                           full_width_stream(visa, false),
+                           full_width_stream(visa, true),
+                           compact_decode};
+  const sharc::CompileOptions options{
+      .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
+  for (const auto &stream : streams) {
+    for (const bool premodified : {false, true}) {
+      for (const auto shift : pipeline_shifts) {
+        verify_dm_pipeline_shift_image(options, shift, stream, premodified);
+      }
+    }
+  }
+}
+
 constexpr std::uint64_t fetch_float_add = read_fetch | 0x81203;   // F2 = F0 + F3.
 constexpr std::uint64_t decode_float_sub = read_decode | 0x82113; // IF EQ F1 = F1 - F3.
 constexpr std::uint64_t fetch_float_average = read_fetch | 0x89203;
@@ -1944,9 +2041,12 @@ int main(int argc, char **argv) {
     const auto command = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
     const bool prepare_only = command == "--prepare-only";
     const bool install_only = command == "--install-only";
-    check(argc == 1 || prepare_only || install_only, "Unexpected pipeline test option");
+    const bool shifts_only = command == "--dm-shifts";
+    check(argc == 1 || prepare_only || install_only || shifts_only,
+          "Unexpected pipeline test option");
     for (const auto mode : fixture::numeric_modes) {
-      verify_programs(mode, prepare_only, install_only);
+      if (!shifts_only) { verify_programs(mode, prepare_only, install_only); }
+      if (!prepare_only && !install_only) { verify_dm_pipeline_shifts(mode); }
     }
   });
 }

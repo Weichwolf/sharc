@@ -1255,6 +1255,12 @@ bool pipeline_fixed_compute(const Compute &compute) {
           std::ranges::contains(fixed_operations, compute.opcode));
 }
 
+bool pipeline_register_shift(const Compute &compute) {
+  constexpr std::array operations{
+      shift::logical, shift::arithmetic, shift::rotate, shift::logical_or, shift::arithmetic_or};
+  return compute.kind == ComputeKind::shifter && std::ranges::contains(operations, compute.opcode);
+}
+
 void validate_register_move(const Instruction &instruction, std::string_view identity) {
   const auto move = register_move(instruction);
   constexpr auto swap_allowed = std::uint64_t{0x78} << 40 | (std::uint64_t{15} << 38) |
@@ -1264,8 +1270,6 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved register-swap bits");
   }
   const auto &compute = instruction.compute;
-  constexpr std::array pipeline_shifts{
-      shift::logical, shift::arithmetic, shift::rotate, shift::logical_or, shift::arithmetic_or};
   constexpr std::array pipeline_float_operations{FloatingOp::minimum,
                                                  FloatingOp::maximum,
                                                  FloatingOp::clip,
@@ -1280,8 +1284,7 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
                                  (floating_arithmetic(floating) ||
                                   std::ranges::contains(pipeline_float_operations, floating))) ||
                                 multiplier_register_product(compute) ||
-                                (compute.kind == ComputeKind::shifter &&
-                                 std::ranges::contains(pipeline_shifts, compute.opcode));
+                                pipeline_register_shift(compute);
   const bool pipeline_read =
       pipeline_address_register(move.source) && data_register(move.destination) && !move.swap &&
       pipeline_compute &&
@@ -1343,6 +1346,8 @@ bool pipeline_address_store(const Instruction &instruction, const MemoryMove &mo
   return pipeline_address_register(move.reg) && move.write && move.space == MemorySpace::data &&
          !move.force_long && width &&
          (pipeline_fixed_compute(instruction.compute) ||
+          (instruction.bits == full_instruction_bits &&
+           pipeline_register_shift(instruction.compute)) ||
           ((instruction.bits == full_instruction_bits || fixed_multiplier(instruction.compute)) &&
            multiplier_register_product(instruction.compute)));
 }
