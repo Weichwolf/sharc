@@ -625,8 +625,9 @@ bool loads_mode2_from_memory(const Instruction &op) {
   const auto move = memory_move(op);
   const bool direct_sram = absolute && move.address_operand >= internal_dm_first &&
                            move.address_operand < internal_dm_end;
-  const bool register_indexed =
-      indexed && branch_condition(op) == true_condition && op.compute.kind == ComputeKind::none;
+  const bool register_indexed = indexed && op.compute.kind == ComputeKind::none &&
+                                (move.addressing == MemoryAddressing::indexed_offset ||
+                                 branch_condition(op) == true_condition);
   return !move.write && move.reg == mode2_ureg && move.space == MemorySpace::data &&
          !move.force_long && (direct_sram || register_indexed);
 }
@@ -5241,11 +5242,10 @@ void Lowering::memory_instruction(Values &values,
     auto *internal = builder_.CreateAnd(
         builder_.CreateICmpUGE(source.address, builder_.getInt32(internal_dm_first)),
         builder_.CreateICmpULT(source.address, builder_.getInt32(internal_dm_end)));
-    instruction_guard(values,
-                      op,
-                      builder_.CreateAnd(internal, builder_.CreateIsNotNull(source.host)),
-                      partial,
-                      NativeExit::unsupported_mode2_write);
+    auto *backed = builder_.CreateAnd(internal, builder_.CreateIsNotNull(source.host));
+    // The suppressed lane has no resolved address binding.
+    auto *allowed = builder_.CreateSelect(operands.first_enabled, backed, builder_.getTrue());
+    instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode2_write);
   }
   auto *uses_owner = uses_callback(operands);
   guard_owner_io(values, op, uses_owner, partial);
@@ -5269,7 +5269,12 @@ void Lowering::memory_instruction(Values &values,
             partial,
             {.word = word, .selected = selected != nullptr ? operands.selected[0] : nullptr});
         break;
-      case mode2_ureg: write_mode2(values, op, partial, word); break;
+      case mode2_ureg:
+        write_mode2(values,
+                    op,
+                    partial,
+                    builder_.CreateSelect(operands.first_enabled, word, load(32, mode2_slot)));
+        break;
       case flags_ureg: write_flag_value(values, op, word, partial, stall); break;
       default:
         write_interrupt_control(
