@@ -1807,6 +1807,11 @@ The same indexed forms also admit fixed and floating register products.
 The installed cases check integer signedness, fractional rounding,
 raw floating results, multiplier status and sticky overflow in SISD
 and SIMD, with the same PM sample and external refusal.
+Parallel single floating ALU arithmetic and selection use that same fetch
+conflict. The installed cases check raw sums, differences, averages, absolute
+arithmetic, signed selection and sign transfer. They preserve independent
+multiplier and shifter state and check both saved lane predicates, guest
+clocks, external-address refusal and replay.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

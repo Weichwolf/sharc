@@ -1082,6 +1082,10 @@ std::uint32_t expected_pipeline_float_status(const FloatingParallel &form,
          ((form.input_sign_lanes & lane_mask) != 0 ? input_sign : 0U);
 }
 
+constexpr std::array<std::uint64_t, 2> float_left_add{0x3fc0000000, 0xc088000000}; // 1.5, -4.25.
+constexpr std::array<std::uint64_t, 2> float_left_sub{0x3fc0000000, 0x4088000000}; // 1.5, 4.25.
+constexpr std::uint64_t float_right = 0x4010000000;                                // 2.25.
+
 void verify_pipeline_float(sharc::Core &core,
                            FloatingParallel form,
                            LinearCase input,
@@ -1089,16 +1093,13 @@ void verify_pipeline_float(sharc::Core &core,
   core.reset(stream.entry, stream.instruction_set);
   auto before = core.registers();
   before.mode1 = input.mode;
-  constexpr std::array left_add{0x3fc0000000ULL, 0xc088000000ULL}; // 1.5, -4.25.
-  constexpr std::array left_sub{0x3fc0000000ULL, 0x4088000000ULL}; // 1.5, 4.25.
-  constexpr std::uint64_t right = 0x4010000000;                    // 2.25.
   for (unsigned lane = 0; lane < 2; ++lane) {
     auto &pe = before.pe[lane];
     pe.astat = (input.predicates & (1U << lane)) != 0 ? zero : 0U;
-    pe.data[0][0] = left_add.at(lane);
-    pe.data[0][1] = left_sub.at(lane);
+    pe.data[0][0] = float_left_add.at(lane);
+    pe.data[0][1] = float_left_sub.at(lane);
     pe.data[0][2] = initial;
-    pe.data[0][3] = right;
+    pe.data[0][3] = float_right;
   }
   core.set_registers(before);
   const auto snapshot = core.save();
@@ -1115,8 +1116,8 @@ void verify_pipeline_float(sharc::Core &core,
     const auto flags = expected_pipeline_float_status(form, lane_mask, wanted);
     check(actual.data[0][destination] == (selected ? address : wanted.data[0][destination]) &&
               actual.data[0][2] == (selected ? form.destination2.at(lane) : initial) &&
-              actual.data[0][3] == right && actual.astat == (selected ? flags : wanted.astat) &&
-              actual.stky == wanted.stky,
+              actual.data[0][3] == float_right &&
+              actual.astat == (selected ? flags : wanted.astat) && actual.stky == wanted.stky,
           "Pipeline floating compute lost old operands, flags or aliased transfer priority");
   }
   check(after.pc == stream.successor() && fixture::completed(core.run(1), 1, 1) &&
@@ -2585,6 +2586,28 @@ PmParallelOp indexed_pm_product(const PipelineProduct &product) {
           .word_scale = 1};
 }
 
+PmParallelOp indexed_pm_float(const FloatingParallel &form) {
+  constexpr std::uint64_t opcode_mask = 0xff000;
+  constexpr std::uint64_t binary_registers = 0x645; // F6 = F4 op F5.
+  constexpr std::uint64_t unary_registers = 0x640;  // Operand Y is unused.
+  constexpr std::array<std::uint64_t, 2> common_right{float_right, float_right};
+  // The register transfer overwrote SUB's destination. The PM store does not.
+  constexpr std::array<std::uint64_t, 2> difference{0xbf40000000, 0x4000000000}; // -0.75, 2.
+  const bool sign = form.word == decode_float_copy_sign;
+  const bool unary = form.word == fetch_float_pass || form.word == decode_float_negate ||
+                     form.word == fetch_float_absolute;
+  const auto &left = form.fetch ? float_left_add : float_left_sub;
+  const auto &result = form.word == decode_float_sub ? difference : form.destination2;
+  return {.word = (form.word & opcode_mask) | (unary ? unary_registers : binary_registers),
+          .left = sign ? common_right : left,
+          .right = sign ? float_left_add : common_right,
+          .result = {result[0], result[1]},
+          .flags = {expected_pipeline_float_status(form, 1, {}),
+                    expected_pipeline_float_status(form, 2, {})},
+          .status_mask = indexed_pm_alu_flags,
+          .word_scale = 1};
+}
+
 constexpr std::uint32_t indexed_pm_initial_status(unsigned lane, bool selected) {
   return indexed_pm_compare_history | indexed_pm_old_shift_sign | multiplier_negative |
          (lane == 1 ? indexed_pm_carry : 0U) | (selected ? zero : 0U);
@@ -2718,6 +2741,9 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
   for (const auto &shift : pipeline_shifts) { append_parallel(indexed_pm_shift(shift)); }
   for (const auto &product : fixed_products) { append_parallel(indexed_pm_product(product)); }
   append_parallel(indexed_pm_product(floating_product));
+  for (const auto &form : floating_cases) {
+    if (!form.multiply) { append_parallel(indexed_pm_float(form)); }
+  }
   auto indexed_options = options;
   for (const auto &[store, offset, reversed, preindexed, compute] : stores) {
     const auto context = compute.mode | (reversed ? reverse_pm_index : 0U);

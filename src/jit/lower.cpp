@@ -1311,6 +1311,19 @@ bool pipeline_register_shift(const Compute &compute) {
   return compute.kind == ComputeKind::shifter && std::ranges::contains(operations, compute.opcode);
 }
 
+bool pipeline_float_alu(const Compute &compute) {
+  constexpr std::array operations{FloatingOp::minimum,
+                                  FloatingOp::maximum,
+                                  FloatingOp::clip,
+                                  FloatingOp::pass,
+                                  FloatingOp::negate,
+                                  FloatingOp::absolute,
+                                  FloatingOp::copy_sign};
+  const auto op = static_cast<FloatingOp>(compute.opcode);
+  return compute.kind == ComputeKind::alu &&
+         (floating_arithmetic(op) || std::ranges::contains(operations, op));
+}
+
 void validate_register_move(const Instruction &instruction, std::string_view identity) {
   const auto move = register_move(instruction);
   constexpr auto swap_allowed = std::uint64_t{0x78} << 40 | (std::uint64_t{15} << 38) |
@@ -1320,19 +1333,7 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved register-swap bits");
   }
   const auto &compute = instruction.compute;
-  constexpr std::array pipeline_float_operations{FloatingOp::minimum,
-                                                 FloatingOp::maximum,
-                                                 FloatingOp::clip,
-                                                 FloatingOp::pass,
-                                                 FloatingOp::negate,
-                                                 FloatingOp::absolute,
-                                                 FloatingOp::copy_sign};
-  const auto floating = static_cast<FloatingOp>(compute.opcode);
-  const bool fixed_pipeline = pipeline_fixed_compute(compute);
-  const bool pipeline_compute = fixed_pipeline ||
-                                (compute.kind == ComputeKind::alu &&
-                                 (floating_arithmetic(floating) ||
-                                  std::ranges::contains(pipeline_float_operations, floating))) ||
+  const bool pipeline_compute = pipeline_fixed_compute(compute) || pipeline_float_alu(compute) ||
                                 multiplier_register_product(compute) ||
                                 pipeline_register_shift(compute);
   const bool pipeline_read =
@@ -1400,9 +1401,10 @@ bool uncached_pipeline_store(const Instruction &op) {
   const bool absolute = move.addressing == MemoryAddressing::absolute &&
                         move.address_operand >= internal_pipeline_first &&
                         move.address_operand < internal_pipeline_end;
-  const bool indexed = move.addressing != MemoryAddressing::absolute &&
-                       (pipeline_fixed_compute(op.compute) || pipeline_register_shift(op.compute) ||
-                        multiplier_register_product(op.compute));
+  const bool indexed =
+      move.addressing != MemoryAddressing::absolute &&
+      (pipeline_fixed_compute(op.compute) || pipeline_float_alu(op.compute) ||
+       pipeline_register_shift(op.compute) || multiplier_register_product(op.compute));
   return move.space == MemorySpace::program && move.write && !move.force_long &&
          pipeline_address_register(move.reg) && op.address >= internal_pipeline_first &&
          op.address + loop_fetch_distance < internal_pipeline_end && (absolute || indexed);
