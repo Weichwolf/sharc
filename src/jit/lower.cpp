@@ -616,9 +616,12 @@ constexpr std::uint32_t internal_dm_end = 0x100000;
 unsigned branch_condition(const Instruction &op);
 
 bool loads_mode2_from_memory(const Instruction &op) {
-  const bool absolute = op.type == absolute_memory_type;
-  const bool indexed = op.type == register_offset_memory_type;
-  if ((!absolute && !indexed) || op.bits != full_instruction_bits) { return false; }
+  const bool full_width = op.bits == full_instruction_bits;
+  const bool compact =
+      op.instruction_set == InstructionSet::visa && op.bits == wide_instruction_bits;
+  const bool absolute = op.type == absolute_memory_type && full_width;
+  const bool indexed = op.type == register_offset_memory_type && (full_width || compact);
+  if (!absolute && !indexed) { return false; }
   const auto move = memory_move(op);
   const bool direct_sram = absolute && move.address_operand >= internal_dm_first &&
                            move.address_operand < internal_dm_end;
