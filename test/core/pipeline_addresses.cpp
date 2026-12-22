@@ -2447,7 +2447,9 @@ constexpr std::uint32_t indexed_pm_abs_sign = 1U << 4;
 constexpr std::uint32_t indexed_pm_sticky = 1U << 2;
 constexpr std::uint32_t indexed_pm_compare_history = 0xaa000000;
 constexpr std::uint32_t indexed_pm_alu_flags = 0x43f;
-constexpr std::uint32_t indexed_pm_status = 0xff000000 | indexed_pm_alu_flags;
+constexpr std::uint32_t indexed_pm_alu_status = 0xff000000 | indexed_pm_alu_flags;
+constexpr std::uint32_t indexed_pm_shift_status = 0x3800;
+constexpr std::uint32_t indexed_pm_old_shift_sign = 0x2000;
 constexpr std::uint32_t indexed_pm_saturate = 1U << 13;
 constexpr std::uint32_t indexed_pm_truncate = 1U << 15;
 constexpr auto unsigned_maximum = std::numeric_limits<std::uint32_t>::max();
@@ -2455,7 +2457,7 @@ constexpr auto signed_maximum =
     static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
 constexpr auto signed_minimum = signed_maximum + 1U;
 
-struct IndexedPmAlu {
+struct PmParallelOp {
   std::uint64_t word{};
   std::array<std::uint32_t, 2> left{3U, 4U};
   std::array<std::uint32_t, 2> right{3U, 3U};
@@ -2464,118 +2466,139 @@ struct IndexedPmAlu {
   std::array<std::uint32_t, 2> sticky{};
   std::array<std::uint32_t, 2> history{indexed_pm_compare_history, indexed_pm_compare_history};
   std::uint32_t mode{};
+  std::uint32_t status_mask{indexed_pm_alu_status};
+  std::uint64_t destination{indexed_pm_alu_initial};
 };
 
 constexpr std::array indexed_pm_arithmetic{
-    IndexedPmAlu{.word = 0x01645, .result = {6U, 7U}}, // ADD
-    IndexedPmAlu{.word = 0x02645,
+    PmParallelOp{.word = 0x01645, .result = {6U, 7U}}, // ADD
+    PmParallelOp{.word = 0x02645,
                  .result = {0U, 1U},
                  .flags = {zero | indexed_pm_carry, indexed_pm_carry}}, // SUB
-    IndexedPmAlu{.word = 0x05645,
+    PmParallelOp{.word = 0x05645,
                  .left = {unsigned_maximum, signed_maximum},
                  .right = {1U, 0U},
                  .result = {0U, signed_minimum},
                  .flags = {zero | indexed_pm_carry, negative | indexed_pm_overflow},
                  .sticky = {0U, indexed_pm_sticky}}, // ADD with carry
-    IndexedPmAlu{.word = 0x06645,
+    PmParallelOp{.word = 0x06645,
                  .left = {0U, signed_minimum},
                  .right = {0U, 1U},
                  .result = {unsigned_maximum, signed_maximum},
                  .flags = {negative, indexed_pm_carry | indexed_pm_overflow},
                  .sticky = {0U, indexed_pm_sticky}}, // SUB with borrow
-    IndexedPmAlu{.word = 0x09645,
+    PmParallelOp{.word = 0x09645,
                  .left = {unsigned_maximum - 4U, 11U},
                  .right = {2U, 4U},
                  .result = {unsigned_maximum - 1U, 8U},
                  .flags = {negative, 0U}}, // AVG, nearest even
-    IndexedPmAlu{.word = 0x09645,
+    PmParallelOp{.word = 0x09645,
                  .left = {unsigned_maximum - 4U, 11U},
                  .right = {2U, 4U},
                  .result = {unsigned_maximum, 7U},
                  .flags = {negative, 0U},
                  .mode = indexed_pm_truncate},
-    IndexedPmAlu{.word = 0x0a045,
+    PmParallelOp{.word = 0x0a045,
                  .left = {unsigned_maximum, 4U},
                  .flags = {negative, 0U},
                  .history = {0x55000000, 0xd5000000}}, // Signed COMP
-    IndexedPmAlu{.word = 0x0b045,
+    PmParallelOp{.word = 0x0b045,
                  .left = {unsigned_maximum, 4U},
                  .right = {3U, 4U},
                  .flags = {0U, zero},
                  .history = {0xd5000000, 0x55000000}}, // Unsigned COMP
-    IndexedPmAlu{.word = 0x21640, .result = {3U, 4U}}, // PASS
-    IndexedPmAlu{.word = 0x22640,
+    PmParallelOp{.word = 0x21640, .result = {3U, 4U}}, // PASS
+    PmParallelOp{.word = 0x22640,
                  .result = {unsigned_maximum - 2U, unsigned_maximum - 3U},
                  .flags = {negative, negative}}, // NEG
-    IndexedPmAlu{.word = 0x25640,
+    PmParallelOp{.word = 0x25640,
                  .left = {signed_minimum, unsigned_maximum},
                  .result = {signed_minimum, 0U},
                  .flags = {negative, zero | indexed_pm_carry}}, // ADD carry
-    IndexedPmAlu{.word = 0x26640,
+    PmParallelOp{.word = 0x26640,
                  .left = {0U, 0U},
                  .result = {unsigned_maximum, 0U},
                  .flags = {negative, zero | indexed_pm_carry}}, // SUB borrow
-    IndexedPmAlu{.word = 0x29640,
+    PmParallelOp{.word = 0x29640,
                  .left = {unsigned_maximum, signed_maximum},
                  .result = {0U, signed_maximum},
                  .flags = {zero | indexed_pm_carry, indexed_pm_overflow},
                  .sticky = {0U, indexed_pm_sticky},
                  .mode = indexed_pm_saturate}, // Saturating INC
-    IndexedPmAlu{.word = 0x2a640,
+    PmParallelOp{.word = 0x2a640,
                  .left = {0U, signed_minimum},
                  .result = {unsigned_maximum, signed_minimum},
                  .flags = {negative, negative | indexed_pm_carry | indexed_pm_overflow},
                  .sticky = {0U, indexed_pm_sticky},
                  .mode = indexed_pm_saturate}, // Saturating DEC
-    IndexedPmAlu{.word = 0x30640,
+    PmParallelOp{.word = 0x30640,
                  .left = {unsigned_maximum - 4U, signed_minimum},
                  .result = {5U, signed_minimum},
                  .flags = {indexed_pm_abs_sign,
                            indexed_pm_abs_sign | negative | indexed_pm_overflow}}, // ABS
-    IndexedPmAlu{.word = 0x40645, .result = {3U, 0U}, .flags = {0U, zero}},        // AND
-    IndexedPmAlu{.word = 0x41645, .result = {3U, 7U}},                             // OR
-    IndexedPmAlu{.word = 0x42645, .result = {0U, 7U}, .flags = {zero, 0U}},        // XOR
-    IndexedPmAlu{.word = 0x43640,
+    PmParallelOp{.word = 0x40645, .result = {3U, 0U}, .flags = {0U, zero}},        // AND
+    PmParallelOp{.word = 0x41645, .result = {3U, 7U}},                             // OR
+    PmParallelOp{.word = 0x42645, .result = {0U, 7U}, .flags = {zero, 0U}},        // XOR
+    PmParallelOp{.word = 0x43640,
                  .result = {unsigned_maximum - 3U, unsigned_maximum - 4U},
                  .flags = {negative, negative}}, // NOT
-    IndexedPmAlu{.word = 0x61645,
+    PmParallelOp{.word = 0x61645,
                  .left = {unsigned_maximum, 4U},
                  .result = {unsigned_maximum, 3U},
                  .flags = {negative, 0U}},                                             // Signed MIN
-    IndexedPmAlu{.word = 0x62645, .left = {unsigned_maximum, 4U}, .result = {3U, 4U}}, // Signed MAX
-    IndexedPmAlu{.word = 0x63645,
+    PmParallelOp{.word = 0x62645, .left = {unsigned_maximum, 4U}, .result = {3U, 4U}}, // Signed MAX
+    PmParallelOp{.word = 0x63645,
                  .left = {unsigned_maximum - 4U, 4U},
                  .result = {unsigned_maximum - 2U, 3U},
                  .flags = {negative, 0U}}, // CLIP
 };
 
+PmParallelOp indexed_pm_shift(const PipelineShift &shift) {
+  // R6 = SHIFT R4 BY R5. An OR shift consumes the seeded high 32 bits of R6.
+  constexpr std::uint64_t shift_registers = 0x200645;
+  constexpr std::array<std::uint32_t, 2> shift_values{0x40000000, 0x80000000};
+  constexpr std::array<std::uint32_t, 2> shift_counts{2U, 0xfffffffe};
+  return {.word = shift_registers | shift.opcode,
+          .left = shift_values,
+          .right = shift_counts,
+          .result = {shift.answers[0], shift.answers[1]},
+          .flags = {shift.left_flags, 0U},
+          .status_mask = indexed_pm_shift_status,
+          .destination = (old_destination * one) | indexed_pm_alu_initial};
+}
+
 constexpr std::uint32_t indexed_pm_initial_status(unsigned lane, bool selected) {
-  return indexed_pm_compare_history | (lane == 1 ? indexed_pm_carry : 0U) | (selected ? zero : 0U);
+  return indexed_pm_compare_history | indexed_pm_old_shift_sign |
+         (lane == 1 ? indexed_pm_carry : 0U) | (selected ? zero : 0U);
 }
 
 struct IndexedPmCase {
   unsigned sample_offset;
   unsigned predicates;
+  std::uint32_t lane_mode{simd};
   bool reversed{};
   bool preindexed{};
   bool external{};
-  IndexedPmAlu alu{};
+  PmParallelOp compute{};
 };
 
 void check_indexed_pm_compute(const sharc::Registers &registers, const IndexedPmCase &input) {
   for (unsigned lane = 0; lane < 2; ++lane) {
     const bool selected = (input.predicates & (1U << lane)) != 0;
-    const bool computes = selected && input.alu.word != 0;
-    const auto result = input.alu.result[lane];
-    const auto expected = computes && result ? *result * one : indexed_pm_alu_initial;
-    const auto status = computes ? input.alu.history[lane] | input.alu.flags[lane]
-                                 : indexed_pm_initial_status(lane, selected);
-    const auto sticky = computes ? input.alu.sticky[lane] : 0U;
+    const bool computes =
+        selected && (lane == 0 || input.lane_mode == simd) && input.compute.word != 0;
+    const auto result = input.compute.result[lane];
+    const auto expected = computes && result ? *result * one : input.compute.destination;
+    const auto initial_status = indexed_pm_initial_status(lane, selected);
+    const auto status_mask = input.compute.status_mask;
+    const auto updated = input.compute.history[lane] | input.compute.flags[lane];
+    const auto status =
+        computes ? (initial_status & ~status_mask) | (updated & status_mask) : initial_status;
+    const auto sticky = computes ? input.compute.sticky[lane] : 0U;
     const auto &peer = registers.pe[lane];
-    check(peer.data[0][indexed_pm_alu_destination] == expected &&
-              (peer.astat & indexed_pm_status) == status &&
+    check(peer.data[0][indexed_pm_alu_destination] == expected && peer.astat == status &&
               (peer.stky & indexed_pm_sticky) == sticky,
-          "The PM address-stage conflict changed the parallel fixed ALU operation");
+          "The PM address-stage conflict changed the parallel compute or its preserved flags");
   }
 }
 
@@ -2594,16 +2617,16 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, const IndexedPmC
   core.reset(indexed_pm_entry);
   auto initial = core.registers();
   initial.emuclk = indexed_pm_clock;
-  initial.mode1 = simd | input.alu.mode | (input.reversed ? reverse_pm_index : 0U);
+  initial.mode1 = input.lane_mode | input.compute.mode | (input.reversed ? reverse_pm_index : 0U);
   initial.mode2 = cadis;
   initial.dag[0][index].index = address;
   initial.dag[0][modifier].modifier = delta;
   for (unsigned lane = 0; lane < 2; ++lane) {
     auto &peer = initial.pe[lane];
     peer.astat = indexed_pm_initial_status(lane, (input.predicates & (1U << lane)) != 0);
-    peer.data[0][indexed_pm_alu_left] = input.alu.left[lane] * one;
-    peer.data[0][indexed_pm_alu_right] = input.alu.right[lane] * one;
-    peer.data[0][indexed_pm_alu_destination] = indexed_pm_alu_initial;
+    peer.data[0][indexed_pm_alu_left] = input.compute.left[lane] * one;
+    peer.data[0][indexed_pm_alu_right] = input.compute.right[lane] * one;
+    peer.data[0][indexed_pm_alu_destination] = input.compute.destination;
   }
   core.set_registers(initial);
   ram.fill(untouched_word);
@@ -2620,11 +2643,12 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, const IndexedPmC
           "An external indexed PM store changed state before refusal");
     return;
   }
-  const auto advanced = input.preindexed || input.predicates == 0 ? address : address + stride;
+  const auto selected = input.predicates & (input.lane_mode == simd ? 3U : 1U);
+  const auto advanced = input.preindexed || selected == 0 ? address : address + stride;
   const auto sample = indexed_pm_entry + input.sample_offset;
   check(fixture::completed(effect, 1, 2) && core.registers().dag[0][index].index == advanced &&
-            ram[0] == ((input.predicates & 1U) != 0 ? sample : untouched_word) &&
-            ram[1] == ((input.predicates & 2U) != 0 ? sample : untouched_word) &&
+            ram[0] == ((selected & 1U) != 0 ? sample : untouched_word) &&
+            ram[1] == ((selected & 2U) != 0 ? sample : untouched_word) &&
             ram[2] == untouched_word && core.instruction_cache().known_empty,
         "The PM fetch conflict changed lane selection, the sample or the final index");
   check_indexed_pm_compute(core.registers(), input);
@@ -2655,7 +2679,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
     unsigned offset;
     bool reversed{};
     bool preindexed{};
-    IndexedPmAlu alu{};
+    PmParallelOp compute{};
   };
 
   std::vector stores{
@@ -2664,17 +2688,21 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
       StoreForm{.word = postmod_fetch & ~dag_index_low, .offset = 4U, .reversed = true},
       StoreForm{.word = postmod_fetch & ~postmodify, .offset = 4U, .preindexed = true},
       StoreForm{.word = postmod_decode & ~postmodify, .offset = 2U, .preindexed = true}};
-  for (const auto &alu : indexed_pm_arithmetic) {
-    stores.push_back({.word = postmod_fetch | alu.word, .offset = 4U, .alu = alu});
-    stores.push_back({.word = (postmod_decode & ~postmodify) | alu.word,
+  const auto append_parallel = [&](const PmParallelOp &compute) {
+    stores.push_back({.word = postmod_fetch | compute.word, .offset = 4U, .compute = compute});
+    stores.push_back({.word = (postmod_decode & ~postmodify) | compute.word,
                       .offset = 2U,
                       .preindexed = true,
-                      .alu = alu});
-  }
+                      .compute = compute});
+  };
+  for (const auto &compute : indexed_pm_arithmetic) { append_parallel(compute); }
+  for (const auto &shift : pipeline_shifts) { append_parallel(indexed_pm_shift(shift)); }
   auto indexed_options = options;
-  for (const auto &[store, offset, reversed, preindexed, alu] : stores) {
-    indexed_options.mode1_contexts =
-        std::vector{simd | alu.mode | (reversed ? reverse_pm_index : 0U)};
+  for (const auto &[store, offset, reversed, preindexed, compute] : stores) {
+    const auto context = compute.mode | (reversed ? reverse_pm_index : 0U);
+    indexed_options.mode1_contexts = std::vector{context | simd};
+    const bool shift = compute.status_mask == indexed_pm_shift_status;
+    if (shift) { indexed_options.mode1_contexts->push_back(context); }
     fixture::Program program(std::array{read_before, store, read_after, nop, nop, nop},
                              indexed_pm_entry);
     auto region = fixture::normal_region(dm_base, dm_cells, dm_id);
@@ -2689,14 +2717,17 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
     sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
     static_cast<void>(core.install(image, fixture::Program::variant_id));
     if (install_only) { continue; }
-    for (unsigned predicates = 0; predicates < 4; ++predicates) {
-      check_uncached_indexed_pm(core,
-                                ram,
-                                {.sample_offset = offset,
-                                 .predicates = predicates,
-                                 .reversed = reversed,
-                                 .preindexed = preindexed,
-                                 .alu = alu});
+    for (const auto installed_mode : *indexed_options.mode1_contexts) {
+      for (unsigned predicates = 0; predicates < 4; ++predicates) {
+        check_uncached_indexed_pm(core,
+                                  ram,
+                                  {.sample_offset = offset,
+                                   .predicates = predicates,
+                                   .lane_mode = installed_mode & simd,
+                                   .reversed = reversed,
+                                   .preindexed = preindexed,
+                                   .compute = compute});
+      }
     }
     check_uncached_indexed_pm(core,
                               ram,
@@ -2705,7 +2736,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
                                .reversed = reversed,
                                .preindexed = preindexed,
                                .external = true,
-                               .alu = alu});
+                               .compute = compute});
   }
 }
 
