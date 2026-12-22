@@ -14,6 +14,7 @@
 
 namespace {
 using fixture::check;
+using fixture::completed;
 
 constexpr std::uint32_t ram = 0x92000;
 constexpr std::uint32_t word = 0x12345678;
@@ -67,6 +68,79 @@ struct Ram {
                 }};
   }
 };
+
+struct LocalPublication {
+  static constexpr std::uint32_t replacement = 0x96452f1b;
+  std::array<std::uint32_t, 2> words{word};
+
+  static std::uint64_t transfer(void *opaque, std::uint64_t fence, std::uint64_t settled) noexcept {
+    if (fence != settled || fence != 1) { return 0; }
+    static_cast<LocalPublication *>(opaque)->words.front() = replacement;
+    return deadline;
+  }
+};
+
+void check_linear_ram_grant(sharc::ExecutionMode mode, sharc::InstructionSet isa) {
+  constexpr auto first = fixture::code_address;
+  constexpr std::uint32_t visa_entry = 0x120a00;
+  constexpr std::uint32_t storage = 90;
+  constexpr auto direct_read = load + 2;
+  constexpr auto direct_write = store + 2;
+  constexpr auto direct_address = ram + 2;
+  constexpr unsigned instructions = 3;
+  fixture::Program program(std::array{direct_read, nop, direct_write, load, nop});
+  auto &variant = program.code.variants.front();
+  auto entry = first;
+  auto boundary = first + instructions;
+  if (isa == sharc::InstructionSet::visa) {
+    constexpr std::uint64_t compact_nop = 0x000100000000;
+    sharc::CodeSpan code;
+    fixture::append(code, direct_read);
+    fixture::append(code, compact_nop, fixture::Width::short_word);
+    fixture::append(code, direct_write);
+    entry = visa_entry;
+    boundary = entry + static_cast<std::uint32_t>(code.parcels.size());
+    fixture::append(code, load);
+    fixture::append(code, compact_nop, fixture::Width::short_word);
+    fixture::add_visa_code(program, entry, code.parcels);
+    variant.entries = {entry};
+  }
+  variant.owner_boundaries = {boundary};
+  variant.layout.regions.push_back(fixture::normal_region(direct_address, 2, storage));
+  variant.layout.regions.push_back(
+      {.first = ram, .count = 1, .storage_id = 1, .byte_stride = sizeof(word)});
+  const auto image = sharc::Core::compile(
+      program.code,
+      {.mode = mode, .callbacks = {}, .owner_io_boundaries = true, .local_cycle_fences = true});
+  LocalPublication publication;
+  sharc::Core core({}, mode);
+  Ram backing{.processor = core, .read_at = {}, .write_at = {}};
+  auto memory = program.memory(storage, std::as_writable_bytes(std::span(publication.words)));
+  memory.io = backing.callbacks();
+  core.set_memory(memory);
+  core.reset(entry, isa);
+  static_cast<void>(core.install(image, variant.id));
+  const auto beginning = core.save();
+  const auto grouped = core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks);
+  const auto state = core.state();
+  check(grouped.before_owner_io && completed(grouped, instructions, instructions) &&
+            core.registers().pc == boundary && publication.words[1] == word && !backing.read_at,
+        "The direct DM grant crossed the declared owner callback boundary");
+
+  core.restore(beginning);
+  publication.words = {word, 0};
+  const sharc::LocalCycleFence fence{
+      .context = &publication, .advance = &LocalPublication::transfer, .first = 1};
+  const auto restarted =
+      core.run_until_before_io(deadline, sharc::OwnerIoPolicy::local_callbacks, fence);
+  check(restarted.before_owner_io && completed(restarted, instructions, instructions) &&
+            core.state() == state && publication.words.front() == LocalPublication::replacement &&
+            publication.words[1] == word && !backing.read_at,
+        "A local DMA boundary changed the retired direct load or the following store");
+  check(completed(core.run(1), 1, 1) && backing.read_at &&
+            backing.read_at->base_cycle == instructions,
+        "The callback after shared DMA moved from its original issue clock");
+}
 
 void check_local_callbacks(sharc::ExecutionMode mode, sharc::InstructionSet isa) {
   constexpr auto first = fixture::code_address;
@@ -546,6 +620,7 @@ int main(int argc, char **argv) try {
   for (const auto mode : fixture::numeric_modes) {
     for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
       check_local_callbacks(mode, isa);
+      check_linear_ram_grant(mode, isa);
     }
   }
 } catch (const std::exception &error) {

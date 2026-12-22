@@ -1998,6 +1998,11 @@ struct BlockCost {
   std::uint64_t instructions{1}, cycles{1};
 };
 
+struct UnitGrant {
+  BlockCost cost;
+  llvm::Value *memory;
+};
+
 struct LoopFrame {
   llvm::Value *index{}, *metadata{}, *matches{}, *address{}, *start{};
 };
@@ -2253,7 +2258,8 @@ private:
         builder_.CreateAnd(values[dag_history_value], builder_.getInt32(phase)));
   }
 
-  llvm::Value *unit_admitted(const Values &values, BlockCost cost) {
+  llvm::Value *unit_admitted(const Values &values, const UnitGrant &grant) {
+    const auto [cost, memory] = grant;
     auto *enough_instructions = builder_.CreateICmpUGE(values[instruction_remaining_value],
                                                        builder_.getInt64(cost.instructions));
     auto *enough_cycles =
@@ -2261,7 +2267,7 @@ private:
     auto *pending =
         builder_.CreateOr(pending_astat(values, history_astat_mask), pending_mode_write(values));
     auto *clean_status = builder_.CreateNot(pending);
-    return builder_.CreateAnd(builder_.CreateAnd(memory_admitted_, clean_status),
+    return builder_.CreateAnd(builder_.CreateAnd(memory, clean_status),
                               builder_.CreateAnd(enough_instructions, enough_cycles));
   }
 
@@ -2915,11 +2921,11 @@ private:
   begin_pipeline(Values &values, const Instruction &op, llvm::Value *lanes, bool partial);
   void retire_pipeline(Values &values, PipelineEffects effects);
   void plan_memory_aliases();
-  void plan_memory();
-  void plan_memory(const Instruction &op, const MemoryMove &move);
+  [[nodiscard]] std::vector<llvm::Value *> plan_memory();
+  [[nodiscard]] llvm::Value *plan_memory(const Instruction &op, const MemoryMove &move);
   std::pair<llvm::Value *, llvm::Value *> plan_pointer(const MemoryMove &move,
                                                        llvm::Value *address);
-  void emit_instruction(std::size_t i, const std::optional<BlockCost> &grant, bool dead_status);
+  void emit_instruction(std::size_t i, const std::optional<UnitGrant> &grant, bool dead_status);
   void emit_partial_instruction(std::size_t i);
   [[nodiscard]] std::pair<llvm::BasicBlock *, llvm::Value *> emit_local_cycle_fence(
       const Values &values, llvm::Value *may_continue, llvm::BasicBlock &execute);
@@ -2985,7 +2991,8 @@ private:
                                    bool issue_stack = true,
                                    std::span<const MemoryRead> program_reads = {});
   void complete_loop(Values values, const Instruction &op);
-  std::vector<std::optional<BlockCost>> unit_costs() const;
+  [[nodiscard]] std::vector<std::optional<UnitGrant>>
+  unit_grants(std::span<llvm::Value *const> memory);
 
   llvm::Module &module_;
   CompileOptions::MemoryMode memory_mode_;
@@ -11314,33 +11321,42 @@ void Lowering::plan_memory_aliases() {
   }
 }
 
-void Lowering::plan_memory() {
+std::vector<llvm::Value *> Lowering::plan_memory() {
   memory_admitted_ = builder_.getTrue();
+  std::vector<llvm::Value *> planned;
+  planned.reserve(instructions_.size());
   for (const auto &op : instructions_) {
-    for (const auto &move : memory_moves(op)) { plan_memory(op, move); }
+    llvm::Value *packet = builder_.getTrue();
+    for (const auto &move : memory_moves(op)) {
+      packet = builder_.CreateAnd(packet, plan_memory(op, move));
+    }
+    planned.push_back(packet);
+    memory_admitted_ = builder_.CreateAnd(memory_admitted_, packet);
   }
+  return planned;
 }
 
-void Lowering::plan_memory(const Instruction &op, const MemoryMove &move) {
+llvm::Value *Lowering::plan_memory(const Instruction &op, const MemoryMove &move) {
   const bool index_changes =
       move.addressing != MemoryAddressing::absolute && dag_written_.contains(move.index);
   const bool modifier_changes = move.modifier && dag_written_.contains(16 + *move.modifier);
   if (index_changes || modifier_changes) {
-    if (!plan_changing_memory(op, move)) { memory_admitted_ = builder_.getFalse(); }
-    return;
+    return builder_.getInt1(plan_changing_memory(op, move));
   }
   const bool paired = move.force_long || simd_memory_pair(move, context_);
   const unsigned transfers = paired ? 2U : 1U;
   auto &plan = memory_plan_[{op.address, move.space}];
   auto *delta = move.modifier ? dag_[16 + *move.modifier] : builder_.getInt32(move.address_operand);
   auto *base = effective_address(move, dag_[move.index], delta);
+  llvm::Value *admitted = builder_.getTrue();
   for (unsigned transfer = 0; transfer < transfers; ++transfer) {
     auto *address = builder_.CreateAdd(base, builder_.getInt32(transfer));
     const auto [host, valid] = plan_pointer(move, address);
     plan.pointers[transfer] = host;
-    memory_admitted_ = builder_.CreateAnd(memory_admitted_, valid);
+    admitted = builder_.CreateAnd(admitted, valid);
   }
   if (transfers == 1) { plan.pointers[1] = plan.pointers[0]; }
+  return admitted;
 }
 
 std::set<std::uint32_t> grant_successors(const Instruction &op) {
@@ -11361,18 +11377,18 @@ unsigned grant_cycles(const Instruction &op, bool has_astat_writes) {
   return cycles + unsigned{has_astat_writes && observes_astat_condition(op)};
 }
 
-std::vector<std::optional<BlockCost>> Lowering::unit_costs() const {
+std::vector<std::optional<UnitGrant>> Lowering::unit_grants(std::span<llvm::Value *const> memory) {
   const bool has_astat_writes = std::ranges::any_of(instructions_, writes_astat);
-  std::vector<std::optional<BlockCost>> result(instructions_.size());
+  std::vector<std::optional<UnitGrant>> result(instructions_.size());
   std::vector<unsigned> visited(instructions_.size());
-  const std::function<std::optional<BlockCost>(std::size_t)> visit =
-      [&](std::size_t i) -> std::optional<BlockCost> {
+  const std::function<std::optional<UnitGrant>(std::size_t)> visit =
+      [&](std::size_t i) -> std::optional<UnitGrant> {
     if (visited[i] != 0) { return visited[i] == 2 ? result[i] : std::nullopt; }
     visited[i] = 1;
     const auto &op = instructions_[i];
     if (sequencer_boundary(op.address)) { return std::nullopt; }
     const auto next = grant_successors(op);
-    BlockCost suffix{.instructions = 0, .cycles = 0};
+    UnitGrant suffix{.cost = {.instructions = 0, .cycles = 0}, .memory = memory[i]};
     for (const auto address : next) {
       const auto found = addresses_.find(address);
       if (found == addresses_.end() || sequencer_boundary(address)) { continue; }
@@ -11381,11 +11397,13 @@ std::vector<std::optional<BlockCost>> Lowering::unit_costs() const {
         visited[i] = 2;
         return std::nullopt;
       }
-      suffix.instructions = std::max(suffix.instructions, cost->instructions);
-      suffix.cycles = std::max(suffix.cycles, cost->cycles);
+      suffix.cost.instructions = std::max(suffix.cost.instructions, cost->cost.instructions);
+      suffix.cost.cycles = std::max(suffix.cost.cycles, cost->cost.cycles);
+      // Every successor that stays in the native grant needs a direct binding.
+      suffix.memory = builder_.CreateAnd(suffix.memory, cost->memory);
     }
-    ++suffix.instructions;
-    suffix.cycles += grant_cycles(op, has_astat_writes);
+    ++suffix.cost.instructions;
+    suffix.cost.cycles += grant_cycles(op, has_astat_writes);
     visited[i] = 2;
     result[i] = suffix;
     return suffix;
@@ -11422,7 +11440,7 @@ std::vector<bool> Lowering::dead_alu_status() const {
 }
 
 void Lowering::emit_instruction(std::size_t i,
-                                const std::optional<BlockCost> &grant,
+                                const std::optional<UnitGrant> &grant,
                                 bool dead_status) {
   const auto &op = instructions_[i];
   builder_.SetCurrentDebugLocation(
@@ -11729,9 +11747,9 @@ void Lowering::emit() {
   costs_ = block_costs();
   plan_loops();
   builder_.SetInsertPoint(entry);
-  plan_memory();
+  const auto memory = plan_memory();
   plan_outer_counted_loops();
-  const auto grants = unit_costs();
+  const auto grants = unit_grants(memory);
   Values initial{};
   for (unsigned reg = 0; reg < 16; ++reg) {
     initial[reg] = reg < pinned_registers
