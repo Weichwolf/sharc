@@ -564,6 +564,12 @@ the same deadlines in Classic and full-width VISA. PEx selects the shared
 transfer. The installed fixture checks reserved-bit preservation, a PEy-only
 predicate, the two timer effect clocks, exact snapshot replay and refusal
 before a change to another documented MODE2 control.
+Type 14a absolute internal normal-word DM loads can change TIMEN in Classic
+and full-width VISA. The core preserves the remaining register state and
+requires direct SRAM backing before reading the loaded word. Installed
+cases check both timer effect clocks, disabled counter edges, precise
+refusal of callback reads and other writable controls, and absolute-clock
+replay in both numerical modes. Other MODE2 memory effects remain open.
 Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
 16-/32-/48-bit fixture checks the resulting count and the CADIS follower
 constraint in both execution modes.

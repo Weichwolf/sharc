@@ -8,6 +8,7 @@
 #include <limits>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
+#include <span>
 
 namespace {
 using fixture::check;
@@ -145,6 +146,107 @@ void timer_mode_transfers(sharc::ExecutionMode mode) {
               core.registers() == stopped.registers,
           "Unsupported MODE2 changes did not stop before timer or cache effects");
   }
+}
+
+void timer_mode_internal_dm(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t read_mode = 0x107400000000;
+  constexpr std::uint32_t dm = 0x92000;
+  constexpr std::uint32_t external = 0x200000;
+  constexpr auto timer_enable = 1U << 5;
+  constexpr auto cache_disable = 1U << 4;
+  constexpr auto reserved = 0x42000000U;
+  constexpr auto simd = 1U << 21;
+  constexpr auto count = 7U;
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint32_t ram_id = 47;
+  constexpr auto refused_control = read_mode | (dm + 2);
+  constexpr std::array words{read_mode | dm, nop, nop, read_mode | (dm + 1), nop, refused_control};
+  const fixture::Program denied_program(std::array{read_mode | external});
+  const auto denied =
+      fixture::refusal(denied_program.code, "An external MODE2 memory load was accepted");
+  check(denied.address == fixture::code_address && denied.instruction == (read_mode | external),
+        "External MODE2 load refusal lost its issuing instruction");
+
+  fixture::Program program(words);
+  sharc::CodeSpan parcel_code;
+  for (const auto word : words) { fixture::append(parcel_code, word); }
+  fixture::add_visa_code(program, visa, parcel_code.parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(visa);
+  std::array<std::uint32_t, 3> ram{timer_enable, 0U, cache_disable};
+  variant.layout.regions.push_back(fixture::normal_region(dm, ram.size(), ram_id));
+  const auto native = fixture::compile(program.code, mode);
+  for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+    const auto entry = set == sharc::InstructionSet::isa ? fixture::code_address : visa;
+    sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(ram))), mode);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    core.reset(entry, set);
+    auto initial = core.registers();
+    initial.mode1 = simd;
+    initial.mode2 = reserved;
+    initial.tcount = count;
+    core.set_registers(initial);
+    const auto before = core.save();
+    check(completed(core.run(1), 1, 1) && core.registers().mode2 == (reserved | timer_enable) &&
+              core.registers().tcount == count && core.timer_expiry_in() == count + 1,
+          "The absolute DM load did not publish TIMEN without advancing TCOUNT");
+    const auto pending = core.save();
+    check(completed(core.run(1), 1, 1) && core.registers().tcount == count &&
+              completed(core.run(1), 1, 1) && core.registers().tcount == count - 1,
+          "The absolute DM load altered the timer's two-clock enable timing");
+    check(completed(core.run(1), 1, 1) && core.registers().mode2 == reserved &&
+              core.registers().tcount == count - 2,
+          "The absolute DM clear did not leave the retiring timer edge active");
+    check(completed(core.run(1), 1, 1) && core.registers().tcount == count - 2 &&
+              !core.timer_expiry_in(),
+          "The absolute DM clear did not take effect on the following edge");
+    const auto stopped = core.state();
+    const auto fault = core.run(1);
+    check(fault.has_fault && fault.fault.address == stopped.registers.pc &&
+              fault.fault.instruction == refused_control && fault.progress == sharc::Progress{} &&
+              core.registers() == stopped.registers && core.state().progress == stopped.progress &&
+              !core.timer_expiry_in(),
+          "The absolute DM load changed another MODE2 control before refusing it");
+    core.restore(pending);
+    check(completed(core.run_until(stopped.progress.base_cycles), 4, 4) && core.state() == stopped,
+          "Restoring the pending absolute DM timer update changed its deadline");
+    core.restore(before);
+    check(completed(core.run_until(stopped.progress.base_cycles), 5, 5) && core.state() == stopped,
+          "Grouping the absolute DM timer updates changed clock or architectural state");
+  }
+}
+
+void timer_mode_callback_refusal(sharc::ExecutionMode mode) {
+  constexpr auto entry = fixture::code_address;
+  constexpr std::uint32_t address = 0x92000;
+  constexpr std::uint32_t io_id = 47;
+  constexpr std::uint64_t word = 0x107400000000 | address;
+  constexpr auto enable_timer = 1U << 5;
+  fixture::Program program(std::array{word, nop});
+  program.code.variants.front().layout.regions.push_back(
+      {.first = address, .count = 1, .storage_id = io_id, .byte_stride = sizeof(std::uint32_t)});
+  auto memory = program.memory();
+  bool called{};
+  memory.io = {.owner = &called,
+               .read = [](void *owner,
+                          sharc::MemorySpace,
+                          sharc::MemoryView,
+                          std::uint32_t,
+                          std::uint64_t &value) noexcept {
+                 *static_cast<bool *>(owner) = true;
+                 value = enable_timer;
+                 return true;
+               }};
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(memory, mode);
+  core.reset(entry);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  const auto before = core.state();
+  const auto stopped = core.run(1);
+  check(stopped.has_fault && stopped.fault.address == entry && stopped.fault.instruction == word &&
+            stopped.progress == sharc::Progress{} && core.registers() == before.registers &&
+            core.state().progress == before.progress && !called,
+        "An unbacked DM timer load invoked an owner callback before refusing the packet");
 }
 
 void compact_cache_timer_modes(sharc::ExecutionMode mode) {
@@ -488,6 +590,8 @@ int main() {
     for (const auto mode : fixture::numeric_modes) {
       programmed_timer(mode);
       timer_mode_transfers(mode);
+      timer_mode_internal_dm(mode);
+      timer_mode_callback_refusal(mode);
       compact_cache_timer_modes(mode);
       parallel_timer_transfer(mode);
       idle_interrupts(mode);
