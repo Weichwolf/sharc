@@ -8809,6 +8809,60 @@ void active_loop_stack_pop(sharc::ExecutionMode mode, bool near_fetch) {
         "The popped loop redirected execution or rewrote the stored cells at its former endpoint");
 }
 
+void paired_active_loop_stack_pop(sharc::ExecutionMode mode, bool at_fetch) {
+  constexpr auto base = fixture::code_address;
+  constexpr unsigned end_offset = 16;
+  constexpr unsigned early_offset = 2;
+  constexpr unsigned fetch_offset = 12;
+  constexpr std::uint64_t counted_do_three = 0x0c0003000000;
+  constexpr std::uint64_t pop_loop_and_pc = 0x174400000000;
+  constexpr std::uint32_t both_empty = (1U << 26) | (1U << 22);
+  constexpr std::uint32_t marker = 0x456;
+  const auto slot = at_fetch ? fetch_offset : early_offset;
+  std::array<std::uint64_t, end_offset + 3> words{};
+  words[0] = counted_do_three | end_offset;
+  words[slot] = pop_loop_and_pc;
+  words[end_offset + 1] = fixture::immediate(2, marker);
+  fixture::Program program(words);
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  core.reset(base);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  check(fixture::completed(core.run(slot), slot, slot) &&
+            core.registers().loop_address_depth == 1 && core.registers().loop_counter_depth == 1 &&
+            core.registers().pc_stack_pointer == 1 && core.registers().pc_stack[0] == base + 1,
+        "The long counted loop did not own its frame at the paired pop");
+  const auto saved = core.save();
+  const auto before = core.state();
+  const auto result = core.run(1);
+  if (at_fetch) {
+    check(result.has_fault && result.fault.address == base + slot &&
+              result.fault.instruction == pop_loop_and_pc && result.progress == sharc::Progress{} &&
+              core.registers() == before.registers && core.state().progress == before.progress,
+          "The paired pop at Fetch1 moved one of the active frame pointers");
+    return;
+  }
+  const auto &after = core.registers();
+  check(fixture::completed(result, 1, 1) && after.pc == base + slot + 1 &&
+            after.loop_address_depth == 0 && after.loop_counter_depth == 0 &&
+            after.pc_stack_pointer == 0 && (after.pe[0].stky & both_empty) == both_empty &&
+            after.loop_address_stack == before.registers.loop_address_stack &&
+            after.loop_counter_stack == before.registers.loop_counter_stack &&
+            after.pc_stack == before.registers.pc_stack && after.lcntr == 3,
+        "The paired pop did not retire both pointers together or changed their saved cells");
+  constexpr auto remainder = end_offset - early_offset + 1;
+  check(fixture::completed(core.run(remainder), remainder, remainder) &&
+            core.registers().pc == base + end_offset + 2 &&
+            core.registers().pe[0].data[0][2] == (std::uint64_t{marker} << 8),
+        "The former loop still redirected the sequencer after the paired pop");
+  const auto through_marker = core.state();
+  core.restore(saved);
+  check(fixture::completed(
+            core.run_until(through_marker.progress.base_cycles), remainder + 1, remainder + 1) &&
+            core.state() == through_marker,
+        "Grouped replay changed the paired pop or its continuation");
+}
+
 void nested_active_loop_stack_pop(sharc::ExecutionMode mode) {
   constexpr auto base = fixture::code_address;
   constexpr unsigned outer_end = 28;
@@ -8895,6 +8949,8 @@ void loop_stack_forms() {
   for (const auto mode : fixture::numeric_modes) {
     active_loop_stack_pop(mode, false);
     active_loop_stack_pop(mode, true);
+    paired_active_loop_stack_pop(mode, false);
+    paired_active_loop_stack_pop(mode, true);
     nested_active_loop_stack_pop(mode);
   }
 }
