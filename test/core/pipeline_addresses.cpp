@@ -2380,7 +2380,29 @@ struct IndexedPmCase {
   bool reversed{};
   bool preindexed{};
   bool external{};
+  bool with_add{};
 };
+
+constexpr unsigned indexed_pm_add_left = 4;
+constexpr unsigned indexed_pm_add_right = 5;
+constexpr unsigned indexed_pm_add_destination = 6;
+constexpr unsigned indexed_pm_add_operand = 3;
+constexpr std::uint64_t indexed_pm_add_initial = 0x52;
+constexpr auto indexed_pm_add =
+    fixture::add(indexed_pm_add_destination, indexed_pm_add_left, indexed_pm_add_right) &
+    compute_field;
+
+void check_indexed_pm_compute(const sharc::Registers &registers, IndexedPmCase input) {
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const bool compute = input.with_add && (input.predicates & (1U << lane)) != 0;
+    const auto expected =
+        compute ? (2U * indexed_pm_add_operand + lane) * one : indexed_pm_add_initial;
+    const auto expected_zero = !compute && (input.predicates & (1U << lane)) != 0 ? zero : 0U;
+    check(registers.pe[lane].data[0][indexed_pm_add_destination] == expected &&
+              (registers.pe[lane].astat & zero) == expected_zero,
+          "The PM address-stage conflict changed the parallel fixed addition");
+  }
+}
 
 void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, IndexedPmCase input) {
   constexpr auto cadis = 1U << 4;
@@ -2402,7 +2424,11 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, IndexedPmCase in
   initial.dag[0][index].index = address;
   initial.dag[0][modifier].modifier = delta;
   for (unsigned lane = 0; lane < 2; ++lane) {
-    initial.pe[lane].astat = (input.predicates & (1U << lane)) != 0 ? zero : 0U;
+    auto &peer = initial.pe[lane];
+    peer.astat = (input.predicates & (1U << lane)) != 0 ? zero : 0U;
+    peer.data[0][indexed_pm_add_left] = (indexed_pm_add_operand + lane) * one;
+    peer.data[0][indexed_pm_add_right] = indexed_pm_add_operand * one;
+    peer.data[0][indexed_pm_add_destination] = indexed_pm_add_initial;
   }
   core.set_registers(initial);
   ram.fill(untouched_word);
@@ -2426,6 +2452,7 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, IndexedPmCase in
             ram[1] == ((input.predicates & 2U) != 0 ? sample : untouched_word) &&
             ram[2] == untouched_word && core.instruction_cache().known_empty,
         "The PM fetch conflict changed lane selection, the sample or the final index");
+  check_indexed_pm_compute(core.registers(), input);
   check(fixture::completed(core.run(1), 1, 1) &&
             core.registers().pe[0].data[0][1] == ((indexed_pm_clock + 3) << raw_bits),
         "An indexed PM store lost the fetch stall before the following execute cycle");
@@ -2453,6 +2480,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
     unsigned offset;
     bool reversed{};
     bool preindexed{};
+    bool with_add{};
   };
 
   constexpr std::array stores{
@@ -2460,10 +2488,15 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
       StoreForm{.word = postmod_decode, .offset = 2U},
       StoreForm{.word = postmod_fetch & ~dag_index_low, .offset = 4U, .reversed = true},
       StoreForm{.word = postmod_fetch & ~postmodify, .offset = 4U, .preindexed = true},
-      StoreForm{.word = postmod_decode & ~postmodify, .offset = 2U, .preindexed = true}};
+      StoreForm{.word = postmod_decode & ~postmodify, .offset = 2U, .preindexed = true},
+      StoreForm{.word = postmod_fetch | indexed_pm_add, .offset = 4U, .with_add = true},
+      StoreForm{.word = (postmod_decode & ~postmodify) | indexed_pm_add,
+                .offset = 2U,
+                .preindexed = true,
+                .with_add = true}};
   auto indexed_options = options;
   indexed_options.mode1_contexts = std::vector{simd, simd | reverse_pm_index};
-  for (const auto &[store, offset, reversed, preindexed] : stores) {
+  for (const auto &[store, offset, reversed, preindexed, with_add] : stores) {
     fixture::Program program(std::array{read_before, store, read_after, nop, nop, nop},
                              indexed_pm_entry);
     auto region = fixture::normal_region(dm_base, dm_cells, dm_id);
@@ -2484,7 +2517,8 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
                                 {.sample_offset = offset,
                                  .predicates = predicates,
                                  .reversed = reversed,
-                                 .preindexed = preindexed});
+                                 .preindexed = preindexed,
+                                 .with_add = with_add});
     }
     check_uncached_indexed_pm(core,
                               ram,
@@ -2492,7 +2526,8 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
                                .predicates = 1,
                                .reversed = reversed,
                                .preindexed = preindexed,
-                               .external = true});
+                               .external = true,
+                               .with_add = with_add});
   }
 }
 
