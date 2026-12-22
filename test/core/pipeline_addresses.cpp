@@ -2325,6 +2325,66 @@ void check_linear_visa_iab(sharc::Core &core, VisaIabStart start) {
         "An absolute cycle bound changed the mixed VISA Fetch1 projection");
 }
 
+constexpr std::uint32_t visa_restart_variant = 8;
+
+void check_visa_variant_sample(sharc::Core &core, std::uint32_t first, unsigned skipped) {
+  constexpr unsigned before_last_reads = 6;
+  const auto reset_address = first + skipped;
+  core.reset(reset_address, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.mode1 = simd;
+  core.set_registers(registers);
+  const auto prefix = before_last_reads - skipped;
+  check(fixture::completed(core.run(prefix), prefix, prefix),
+        "The selected VISA variant missed its common observer address");
+  constexpr unsigned middle_pc = 10;
+  constexpr unsigned middle_fetch = 21;
+  constexpr unsigned middle_decode = 14;
+  check(core.registers().pc == first + middle_pc &&
+            core.registers().faddr == first + middle_fetch + skipped &&
+            core.registers().daddr == first + middle_decode,
+        "The stopped VISA pipeline used the other variant's fetch history");
+  const auto snapshot = core.save();
+  constexpr unsigned remainder = 2;
+  check(fixture::completed(core.run(remainder), remainder, remainder),
+        "The selected VISA variant missed its final read");
+  const auto final = core.state();
+  // Each Fetch1 request spans three parcels from the entry. Skipping one
+  // short NOP shifts the accepted request addresses by one parcel.
+  constexpr std::array fetch_offsets{15U, 18U, 24U};
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    for (unsigned reg = 0; reg < fetch_offsets.size(); ++reg) {
+      check(final.registers.pe[lane].data[0][reg] ==
+                (std::uint64_t{first + fetch_offsets[reg] + skipped} << raw_bits),
+            "Native VISA FADDR used the other variant's initial refill");
+    }
+  }
+  core.restore(snapshot);
+  check(fixture::completed(core.run(remainder), remainder, remainder) && core.state() == final,
+        "A VISA variant lost its sampled addresses after snapshot restore");
+}
+
+void verify_visa_iab_variants(fixture::Program program,
+                              const sharc::CompileOptions &options,
+                              std::uint32_t first,
+                              bool install_only) {
+  auto alternate = program.code.variants.front();
+  alternate.id = visa_restart_variant;
+  alternate.spans.resize(1);
+  auto &span = alternate.spans.front();
+  ++span.address;
+  span.parcels.erase(span.parcels.begin());
+  alternate.entries = {span.address};
+  program.code.variants.push_back(std::move(alternate));
+  const auto image = sharc::Core::compile(program.code, options);
+  sharc::Core core(program.memory(), options.mode);
+  const std::array variants{fixture::Program::variant_id, visa_restart_variant};
+  for (unsigned skipped = 0; skipped < variants.size(); ++skipped) {
+    static_cast<void>(core.install(image, variants[skipped]));
+    if (!install_only) { check_visa_variant_sample(core, first, skipped); }
+  }
+}
+
 void verify_linear_visa_iab(const sharc::CompileOptions &options,
                             bool prepare_only,
                             bool install_only) {
@@ -2357,6 +2417,7 @@ void verify_linear_visa_iab(const sharc::CompileOptions &options,
   const auto image = sharc::Core::compile(program.code, options);
   sharc::Core core(program.memory(), options.mode);
   static_cast<void>(core.install(image, fixture::Program::variant_id));
+  verify_visa_iab_variants(program, options, first_entry, install_only);
   if (install_only) { return; }
   for (const auto entry : variant.entries) {
     for (const auto mode : {0U, simd}) {

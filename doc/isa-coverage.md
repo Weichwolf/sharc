@@ -1648,7 +1648,10 @@ packets or transfers of control. The installed fixture distinguishes a new
 Fetch1 request from its retained address across backpressure, checks SIMD
 lanes and exposes the same phase through the stopped FADDR and DADDR
 registers. Both entries replay a bounded snapshot. An additional entry within
-an existing stream remains ambiguous and is refused.
+an existing stream remains ambiguous and is refused. Independently installed
+variants also retain their own refill phase when they share a parcel address.
+An installed fixture observes different Fetch1 values at the same address
+after two entry positions and checks snapshot replay in both variants.
 Classic and full-width VISA Type 5a admit the qualified reads alongside a
 fixed ALU operation. Installed fixtures compare original register operands,
 transfer write priority on an aliased destination, arithmetic flags, SISD
