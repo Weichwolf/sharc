@@ -2545,6 +2545,8 @@ private:
   void loop_push(Values &values, const Instruction &op, bool partial);
   [[nodiscard]] llvm::Value *
   guard_explicit_loop_stack(const Values &values, const Instruction &op, bool partial);
+  llvm::Value *
+  qualified_active_loop_pop(const Values &values, const Instruction &op, llvm::Value *depth);
   void move_loop_stack(Values &values, llvm::Value *depth, bool push);
   void stack_control_instruction(Values &values,
                                  const Instruction &op,
@@ -7609,6 +7611,28 @@ void Lowering::stack_control_instruction(Values &values,
   }
 }
 
+llvm::Value *Lowering::qualified_active_loop_pop(const Values &values,
+                                                 const Instruction &op,
+                                                 llvm::Value *depth) {
+  if (op.word != pop_loop_word || op.instruction_set != InstructionSet::isa) {
+    return builder_.getFalse();
+  }
+  const auto next = addresses_.find(next_pc(op));
+  if (next == addresses_.end() || instructions_[next->second].word != pop_pc_word) {
+    return builder_.getFalse();
+  }
+  const auto loop = std::ranges::find_if(loop_shapes_, [&](const auto &pair) {
+    const auto &shape = pair.second;
+    return shape.counted() && !shape.short_body() && !shape.deferred && !shape.fetch_sample &&
+           shape.contains(op.address) &&
+           ((op.address - shape.start) & maximum_pc) <
+               ((shape.fetch_pc() - shape.start) & maximum_pc);
+  });
+  if (loop == loop_shapes_.end()) { return builder_.getFalse(); }
+  return builder_.CreateAnd(builder_.CreateICmpEQ(depth, builder_.getInt32(1)),
+                            active_loop(values, loop->second).matches);
+}
+
 llvm::Value *
 Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op, bool partial) {
   const bool push = (op.word & push_loop_bit) != 0;
@@ -7618,8 +7642,9 @@ Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op,
   auto *depth = builder_.CreateZExt(address_depth, builder_.getInt32Ty());
   auto *valid_depth = push ? builder_.CreateICmpULT(depth, builder_.getInt32(loop_stack_capacity))
                            : builder_.CreateIsNotNull(depth);
-  // Explicit stack cells can be inspected before any hardware loop is armed.
-  // Moving an active sequencer frame requires its pipeline continuation.
+  // Only a matched long counted frame before its Fetch1 sample can lose
+  // its address and counter cells while keeping its PC cell for POP PCSTK.
+  auto *active_pop = qualified_active_loop_pop(values, op, depth);
   llvm::Value *quiet = builder_.getTrue();
   for (auto *pending : {load(64, delayed_target_slot),
                         load(64, loop_refill_slot),
@@ -7636,6 +7661,7 @@ Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op,
     auto *frame = builder_.CreateLoad(builder_.getInt32Ty(),
                                       loop_cell(loop_frames_slot, builder_.getInt32(index)));
     auto *clear_frame = builder_.CreateIsNull(frame);
+    if (index == 0) { clear_frame = builder_.CreateOr(clear_frame, active_pop); }
     auto *clear_tail = builder_.CreateIsNull(load(64, counted_tail_slot + index));
     quiet = builder_.CreateAnd(quiet, builder_.CreateAnd(clear_frame, clear_tail));
   }
@@ -11402,7 +11428,7 @@ void Lowering::build_instruction_nodes() {
         writes_mode(op) || writes_lirptl_bits(op) || writes_mode2(op)) {
       timed_control_writes_.insert(op.address);
     }
-    if (flush_cache(op) ||
+    if (flush_cache(op) || explicit_loop_stack_operation(op) ||
         (owner_io_boundaries_ && (interrupt_return(op) || interrupt_clear(op)))) {
       timed_control_writes_.insert(op.address);
     }

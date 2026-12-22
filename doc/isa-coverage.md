@@ -452,7 +452,12 @@ move both loop stack pointers together when no hardware loop is active.
 The raw address and counter cells, PC stack and LCNTR are preserved.
 Installed fixtures check exposed cells, empty readback, the empty STKYx
 flag, bounded execution, exact snapshot replay and precise empty-pop
-refusal. Active sequencer reconstruction and loop overflow effects remain open.
+refusal. A Classic POP LOOP before the Fetch1 sample can discard a sole
+active long counted frame when a separate POP PCSTK follows (Programming
+Reference, Listing 4-6). The installed tests check retirement in separate
+and grouped runs, preserve the raw cells, continue past the old endpoint
+and refuse the operation at Fetch1 before changing the stacks. Active
+sequencer reconstruction and loop overflow effects remain open.
 
 Classic and full-width VISA Type 20a POP PCSTK move the PC stack pointer
 and retain the stored cells. POP PCSTK with FLUSH CACHE retires both
