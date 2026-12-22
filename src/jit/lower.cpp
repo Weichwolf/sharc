@@ -4805,7 +4805,8 @@ void Lowering::write_mode2(const Values &values,
                            bool partial,
                            llvm::Value *memory_word) {
   auto *prior = load(32, mode2_slot);
-  const auto supported = memory_word == nullptr ? mode2_writable_controls : timer_enable;
+  const auto supported =
+      memory_word == nullptr ? mode2_writable_controls : timer_enable | cache_disable;
   auto *mask = builder_.getInt32(supported);
   llvm::Value *updated{};
   if (op.type == system_bit_type) {
