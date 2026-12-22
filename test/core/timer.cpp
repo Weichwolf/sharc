@@ -216,7 +216,7 @@ void timer_mode_internal_dm(sharc::ExecutionMode mode) {
   }
 }
 
-enum class Mode2Address : std::uint8_t { absolute, preindexed };
+enum class Mode2Address : std::uint8_t { absolute, preindexed, compact_preindexed };
 
 void cache_mode_internal_dm(sharc::ExecutionMode mode, Mode2Address addressing) {
   constexpr std::uint32_t dm = 0x92000;
@@ -236,15 +236,24 @@ void cache_mode_internal_dm(sharc::ExecutionMode mode, Mode2Address addressing) 
   constexpr std::uint64_t absolute = 0x107400000000 | dm;
   constexpr std::uint64_t indexed = 0x42fe3a000000; // MODE2 = DM(M3,I1).
   const auto read_mode = addressing == Mode2Address::absolute ? absolute : indexed;
+  constexpr std::uint64_t no_compute_marker = 0x3f0000;
+  const bool compact = addressing == Mode2Address::compact_preindexed;
+  const unsigned visa_load_width = compact ? 2U : wide;
+  const auto visa_second_group = visa + visa_load_width + (2 * wide);
   constexpr std::uint64_t pm_read = 0x120000000000 | pm;
   const std::array words{read_mode, pm_read, nop, read_mode, nop, pm_read};
   fixture::Program program(words);
   sharc::CodeSpan parcels;
-  for (const auto word : words) { fixture::append(parcels, word); }
+  for (const auto word : words) {
+    if (compact && word == read_mode) {
+      fixture::append(parcels, word | no_compute_marker, fixture::Width::wide_word);
+    } else {
+      fixture::append(parcels, word);
+    }
+  }
   fixture::add_visa_code(program, visa, parcels.parcels);
   auto &variant = program.code.variants.front();
-  variant.entries.insert(variant.entries.end(),
-                         {isa + group_offset, visa, visa + (group_offset * wide)});
+  variant.entries.insert(variant.entries.end(), {isa + group_offset, visa, visa_second_group});
   variant.layout.regions.push_back(fixture::normal_region(dm, 1, ram_id));
   auto external_dm = fixture::normal_region(external, 1, ram_id);
   external_dm.byte_offset = sizeof(std::uint32_t);
@@ -254,9 +263,24 @@ void cache_mode_internal_dm(sharc::ExecutionMode mode, Mode2Address addressing) 
   cacheable.writable = false;
   variant.layout.regions.push_back(cacheable);
   const auto image = fixture::compile(program.code, mode);
-  for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
-    const auto entry = set == sharc::InstructionSet::isa ? isa : visa;
-    const auto width = set == sharc::InstructionSet::isa ? 1U : wide;
+
+  struct Entries {
+    sharc::InstructionSet set;
+    std::uint32_t first;
+    unsigned load_width;
+    std::uint32_t second;
+  };
+
+  const std::array entries{Entries{.set = sharc::InstructionSet::isa,
+                                   .first = isa,
+                                   .load_width = 1,
+                                   .second = isa + group_offset},
+                           Entries{.set = sharc::InstructionSet::visa,
+                                   .first = visa,
+                                   .load_width = visa_load_width,
+                                   .second = visa_second_group}};
+  for (const auto &[set, entry, width, second_group] :
+       std::span(entries).subspan(compact ? 1U : 0U)) {
     for (const auto prior : {0U, cache_disable}) {
       std::array ram{prior ^ cache_disable, prior ^ cache_disable};
       sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(ram))), mode);
@@ -281,7 +305,7 @@ void cache_mode_internal_dm(sharc::ExecutionMode mode, Mode2Address addressing) 
               "An immediate PM follower escaped the CADIS effect boundary");
         core.restore(pending);
       }
-      core.reset(entry + (group_offset * width), set);
+      core.reset(second_group, set);
       initial = core.registers();
       initial.mode2 = reserved | prior;
       initial.dag[0][index_register].index = dm + displacement;
@@ -290,7 +314,7 @@ void cache_mode_internal_dm(sharc::ExecutionMode mode, Mode2Address addressing) 
       check(completed(core.run(3), 3, 3) &&
                 core.instruction_cache().known_empty == (ram[0] == cache_disable),
             "The internal DM load changed the first permitted cacheable read");
-      if (addressing == Mode2Address::preindexed) {
+      if (addressing != Mode2Address::absolute) {
         core.reset(entry, set);
         initial = core.registers();
         initial.mode2 = reserved | prior;
@@ -685,6 +709,7 @@ int main() {
       timer_mode_internal_dm(mode);
       cache_mode_internal_dm(mode, Mode2Address::absolute);
       cache_mode_internal_dm(mode, Mode2Address::preindexed);
+      cache_mode_internal_dm(mode, Mode2Address::compact_preindexed);
       timer_mode_callback_refusal(mode);
       compact_cache_timer_modes(mode);
       parallel_timer_transfer(mode);
