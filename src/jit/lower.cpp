@@ -12473,26 +12473,24 @@ bool full_width_visa_redirect(const InstructionMap &code, const Instruction &jum
          second.bits == full_instruction_bits && target.bits == full_instruction_bits;
 }
 
-VisaPipelineSamples project_visa_pipeline(const CodeVariant &variant, const InstructionMap &code) {
-  if (variant.entries.size() != 1 || !variant.interrupt_vectors.empty() || variant.deferred_loop ||
-      code.empty() || variant.entries.front() != code.begin()->first) {
-    return {};
-  }
+using VisaStream = std::ranges::subrange<InstructionMap::const_iterator>;
+
+bool project_visa_stream(VisaStream stream, VisaPipelineSamples &samples) {
   constexpr std::uint32_t short_sram_start = 0x100000;
   constexpr std::uint32_t short_sram_end = 0x200000;
   constexpr std::uint32_t block_parcels = 0x40000;
-  const auto first = code.begin()->first;
-  const auto *const last = code.rbegin()->second;
+  const auto first = stream.begin()->first;
+  const auto *const last = std::prev(stream.end())->second;
   const auto block_end = (first / block_parcels + 1) * block_parcels;
   if (first < short_sram_start || last->address >= short_sram_end || next_pc(*last) > block_end) {
-    return {};
+    return false;
   }
   auto address = first;
-  for (const auto &op : code | std::views::values) {
+  for (const auto &op : stream | std::views::values) {
     if (op->address != address || op->instruction_set != InstructionSet::visa ||
         !linear_mixed_pipeline_packet(*op) || single_memory_transfer(*op) ||
         conditional_memory(*op) || op->compute.kind != ComputeKind::none) {
-      return {};
+      return false;
     }
     address = next_pc(*op);
   }
@@ -12503,10 +12501,9 @@ VisaPipelineSamples project_visa_pipeline(const CodeVariant &variant, const Inst
   // most one pending burst and the five alignment-buffer parcels remain.
   auto fetch = first + burst;
   auto next_fetch = fetch + burst;
-  auto issuing = code.begin();
+  auto issuing = stream.begin();
   unsigned decoded{};
-  VisaPipelineSamples samples;
-  for (auto decode = code.begin(); decode != code.end(); ++decode, ++decoded) {
+  for (auto decode = stream.begin(); decode != stream.end(); ++decode, ++decoded) {
     if (next_fetch + burst > block_end) { break; }
     if (next_fetch - decode->first <= buffer_and_prefetch) {
       fetch = next_fetch;
@@ -12518,6 +12515,26 @@ VisaPipelineSamples project_visa_pipeline(const CodeVariant &variant, const Inst
     }
     ++issuing;
   }
+  return true;
+}
+
+VisaPipelineSamples project_visa_pipeline(const CodeVariant &variant, const InstructionMap &code) {
+  if (!variant.interrupt_vectors.empty() || variant.deferred_loop || code.empty()) { return {}; }
+  std::set<std::uint32_t> entries(variant.entries.begin(), variant.entries.end());
+  VisaPipelineSamples samples;
+  for (auto start = code.begin(); start != code.end();) {
+    if (entries.erase(start->first) != 1) { return {}; }
+    auto end = std::next(start);
+    while (end != code.end() && next_pc(*std::prev(end)->second) == end->first) {
+      // Execution from a second entry in this stream can reach the same
+      // observer with a different Fetch1 address and IAB history.
+      if (entries.contains(end->first)) { return {}; }
+      ++end;
+    }
+    if (!project_visa_stream(VisaStream(start, end), samples)) { return {}; }
+    start = end;
+  }
+  if (!entries.empty()) { return {}; }
   return samples;
 }
 
