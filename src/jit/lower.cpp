@@ -139,6 +139,7 @@ constexpr auto interrupt_mask_ureg = static_cast<unsigned>(ControlRegister::imas
 constexpr auto mode_mask_ureg = static_cast<unsigned>(ControlRegister::mmask);
 constexpr auto flags_ureg = static_cast<unsigned>(ControlRegister::flags);
 constexpr auto mode1_ureg = static_cast<unsigned>(ControlRegister::mode1);
+constexpr auto mode2_ureg = static_cast<unsigned>(ControlRegister::mode2);
 constexpr unsigned ureg_mask = 127, byte_mask = 255;
 constexpr unsigned history_older_mask = 0xff00;
 constexpr unsigned history_loop_setup = 1U << 16;
@@ -607,6 +608,16 @@ bool loads_mode_from_memory(const Instruction &op) {
   return loads_scalar_from_memory(op, mode1_ureg);
 }
 
+bool loads_mode2_from_memory(const Instruction &op) {
+  if (op.type != absolute_memory_type || op.bits != full_instruction_bits) { return false; }
+  const auto move = memory_move(op);
+  constexpr std::uint32_t first_sram_word = 0x80000;
+  constexpr std::uint32_t end_sram_window = 0x100000;
+  return !move.write && move.reg == mode2_ureg && move.space == MemorySpace::data &&
+         !move.force_long && move.address_operand >= first_sram_word &&
+         move.address_operand < end_sram_window;
+}
+
 constexpr std::uint64_t stack_cache_prefix = 0x170000000000;
 constexpr auto push_loop_bit = push_loop_word ^ stack_cache_prefix;
 constexpr auto pop_loop_bit = pop_loop_word ^ stack_cache_prefix;
@@ -690,7 +701,7 @@ bool dag_memory_read(const MemoryMove &move) {
 
 bool unpaired_control_load(unsigned reg) {
   return direct_control_write_slot(reg).has_value() || reg == mode1_ureg || reg == flags_ureg ||
-         interrupt_control_register(reg) || stack_register(reg);
+         reg == mode2_ureg || interrupt_control_register(reg) || stack_register(reg);
 }
 
 bool selects_packed_view(const MemoryMove &move) {
@@ -698,7 +709,9 @@ bool selects_packed_view(const MemoryMove &move) {
 }
 
 bool supported_memory_view(const MemoryMove &move, MemoryView view) {
-  if (pipeline_address_register(move.reg)) { return view == MemoryView::normal_word; }
+  if (pipeline_address_register(move.reg) || (!move.write && move.reg == mode2_ureg)) {
+    return view == MemoryView::normal_word;
+  }
   if (view == MemoryView::packed_48) { return selects_packed_view(move); }
   return move.reg != px_register || view == MemoryView::long_word ||
          view == MemoryView::short_word || (view == MemoryView::normal_word && move.force_long);
@@ -728,15 +741,14 @@ std::uint32_t immediate_register_value(const Instruction &op) {
 
 bool writes_mode2_value(const Instruction &op) {
   if (op.bits != full_instruction_bits && op.bits != wide_instruction_bits) { return false; }
-  constexpr auto mode2 = std::to_underlying(ControlRegister::mode2);
-  if (op.type == immediate_move_type) { return loaded_register(op) == mode2; }
+  if (op.type == immediate_move_type) { return loaded_register(op) == mode2_ureg; }
   if (op.type != register_move_type) { return false; }
   const auto &compute = op.compute;
   const bool fixed_alu =
       compute.kind == ComputeKind::alu && std::ranges::contains(fixed_operations, compute.opcode);
   if (compute.kind != ComputeKind::none && !fixed_alu) { return false; }
   const auto move = register_move(op);
-  return !move.swap && move.destination == mode2 && data_register(move.source);
+  return !move.swap && move.destination == mode2_ureg && data_register(move.source);
 }
 
 constexpr std::uint32_t monitor_long_word_alignment = 1U << 21;
@@ -744,10 +756,9 @@ constexpr std::uint32_t mode2_writable_controls =
     timer_enable | cache_allocation_controls | monitor_long_word_alignment;
 
 bool writes_mode2(const Instruction &op) {
-  if (writes_mode2_value(op)) { return true; }
+  if (writes_mode2_value(op) || loads_mode2_from_memory(op)) { return true; }
   const auto mask = static_cast<std::uint32_t>(op.word);
-  return op.type == system_bit_type &&
-         system_bit_register(op) == std::to_underlying(ControlRegister::mode2) &&
+  return op.type == system_bit_type && system_bit_register(op) == mode2_ureg &&
          !tests_system_bits(system_bit_operation(op)) && mask != 0 &&
          (mask & ~mode2_writable_controls) == 0;
 }
@@ -1370,6 +1381,12 @@ bool pipeline_address_store(const Instruction &instruction, const MemoryMove &mo
 void validate_memory_register(const Instruction &instruction, std::string_view identity) {
   const auto move = memory_move(instruction);
   if (pipeline_address_store(instruction, move)) { return; }
+  if (move.reg == mode2_ureg && !move.write && !loads_mode2_from_memory(instruction)) {
+    reject(instruction,
+           identity,
+           FaultReason::unsupported_instruction,
+           "MODE2 load requires a full-width absolute internal DM address");
+  }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,
            identity,
@@ -2744,7 +2761,10 @@ private:
   void system_instruction(Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void system_bit_instruction(Values &values, const Instruction &op);
   llvm::Value *change_system_bits(llvm::Value *word, llvm::Value *mask, SystemBitOperation op);
-  void write_mode2(const Values &values, const Instruction &op, bool partial);
+  void write_mode2(const Values &values,
+                   const Instruction &op,
+                   bool partial,
+                   llvm::Value *memory_word = nullptr);
   void
   write_flag_bits(const Values &values, const Instruction &op, bool partial, llvm::Value *stall);
   llvm::Value *scalar_move_word(const Values &values, const Instruction &op);
@@ -4746,9 +4766,12 @@ void Lowering::immediate_instruction(Values &values, const Instruction &op, bool
   write_register(values, reg, raw, selected);
 }
 
-void Lowering::write_mode2(const Values &values, const Instruction &op, bool partial) {
+void Lowering::write_mode2(const Values &values,
+                           const Instruction &op,
+                           bool partial,
+                           llvm::Value *memory_word) {
   auto *prior = load(32, mode2_slot);
-  constexpr auto supported = mode2_writable_controls;
+  const auto supported = memory_word == nullptr ? mode2_writable_controls : timer_enable;
   auto *mask = builder_.getInt32(supported);
   llvm::Value *updated{};
   if (op.type == system_bit_type) {
@@ -4757,8 +4780,9 @@ void Lowering::write_mode2(const Values &values, const Instruction &op, bool par
   } else {
     // Refuse changes to the other writable controls (PRM Table A-2).
     constexpr std::uint32_t writable_mode2 = 0x00380077;
-    auto *word = scalar_move_word(values, op);
-    auto *selected = scalar_move_condition(values, op);
+    auto *word = memory_word == nullptr ? scalar_move_word(values, op) : memory_word;
+    auto *selected =
+        memory_word == nullptr ? scalar_move_condition(values, op) : builder_.getTrue();
     auto *change = builder_.CreateAnd(builder_.CreateXor(prior, word),
                                       builder_.getInt32(writable_mode2 & ~supported));
     auto *allowed = builder_.CreateOr(builder_.CreateNot(selected), builder_.CreateIsNull(change));
@@ -5159,6 +5183,16 @@ void Lowering::memory_instruction(Values &values,
       guard_loop_address_write(values, op, writes_address, partial);
     }
   }
+  const bool mode2_load = loads_mode2_from_memory(op);
+  if (mode2_load) {
+    // The loaded bits can make the control write refuse the packet.
+    // Only backing SRAM can supply them without a prior owner effect.
+    instruction_guard(values,
+                      op,
+                      builder_.CreateIsNotNull(operands.words[0].host),
+                      partial,
+                      NativeExit::unsupported_mode2_write);
+  }
   auto *uses_owner = uses_callback(operands);
   guard_owner_io(values, op, uses_owner, partial);
   route_stores(values, op, move, operands, uses_owner, partial);
@@ -5167,25 +5201,29 @@ void Lowering::memory_instruction(Values &values,
   const bool mode_load = loads_mode_from_memory(op);
   const bool flag_load = loads_flags_from_memory(op);
   const bool interrupt_load = loads_interrupt_control_from_memory(op);
-  const bool timed_load = mode_load || flag_load || interrupt_load;
+  const bool timed_load = mode_load || mode2_load || flag_load || interrupt_load;
   if (timed_load) {
     auto *raw = primary_memory_raw(move, operands, read);
     auto *word = builder_.CreateTrunc(
         builder_.CreateLShr(raw, builder_.getInt64(raw_extension_bits)), builder_.getInt32Ty());
-    if (mode_load) {
-      write_mode(values,
-                 op,
-                 stall,
-                 partial,
-                 {.word = word, .selected = selected != nullptr ? operands.selected[0] : nullptr});
-    } else if (flag_load) {
-      write_flag_value(values, op, word, partial, stall);
-    } else {
-      write_interrupt_control(
-          values,
-          op,
-          stall,
-          {.word = word, .selected = operands.selected[0], .address = operands.words[0].address});
+    switch (move.reg) {
+      case mode1_ureg:
+        write_mode(
+            values,
+            op,
+            stall,
+            partial,
+            {.word = word, .selected = selected != nullptr ? operands.selected[0] : nullptr});
+        break;
+      case mode2_ureg: write_mode2(values, op, partial, word); break;
+      case flags_ureg: write_flag_value(values, op, word, partial, stall); break;
+      default:
+        write_interrupt_control(
+            values,
+            op,
+            stall,
+            {.word = word, .selected = operands.selected[0], .address = operands.words[0].address});
+        break;
     }
   }
   if (op.compute.kind != ComputeKind::none) {
