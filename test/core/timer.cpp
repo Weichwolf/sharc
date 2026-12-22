@@ -9,6 +9,7 @@
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
+#include <utility>
 
 namespace {
 using fixture::check;
@@ -329,6 +330,73 @@ void cache_mode_internal_dm(sharc::ExecutionMode mode, Mode2Address addressing) 
               "The preindexed MODE2 load accepted an external DM address or changed state");
       }
     }
+  }
+}
+
+void timer_mode_postmodified_dm(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t load = 0x52fe3a000000; // MODE2 = DM(I1,M3).
+  constexpr std::uint64_t compact_load = load | 0x3f0000;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint32_t dm = 0x92000;
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint32_t compact = visa + 0x10;
+  constexpr std::uint32_t ram_id = 47;
+  constexpr auto timer_enable = 1U << 5;
+  constexpr auto external_cache_disable = 1U << 6;
+  constexpr auto count = 7U;
+  constexpr unsigned index = 1;
+  constexpr unsigned modifier = 3;
+  constexpr std::uint32_t decrement = 0xfffffffe;
+  const std::array words{load, nop, nop};
+  fixture::Program program(words);
+  sharc::CodeSpan full_visa;
+  for (const auto word : words) { fixture::append(full_visa, word); }
+  fixture::add_visa_code(program, visa, full_visa.parcels);
+  sharc::CodeSpan compact_visa;
+  fixture::append(compact_visa, compact_load, fixture::Width::wide_word);
+  fixture::append(compact_visa, compact_nop, fixture::Width::short_word);
+  fixture::append(compact_visa, compact_nop, fixture::Width::short_word);
+  fixture::add_visa_code(program, compact, compact_visa.parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries.insert(variant.entries.end(), {visa, compact});
+  variant.layout.regions.push_back(fixture::normal_region(dm, 3, ram_id));
+  const auto image = fixture::compile(program.code, mode);
+  const std::array entries{std::pair{fixture::code_address, sharc::InstructionSet::isa},
+                           std::pair{visa, sharc::InstructionSet::visa},
+                           std::pair{compact, sharc::InstructionSet::visa}};
+  for (const auto &[entry, set] : entries) {
+    std::array ram{0U, external_cache_disable, timer_enable};
+    sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(ram))), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    core.reset(entry, set);
+    auto initial = core.registers();
+    initial.tcount = count;
+    initial.dag[0][index].index = dm + 2;
+    initial.dag[0][modifier].modifier = decrement;
+    core.set_registers(initial);
+    check(completed(core.run(1), 1, 1) &&
+              core.registers().mode2 == (initial.mode2 | timer_enable) &&
+              core.registers().dag[0][index].index == dm && core.registers().tcount == count,
+          "Postmodified MODE2 load did not read the old index before updating it");
+    const auto pending = core.save();
+    check(completed(core.run(2), 2, 2) && core.registers().tcount == count - 1,
+          "Postmodified MODE2 load changed the timer enable deadline");
+    const auto enabled = core.state();
+    core.restore(pending);
+    check(completed(core.run(2), 2, 2) && core.state() == enabled,
+          "Postmodified MODE2 load changed the pending timer state on replay");
+
+    core.reset(entry, set);
+    initial = core.registers();
+    initial.dag[0][index].index = dm + 1;
+    initial.dag[0][modifier].modifier = decrement;
+    core.set_registers(initial);
+    const auto before = core.state();
+    const auto fault = core.run(1);
+    check(fault.has_fault && fault.fault.reason == sharc::FaultReason::unsupported_feature &&
+              fault.fault.address == entry && fault.progress == sharc::Progress{} &&
+              core.registers() == before.registers && core.state().progress == before.progress,
+          "Refused postmodified MODE2 load changed the index, control state or timing");
   }
 }
 
@@ -710,6 +778,7 @@ int main() {
       cache_mode_internal_dm(mode, Mode2Address::absolute);
       cache_mode_internal_dm(mode, Mode2Address::preindexed);
       cache_mode_internal_dm(mode, Mode2Address::compact_preindexed);
+      timer_mode_postmodified_dm(mode);
       timer_mode_callback_refusal(mode);
       compact_cache_timer_modes(mode);
       parallel_timer_transfer(mode);
