@@ -7800,7 +7800,9 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
                                                             llvm::Value *depth) {
   const ActiveLoopPop refused{.single = builder_.getFalse(), .nested = builder_.getFalse()};
   const bool together = op.word == pop_loop_and_pc_word;
-  if (op.instruction_set != InstructionSet::isa || (!together && op.word != pop_loop_word)) {
+  const bool visa = op.instruction_set == InstructionSet::visa;
+  if (visa ? !together || op.bits != full_instruction_bits
+           : !together && op.word != pop_loop_word) {
     return refused;
   }
   if (!together) {
@@ -7814,13 +7816,14 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
   for (const auto &shape : loop_shapes_ | std::views::values) {
     const auto offset = (op.address - shape.start) & maximum_pc;
     const auto fetch = (shape.fetch_pc() - shape.start) & maximum_pc;
-    if (!shape.counted() || shape.short_body() || shape.deferred || shape.fetch_sample ||
+    if (!shape.counted() || shape.short_body() || shape.deferred || (!visa && shape.fetch_sample) ||
+        shape.address_units != fetch_address_units(op.instruction_set) ||
         !shape.contains(op.address) || offset >= fetch) {
       continue;
     }
     auto *active = active_loop(values, shape).matches;
     single = builder_.CreateOr(single, active);
-    if (!together) {
+    if (!visa) {
       nested = builder_.CreateOr(
           nested, builder_.CreateAnd(active, nested_loop_pop(values, shape, next_pc(op))));
     }
@@ -7838,7 +7841,7 @@ Lowering::nested_loop_pop(const Values &values, const LoopShape &inner, std::uin
   if (inner.end < inner.start) { return builder_.getFalse(); }
   const auto parent = std::ranges::find_if(loop_shapes_, [&](const auto &pair) {
     const auto &shape = pair.second;
-    // The separate PC pop must finish before the parent's Fetch1.
+    // The paired frame retirement or separate PC pop precedes the parent's Fetch1.
     return shape.counted() && !shape.short_body() && !shape.deferred && !shape.fetch_sample &&
            shape.start < inner.start && inner.start <= pc && pc < shape.fetch_pc() &&
            inner.end < shape.end && shape.contains(pc);
@@ -7895,8 +7898,10 @@ Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op,
                     builder_.CreateAnd(synchronized, builder_.CreateAnd(valid_depth, quiet)),
                     partial,
                     NativeExit::unsupported_loop_stack);
-  return {.depth = depth,
-          .releases_pc = op.word == pop_loop_and_pc_word ? active_pop.single : nullptr};
+  auto *releases_pc = op.word == pop_loop_and_pc_word
+                          ? builder_.CreateOr(active_pop.single, active_pop.nested)
+                          : nullptr;
+  return {.depth = depth, .releases_pc = releases_pc};
 }
 
 void Lowering::move_loop_stack(Values &values, llvm::Value *depth, bool push) {

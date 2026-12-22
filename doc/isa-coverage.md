@@ -466,10 +466,16 @@ long counted frames may be popped in this order when their consecutive
 untagged PC cells are the only PC stack entries and both pop pairs precede
 the relevant Fetch1 samples. Active sequencer reconstruction and loop
 overflow effects remain open.
-The sole active Classic long counted frame can also be discarded by a
-single combined POP LOOP and POP PCSTK before Fetch1. The installed
-fixture checks both pointer changes on its issue clock, preserved raw
-cells, continued execution after the old endpoint and refusal at Fetch1.
+The sole active long counted frame can also be discarded by one combined
+POP LOOP and POP PCSTK before Fetch1 in Classic and full-width VISA. The
+VISA loop can contain compact packets before the Fetch1 sample. Installed
+fixtures check the measured parcel boundary, both pointer changes on the issue
+clock, preserved raw cells, continuation past the former endpoint and precise
+refusal at Fetch1.
+The combined form can also discard the two nested Classic frames when its
+two untagged PC cells are the only PC stack entries and both retirement
+sites precede Fetch1. The fixture checks the preserved parent frame
+and refusal with an extra PC entry.
 
 Standalone Classic and full-width VISA Type 20a PUSH PCSTK in a settled
 linear stream store the untagged successor address and increase PCSTKP.
