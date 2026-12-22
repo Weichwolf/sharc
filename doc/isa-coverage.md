@@ -456,8 +456,11 @@ refusal. A Classic POP LOOP before the Fetch1 sample can discard a sole
 active long counted frame when a separate POP PCSTK follows (Programming
 Reference, Listing 4-6). The installed tests check retirement in separate
 and grouped runs, preserve the raw cells, continue past the old endpoint
-and refuse the operation at Fetch1 before changing the stacks. Active
-sequencer reconstruction and loop overflow effects remain open.
+and refuse the operation at Fetch1 before changing the stacks. Two forward
+long counted frames may be popped in this order when their consecutive
+untagged PC cells are the only PC stack entries and both pop pairs precede
+the relevant Fetch1 samples. Active sequencer reconstruction and loop
+overflow effects remain open.
 
 Classic and full-width VISA Type 20a POP PCSTK move the PC stack pointer
 and retain the stored cells. POP PCSTK with FLUSH CACHE retires both
