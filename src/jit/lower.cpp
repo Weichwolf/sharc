@@ -7661,7 +7661,8 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
   if (compact_preindexed_fetch_store(op)) {
     const auto move = memory_move(op);
     auto *index = values[index_value + move.index];
-    auto *delta = values[modifier_value + move.modifier.value()];
+    auto *delta = move.modifier ? values[modifier_value + *move.modifier]
+                                : builder_.getInt32(move.address_operand);
     auto *address = effective_address(move, index, delta);
     auto *offset = builder_.CreateSub(address, builder_.getInt32(internal_pipeline_first));
     const auto lanes = simd_memory_pair(move, context_) ? 2U : 1U;
