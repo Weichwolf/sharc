@@ -475,7 +475,11 @@ refusal at Fetch1.
 The combined form can also discard the two nested Classic frames when its
 two untagged PC cells are the only PC stack entries and both retirement
 sites precede Fetch1. The fixture checks the preserved parent frame
-and refusal with an extra PC entry.
+and refusal with an extra PC entry. A sole live long counted frame can
+also retire with POP STS in the same Classic or full-width VISA packet.
+The installed cases check atomic retirement of all three pointers, both
+restored ASTAT lanes and MODE1, the following Decode hold, and refusal
+before any change on an empty status stack or at the Fetch1 sample.
 
 Standalone Classic and full-width VISA Type 20a PUSH PCSTK in a settled
 linear stream store the untagged successor address and increase PCSTKP.
