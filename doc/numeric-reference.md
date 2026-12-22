@@ -1030,6 +1030,16 @@ the second slot replaced it. With PCSTKP at zero or 31, the simulator
 returned its empty PCSTK value and ignored the write. The Core uses
 `0x03ffffff` for the empty projection and keeps the stored cells.
 
+### Explicit PC stack push
+
+The independent CCES 2.12.1 ADSP-21489 stack probe records three linear
+full-width VISA PUSH PCSTK operations. Each increases PCSTKP by one and
+exposes the next instruction parcel address as the new PCSTK word. The
+core uses the same successor-address rule in linear Classic code with
+one address unit per instruction. Delayed branches and the overflow
+interrupt boundary need separate timing evidence.
+[Probe and measured dump](https://github.com/ymatrix1/nd-matrix-1/blob/4ce76caf18e7d77127f1dd1db3588e9a1316a6df/docs/research/sharc-stacks.md)
+
 ### PC stack pointer writes
 
 In 171 CCES 2.12.1 timing probes a register or immediate write to PCSTKP

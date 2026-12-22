@@ -753,6 +753,14 @@ struct Core::Impl {
                                                    : FaultReason::unsupported_feature);
   }
 
+  RunResult full_width_failure(const detail::ControlWords &control, const char *message) {
+    auto result = fail(FaultReason::unsupported_feature, message);
+    result.fault.instruction = control[detail::fault_instruction];
+    result.fault.instruction_bits = detail::full_instruction_bits;
+    state.fault = result.fault;
+    return result;
+  }
+
   std::optional<RunResult> native_failure(const detail::ControlWords &control, Progress progress) {
     const auto reason = static_cast<detail::NativeExit>(control[detail::exit_reason]);
     RunResult result;
@@ -768,28 +776,26 @@ struct Core::Impl {
       case detail::NativeExit::unsupported_pc_pop:
         result = encoded_failure(control, "PC stack pop requires an occupied, settled pointer");
         break;
+      case detail::NativeExit::unsupported_pc_push:
+        result = encoded_failure(
+            control, "PC stack push requires a settled linear continuation before overflow");
+        break;
       case detail::NativeExit::unsupported_status_stack:
         result = encoded_failure(control, "status stack overflow or underflow");
         break;
       case detail::NativeExit::unsupported_pc_stack_write:
       case detail::NativeExit::unsupported_pc_stack_pointer_write:
-        result = fail(FaultReason::unsupported_feature,
-                      reason == detail::NativeExit::unsupported_pc_stack_write
-                          ? "PCSTK write to a sequencer-owned frame"
-                          : "PCSTKP write while the sequencer owns stack frames");
-        result.fault.instruction = control[detail::fault_instruction];
-        result.fault.instruction_bits = detail::full_instruction_bits;
-        state.fault = result.fault;
+        result = full_width_failure(control,
+                                    reason == detail::NativeExit::unsupported_pc_stack_write
+                                        ? "PCSTK write to a sequencer-owned frame"
+                                        : "PCSTKP write while the sequencer owns stack frames");
         break;
       case detail::NativeExit::unsupported_loop_stack:
       case detail::NativeExit::unsupported_deferred_loop:
-        result = fail(FaultReason::unsupported_feature,
-                      reason == detail::NativeExit::unsupported_deferred_loop
-                          ? "branch or endpoint fetch with a deferred arithmetic DO"
-                          : "invalid or exhausted hardware loop stack");
-        result.fault.instruction = control[detail::fault_instruction];
-        result.fault.instruction_bits = detail::full_instruction_bits;
-        state.fault = result.fault;
+        result = full_width_failure(control,
+                                    reason == detail::NativeExit::unsupported_deferred_loop
+                                        ? "branch or endpoint fetch with a deferred arithmetic DO"
+                                        : "invalid or exhausted hardware loop stack");
         break;
       case detail::NativeExit::unsupported_loop_counter_write:
       case detail::NativeExit::unsupported_pm_loop_counter_write:
@@ -800,10 +806,7 @@ struct Core::Impl {
         } else if (reason == detail::NativeExit::unsupported_pm_loop_counter_write) {
           message = "PM transfer at a CURLCNTR write or its loop sample needs cache timing";
         }
-        result = fail(FaultReason::unsupported_feature, message);
-        result.fault.instruction = control[detail::fault_instruction];
-        result.fault.instruction_bits = detail::full_instruction_bits;
-        state.fault = result.fault;
+        result = full_width_failure(control, message);
         break;
       }
       case detail::NativeExit::unsupported_loop_reentry:
