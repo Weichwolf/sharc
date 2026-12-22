@@ -641,9 +641,8 @@ std::uint64_t ordinary_stack_word(const Instruction &op) {
 
 bool status_stack_operation(const Instruction &op) {
   const auto word = ordinary_stack_word(op);
-  return op.type == stack_cache_type &&
-         (word == push_status_word || word == pop_status_word || word == pop_pc_status_word ||
-          op.word == push_pc_status_word);
+  return op.type == stack_cache_type && (word == push_status_word || word == pop_status_word ||
+                                         word == pop_pc_status_word || word == push_pc_status_word);
 }
 
 bool pops_pc(const Instruction &op) {
@@ -652,8 +651,8 @@ bool pops_pc(const Instruction &op) {
 }
 
 bool pushes_pc(const Instruction &op) {
-  return op.type == stack_cache_type &&
-         ((op.word & ~flush_cache_bit) == push_pc_word || op.word == push_pc_status_word);
+  const auto word = op.word & ~flush_cache_bit;
+  return op.type == stack_cache_type && (word == push_pc_word || word == push_pc_status_word);
 }
 
 bool pops_status(const Instruction &op) {

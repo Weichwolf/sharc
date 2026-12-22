@@ -473,9 +473,11 @@ two for an external packet. The fixtures check both clocks, the retained
 successor, snapshot replay and complete refusal at the PC stack limit.
 In the same linear profile, Type 20a can combine PUSH PCSTK with PUSH STS.
 The two frames retire together. PUSH STS applies MMASK and holds Decode
-for its usual one clock. Installed fixtures check the untagged successor,
-saved MODE1 and ASTAT lanes, retained cells after the paired pop, grouped
-replay and precise refusal when either stack cannot accept its frame.
+for its usual one clock. Adding FLUSH CACHE starts the same invalidation
+deadline on that issue clock. The held follower can observe the pushed PC
+after either cache delay. A full status or PC stack refuses all effects.
+Installed fixtures check the untagged successor, saved MODE1 and ASTAT lanes,
+retained cells after the paired pop and grouped replay.
 See Programming Reference 2.4, section 9-70.
 
 Classic and full-width VISA Type 20a POP PCSTK move the PC stack pointer
