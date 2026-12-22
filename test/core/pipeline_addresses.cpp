@@ -1212,6 +1212,14 @@ constexpr std::array fixed_products{
                     .sticky = {0x00, 0x00}}, // SSFR
 };
 
+constexpr PipelineProduct floating_product{
+    .opcode = 0x30,                         // F2 = F1 * F3.
+    .result = {0x4058000000, 0xc119000000}, // 3.375, -9.5625.
+    .status = {0, multiplier_negative},
+    .sticky = {0, 0},
+    .left = {0x3fc0000000, 0xc088000000},   // 1.5, -4.25.
+    .right = {0x4010000000, 0x4010000000}}; // 2.25 in both lanes.
+
 void verify_dm_pipeline_product(sharc::Core &core,
                                 DmWords &ram,
                                 const PipelineProduct &form,
@@ -1317,13 +1325,6 @@ void verify_dm_pipeline_products(const sharc::CompileOptions &options,
         verify_dm_pipeline_product_image(
             options, prepare_only, install_only, form, stream, premodified);
       }
-      constexpr PipelineProduct floating_product{
-          .opcode = 0x30,                         // F2 = F1 * F3.
-          .result = {0x4058000000, 0xc119000000}, // 3.375, -9.5625.
-          .status = {0, multiplier_negative},
-          .sticky = {0, 0},
-          .left = {0x3fc0000000, 0xc088000000},   // 1.5, -4.25.
-          .right = {0x4010000000, 0x4010000000}}; // 2.25 in both lanes.
       verify_dm_pipeline_product_image(
           options, prepare_only, install_only, floating_product, stream, premodified);
     }
@@ -2449,6 +2450,8 @@ constexpr std::uint32_t indexed_pm_compare_history = 0xaa000000;
 constexpr std::uint32_t indexed_pm_alu_flags = 0x43f;
 constexpr std::uint32_t indexed_pm_alu_status = 0xff000000 | indexed_pm_alu_flags;
 constexpr std::uint32_t indexed_pm_shift_status = 0x3800;
+constexpr std::uint32_t indexed_pm_multiplier_status = 0x3c0;
+constexpr std::uint32_t indexed_pm_multiplier_sticky = 0xf0;
 constexpr std::uint32_t indexed_pm_old_shift_sign = 0x2000;
 constexpr std::uint32_t indexed_pm_saturate = 1U << 13;
 constexpr std::uint32_t indexed_pm_truncate = 1U << 15;
@@ -2459,15 +2462,16 @@ constexpr auto signed_minimum = signed_maximum + 1U;
 
 struct PmParallelOp {
   std::uint64_t word{};
-  std::array<std::uint32_t, 2> left{3U, 4U};
-  std::array<std::uint32_t, 2> right{3U, 3U};
-  std::array<std::optional<std::uint32_t>, 2> result{};
+  std::array<std::uint64_t, 2> left{3U, 4U};
+  std::array<std::uint64_t, 2> right{3U, 3U};
+  std::array<std::optional<std::uint64_t>, 2> result{};
   std::array<std::uint32_t, 2> flags{};
   std::array<std::uint32_t, 2> sticky{};
   std::array<std::uint32_t, 2> history{indexed_pm_compare_history, indexed_pm_compare_history};
   std::uint32_t mode{};
   std::uint32_t status_mask{indexed_pm_alu_status};
   std::uint64_t destination{indexed_pm_alu_initial};
+  std::uint64_t word_scale{one};
 };
 
 constexpr std::array indexed_pm_arithmetic{
@@ -2556,8 +2560,8 @@ constexpr std::array indexed_pm_arithmetic{
 PmParallelOp indexed_pm_shift(const PipelineShift &shift) {
   // R6 = SHIFT R4 BY R5. An OR shift consumes the seeded high 32 bits of R6.
   constexpr std::uint64_t shift_registers = 0x200645;
-  constexpr std::array<std::uint32_t, 2> shift_values{0x40000000, 0x80000000};
-  constexpr std::array<std::uint32_t, 2> shift_counts{2U, 0xfffffffe};
+  constexpr std::array<std::uint64_t, 2> shift_values{0x40000000, 0x80000000};
+  constexpr std::array<std::uint64_t, 2> shift_counts{2U, 0xfffffffe};
   return {.word = shift_registers | shift.opcode,
           .left = shift_values,
           .right = shift_counts,
@@ -2567,8 +2571,22 @@ PmParallelOp indexed_pm_shift(const PipelineShift &shift) {
           .destination = (old_destination * one) | indexed_pm_alu_initial};
 }
 
+PmParallelOp indexed_pm_product(const PipelineProduct &product) {
+  constexpr auto multiplier = std::uint64_t{1} << 20;
+  constexpr unsigned opcode_shift = 12;
+  constexpr std::uint64_t product_registers = 0x645; // R6 = R4 * R5.
+  return {.word = multiplier | (product.opcode << opcode_shift) | product_registers,
+          .left = product.left,
+          .right = product.right,
+          .result = {product.result[0], product.result[1]},
+          .flags = product.status,
+          .sticky = product.sticky,
+          .status_mask = indexed_pm_multiplier_status,
+          .word_scale = 1};
+}
+
 constexpr std::uint32_t indexed_pm_initial_status(unsigned lane, bool selected) {
-  return indexed_pm_compare_history | indexed_pm_old_shift_sign |
+  return indexed_pm_compare_history | indexed_pm_old_shift_sign | multiplier_negative |
          (lane == 1 ? indexed_pm_carry : 0U) | (selected ? zero : 0U);
 }
 
@@ -2588,7 +2606,8 @@ void check_indexed_pm_compute(const sharc::Registers &registers, const IndexedPm
     const bool computes =
         selected && (lane == 0 || input.lane_mode == simd) && input.compute.word != 0;
     const auto result = input.compute.result[lane];
-    const auto expected = computes && result ? *result * one : input.compute.destination;
+    const auto expected =
+        computes && result ? *result * input.compute.word_scale : input.compute.destination;
     const auto initial_status = indexed_pm_initial_status(lane, selected);
     const auto status_mask = input.compute.status_mask;
     const auto updated = input.compute.history[lane] | input.compute.flags[lane];
@@ -2597,7 +2616,7 @@ void check_indexed_pm_compute(const sharc::Registers &registers, const IndexedPm
     const auto sticky = computes ? input.compute.sticky[lane] : 0U;
     const auto &peer = registers.pe[lane];
     check(peer.data[0][indexed_pm_alu_destination] == expected && peer.astat == status &&
-              (peer.stky & indexed_pm_sticky) == sticky,
+              (peer.stky & (indexed_pm_sticky | indexed_pm_multiplier_sticky)) == sticky,
           "The PM address-stage conflict changed the parallel compute or its preserved flags");
   }
 }
@@ -2624,8 +2643,8 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, const IndexedPmC
   for (unsigned lane = 0; lane < 2; ++lane) {
     auto &peer = initial.pe[lane];
     peer.astat = indexed_pm_initial_status(lane, (input.predicates & (1U << lane)) != 0);
-    peer.data[0][indexed_pm_alu_left] = input.compute.left[lane] * one;
-    peer.data[0][indexed_pm_alu_right] = input.compute.right[lane] * one;
+    peer.data[0][indexed_pm_alu_left] = input.compute.left[lane] * input.compute.word_scale;
+    peer.data[0][indexed_pm_alu_right] = input.compute.right[lane] * input.compute.word_scale;
     peer.data[0][indexed_pm_alu_destination] = input.compute.destination;
   }
   core.set_registers(initial);
@@ -2697,12 +2716,14 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
   };
   for (const auto &compute : indexed_pm_arithmetic) { append_parallel(compute); }
   for (const auto &shift : pipeline_shifts) { append_parallel(indexed_pm_shift(shift)); }
+  for (const auto &product : fixed_products) { append_parallel(indexed_pm_product(product)); }
+  append_parallel(indexed_pm_product(floating_product));
   auto indexed_options = options;
   for (const auto &[store, offset, reversed, preindexed, compute] : stores) {
     const auto context = compute.mode | (reversed ? reverse_pm_index : 0U);
     indexed_options.mode1_contexts = std::vector{context | simd};
-    const bool shift = compute.status_mask == indexed_pm_shift_status;
-    if (shift) { indexed_options.mode1_contexts->push_back(context); }
+    const bool test_sisd = compute.status_mask != indexed_pm_alu_status;
+    if (test_sisd) { indexed_options.mode1_contexts->push_back(context); }
     fixture::Program program(std::array{read_before, store, read_after, nop, nop, nop},
                              indexed_pm_entry);
     auto region = fixture::normal_region(dm_base, dm_cells, dm_id);

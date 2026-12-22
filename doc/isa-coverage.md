@@ -1803,6 +1803,10 @@ effect when the effective address is external. The indexed forms also pair
 with register-count LSHIFT, ASHIFT, ROT and both OR shifts. The installed PM
 fixtures check signed counts, wrap and sign fill, the old destination for OR,
 and the independent ALU and shifter status across the fetch conflict.
+The same indexed forms also admit fixed and floating register products.
+The installed cases check integer signedness, fractional rounding,
+raw floating results, multiplier status and sticky overflow in SISD
+and SIMD, with the same PM sample and external refusal.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
