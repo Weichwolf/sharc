@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstdint>
 #include <sharc/core.hpp>
+#include <sharc/memory.hpp>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -2076,6 +2077,80 @@ void verify_visa_fetch_prefix(const sharc::CompileOptions &options,
   }
 }
 
+void check_uncached_pm_store(sharc::Core &core, DmWords &ram, unsigned mode, unsigned offset) {
+  constexpr std::uint32_t entry = 0x88000;
+  constexpr std::uint32_t disable_cache = 1U << 4;
+  constexpr std::uint64_t initial_clock = 9;
+  constexpr unsigned raw_shift = 8;
+  core.reset(entry);
+  auto registers = core.registers();
+  registers.mode1 = mode;
+  registers.mode2 = disable_cache;
+  registers.emuclk = initial_clock;
+  core.set_registers(registers);
+  ram.fill(untouched_word);
+  const auto before = core.save();
+  const auto deadline = core.state().progress.base_cycles + 4;
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][0] == (initial_clock << raw_shift),
+        "The PM conflict changed the preceding clock sample");
+  check(fixture::completed(core.run(1), 1, 2) && core.registers().pc == entry + 2 &&
+            ram[0] == entry + offset &&
+            ram[1] == (mode == simd ? entry + offset : untouched_word) &&
+            core.instruction_cache().known_empty,
+        "The cache-disabled PM store did not sample or retire its reported miss");
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][1] == ((initial_clock + 3) << raw_shift),
+        "The PM conflict did not stretch the next execute interval");
+  const auto after = core.state();
+  const auto written = ram;
+  core.restore(before);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run_until(deadline), 3, 4) && core.state() == after &&
+            ram == written,
+        "The uncached PM address sample changed across exact bounded replay");
+
+  core.restore(before);
+  registers.mode2 = 0;
+  core.set_registers(registers);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run(1), 1, 1), "The cached refusal fixture missed its PM store");
+  const auto prior = core.state();
+  const auto refused = core.run(1);
+  check(refused.has_fault && refused.fault.address == entry + 1 &&
+            refused.progress == sharc::Progress{} && core.registers() == prior.registers &&
+            core.state().progress == prior.progress && ram[0] == untouched_word &&
+            core.instruction_cache().known_empty,
+        "An unqualified enabled-cache PM address store produced an effect");
+}
+
+void verify_uncached_pm_stores(const sharc::CompileOptions &options,
+                               bool prepare_only,
+                               bool install_only) {
+  constexpr std::uint32_t entry = 0x88000;
+  constexpr std::uint64_t read_clock = 0x76be80000000;      // R0 = EMUCLK.
+  constexpr std::uint64_t read_next_clock = 0x76be80800000; // R1 = EMUCLK.
+  constexpr std::uint64_t store_pm_decode = 0x136100090000; // PM(0x90000) = DADDR.
+  const std::array forms{std::pair{program_store, 4U}, std::pair{store_pm_decode, 2U}};
+  for (const auto &[store, offset] : forms) {
+    fixture::Program program(std::array{read_clock, store, read_next_clock, nop, nop, nop}, entry);
+    auto region = fixture::normal_region(dm_base, dm_cells, dm_id);
+    region.space = sharc::MemorySpace::program;
+    program.code.variants.front().layout.regions.push_back(region);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto image = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    if (!install_only) {
+      for (const auto mode : {0U, simd}) { check_uncached_pm_store(core, ram, mode, offset); }
+    }
+  }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
@@ -2090,6 +2165,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_fetch_prefix(options, prepare_only, install_only);
   verify_visa_pipeline_compute(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
+  verify_uncached_pm_stores(options, prepare_only, install_only);
   for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
     verify_pipeline_shift_programs(options, set, prepare_only, install_only);
     verify_pipeline_float_programs(options, set, prepare_only, install_only);
@@ -2135,11 +2211,17 @@ int main(int argc, char **argv) {
     const bool install_only = command == "--install-only";
     const bool shifts_only = command == "--dm-shifts";
     const bool prefixes_only = command == "--visa-fetch-prefix";
-    check(argc == 1 || prepare_only || install_only || shifts_only || prefixes_only,
+    const bool pm_only = command == "--uncached-pm";
+    check(argc == 1 || prepare_only || install_only || shifts_only || prefixes_only || pm_only,
           "Unexpected pipeline test option");
     for (const auto mode : fixture::numeric_modes) {
       if (prefixes_only) {
         verify_visa_fetch_prefix(
+            {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
+        continue;
+      }
+      if (pm_only) {
+        verify_uncached_pm_stores(
             {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
         continue;
       }
