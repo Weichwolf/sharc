@@ -593,7 +593,11 @@ refusal of callback reads and other writable controls, and absolute-clock
 replay in both numerical modes. These loads also admit CADIS changes.
 The installed fixture checks the refused immediate PM follower after both
 toggling directions, continued allocation after a NOP and exact replay.
-Other MODE2 memory effects remain open.
+Classic and full-width VISA Type 3a also accept an unconditional,
+non-modifying indexed DM load to MODE2 with no parallel computation. The
+installed fixtures check a negative modifier, both CADIS directions,
+the unchanged DAG register, the PM follower and refusal before an
+external read. Other MODE2 memory effects remain open.
 Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
 16-/32-/48-bit fixture checks the resulting count and the CADIS follower
 constraint in both execution modes.

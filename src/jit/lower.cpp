@@ -610,14 +610,23 @@ bool loads_mode_from_memory(const Instruction &op) {
   return loads_scalar_from_memory(op, mode1_ureg);
 }
 
+constexpr std::uint32_t internal_dm_first = 0x80000;
+constexpr std::uint32_t internal_dm_end = 0x100000;
+
+unsigned branch_condition(const Instruction &op);
+
 bool loads_mode2_from_memory(const Instruction &op) {
-  if (op.type != absolute_memory_type || op.bits != full_instruction_bits) { return false; }
+  const bool absolute = op.type == absolute_memory_type;
+  const bool indexed = op.type == register_offset_memory_type;
+  if ((!absolute && !indexed) || op.bits != full_instruction_bits) { return false; }
   const auto move = memory_move(op);
-  constexpr std::uint32_t first_sram_word = 0x80000;
-  constexpr std::uint32_t end_sram_window = 0x100000;
+  const bool direct_sram = absolute && move.address_operand >= internal_dm_first &&
+                           move.address_operand < internal_dm_end;
+  const bool preindexed = indexed && move.addressing == MemoryAddressing::indexed_offset &&
+                          branch_condition(op) == true_condition &&
+                          op.compute.kind == ComputeKind::none;
   return !move.write && move.reg == mode2_ureg && move.space == MemorySpace::data &&
-         !move.force_long && move.address_operand >= first_sram_word &&
-         move.address_operand < end_sram_window;
+         !move.force_long && (direct_sram || preindexed);
 }
 
 constexpr std::uint64_t stack_cache_prefix = 0x170000000000;
@@ -1405,7 +1414,7 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
-           "MODE2 load requires a full-width absolute internal DM address");
+           "MODE2 load requires a qualified full-width internal DM form");
   }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,
@@ -5224,9 +5233,13 @@ void Lowering::memory_instruction(Values &values,
   if (mode2_load) {
     // The loaded bits can make the control write refuse the packet.
     // Only backing SRAM can supply them without a prior owner effect.
+    const auto &source = operands.words[0];
+    auto *internal = builder_.CreateAnd(
+        builder_.CreateICmpUGE(source.address, builder_.getInt32(internal_dm_first)),
+        builder_.CreateICmpULT(source.address, builder_.getInt32(internal_dm_end)));
     instruction_guard(values,
                       op,
-                      builder_.CreateIsNotNull(operands.words[0].host),
+                      builder_.CreateAnd(internal, builder_.CreateIsNotNull(source.host)),
                       partial,
                       NativeExit::unsupported_mode2_write);
   }
