@@ -639,6 +639,7 @@ constexpr auto push_status_bit = push_status_word ^ stack_cache_prefix;
 constexpr auto pop_status_bit = pop_status_word ^ stack_cache_prefix;
 constexpr auto pop_pc_bit = pop_pc_word ^ stack_cache_prefix;
 constexpr auto push_pc_bit = push_pc_word ^ stack_cache_prefix;
+constexpr auto pop_loop_and_pc_word = pop_loop_word | pop_pc_bit;
 
 bool explicit_loop_stack_operation(const Instruction &op) {
   if (op.type != stack_cache_type) { return false; }
@@ -2596,7 +2597,13 @@ private:
                            const LoopShape &shape,
                            HardwareTurnPlan plan);
   void loop_push(Values &values, const Instruction &op, bool partial);
-  [[nodiscard]] llvm::Value *
+
+  struct LoopStackMove {
+    llvm::Value *depth{};
+    llvm::Value *releases_pc{};
+  };
+
+  [[nodiscard]] LoopStackMove
   guard_explicit_loop_stack(const Values &values, const Instruction &op, bool partial);
 
   struct ActiveLoopPop {
@@ -2847,8 +2854,14 @@ private:
   llvm::Value *forwarded_pc_stack_depth(const Values &values);
   void apply_pc_stack_pointer(Values &values, llvm::Value *enabled);
   void apply_pc_stack_stall(Values &values, llvm::Value *stall);
-  void guard_pc_stack_write(const Values &values, const Instruction &op, bool partial);
-  llvm::Value *guard_explicit_pc_pop(const Values &values, const Instruction &op, bool partial);
+  void guard_pc_stack_write(const Values &values,
+                            const Instruction &op,
+                            bool partial,
+                            llvm::Value *releases_pc = nullptr);
+  llvm::Value *guard_explicit_pc_pop(const Values &values,
+                                     const Instruction &op,
+                                     bool partial,
+                                     llvm::Value *releases_pc);
   void guard_explicit_pc_push(const Values &values, const Instruction &op, bool partial);
   void guard_pc_stack_pointer_write(const Values &values,
                                     const Instruction &op,
@@ -6000,7 +6013,10 @@ llvm::Value *Lowering::scalar_move_condition(const Values &values, const Instruc
   return builder_.CreateExtractElement(condition(values, op), builder_.getInt32(0));
 }
 
-void Lowering::guard_pc_stack_write(const Values &values, const Instruction &op, bool partial) {
+void Lowering::guard_pc_stack_write(const Values &values,
+                                    const Instruction &op,
+                                    bool partial,
+                                    llvm::Value *releases_pc) {
   auto *depth = forwarded_pc_stack_depth(values);
   auto *occupied = pc_stack_top_present(depth);
   auto *index = builder_.CreateSelect(
@@ -6021,6 +6037,9 @@ void Lowering::guard_pc_stack_write(const Values &values, const Instruction &op,
         builder_.CreateIsNotNull(builder_.CreateAnd(frame, builder_.getInt32(loop_frame_deferred)));
     loop_top = builder_.CreateAnd(loop_top, builder_.CreateNot(deferred));
   }
+  if (releases_pc != nullptr) {
+    loop_top = builder_.CreateAnd(loop_top, builder_.CreateNot(releases_pc));
+  }
   auto *call = builder_.CreateLoad(builder_.getInt64Ty(), loop_cell(loop_call_slot, index, 64));
   auto *interrupt =
       builder_.CreateAnd(load(32, interrupt_frame_slot), builder_.getInt32(loop_pc_index_mask));
@@ -6032,15 +6051,17 @@ void Lowering::guard_pc_stack_write(const Values &values, const Instruction &op,
       values, op, builder_.CreateNot(refused), partial, NativeExit::unsupported_pc_stack_write);
 }
 
-llvm::Value *
-Lowering::guard_explicit_pc_pop(const Values &values, const Instruction &op, bool partial) {
+llvm::Value *Lowering::guard_explicit_pc_pop(const Values &values,
+                                             const Instruction &op,
+                                             bool partial,
+                                             llvm::Value *releases_pc) {
   auto *depth = pc_stack_depth(values);
   auto *valid = pc_stack_top_present(depth);
   if (stack_pointer_effects_) {
     valid = builder_.CreateAnd(valid, builder_.CreateIsNull(pending_pc_stack(values)));
   }
   instruction_guard(values, op, valid, partial, NativeExit::unsupported_pc_pop);
-  guard_pc_stack_write(values, op, partial);
+  guard_pc_stack_write(values, op, partial, releases_pc);
   return depth;
 }
 
@@ -7743,13 +7764,16 @@ void Lowering::stack_control_instruction(Values &values,
                                          const Instruction &op,
                                          bool partial,
                                          llvm::Value *stall) {
-  auto *loop =
-      explicit_loop_stack_operation(op) ? guard_explicit_loop_stack(values, op, partial) : nullptr;
+  const auto loop = explicit_loop_stack_operation(op)
+                        ? guard_explicit_loop_stack(values, op, partial)
+                        : LoopStackMove{};
   const bool push_pc_frame = pushes_pc(op);
   if (push_pc_frame) { guard_explicit_pc_push(values, op, partial); }
-  auto *pc = pops_pc(op) ? guard_explicit_pc_pop(values, op, partial) : nullptr;
+  auto *pc = pops_pc(op) ? guard_explicit_pc_pop(values, op, partial, loop.releases_pc) : nullptr;
   if (status_stack_operation(op)) { status_stack_instruction(values, op, partial, stall); }
-  if (loop != nullptr) { move_loop_stack(values, loop, (op.word & push_loop_bit) != 0); }
+  if (loop.depth != nullptr) {
+    move_loop_stack(values, loop.depth, (op.word & push_loop_bit) != 0);
+  }
   if (push_pc_frame) {
     push_pc(values, builder_.getInt32(next_pc(op)));
   } else if (pc != nullptr) {
@@ -7762,10 +7786,15 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
                                                             const Instruction &op,
                                                             llvm::Value *depth) {
   const ActiveLoopPop refused{.single = builder_.getFalse(), .nested = builder_.getFalse()};
-  if (op.word != pop_loop_word || op.instruction_set != InstructionSet::isa) { return refused; }
-  const auto next = addresses_.find(next_pc(op));
-  if (next == addresses_.end() || instructions_[next->second].word != pop_pc_word) {
+  const bool together = op.word == pop_loop_and_pc_word;
+  if (op.instruction_set != InstructionSet::isa || (!together && op.word != pop_loop_word)) {
     return refused;
+  }
+  if (!together) {
+    const auto next = addresses_.find(next_pc(op));
+    if (next == addresses_.end() || instructions_[next->second].word != pop_pc_word) {
+      return refused;
+    }
   }
   llvm::Value *single = builder_.getFalse();
   llvm::Value *nested = builder_.getFalse();
@@ -7778,8 +7807,14 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
     }
     auto *active = active_loop(values, shape).matches;
     single = builder_.CreateOr(single, active);
-    nested = builder_.CreateOr(
-        nested, builder_.CreateAnd(active, nested_loop_pop(values, shape, next_pc(op))));
+    if (!together) {
+      nested = builder_.CreateOr(
+          nested, builder_.CreateAnd(active, nested_loop_pop(values, shape, next_pc(op))));
+    }
+  }
+  if (together) {
+    single = builder_.CreateAnd(
+        single, builder_.CreateICmpEQ(values[pc_stack_depth_value], builder_.getInt32(1)));
   }
   return {.single = builder_.CreateAnd(builder_.CreateICmpEQ(depth, builder_.getInt32(1)), single),
           .nested = builder_.CreateAnd(builder_.CreateICmpEQ(depth, builder_.getInt32(2)), nested)};
@@ -7809,7 +7844,7 @@ Lowering::nested_loop_pop(const Values &values, const LoopShape &inner, std::uin
                             builder_.CreateICmpEQ(start, builder_.getInt32(parent->second.start)));
 }
 
-llvm::Value *
+Lowering::LoopStackMove
 Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op, bool partial) {
   const bool push = (op.word & push_loop_bit) != 0;
   auto *address_depth = load(8, loop_address_depth_slot);
@@ -7818,8 +7853,8 @@ Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op,
   auto *depth = builder_.CreateZExt(address_depth, builder_.getInt32Ty());
   auto *valid_depth = push ? builder_.CreateICmpULT(depth, builder_.getInt32(loop_stack_capacity))
                            : builder_.CreateIsNotNull(depth);
-  // The active top frame must still precede Fetch1. The separate POP PCSTK
-  // retires its PC cell while any matched parent keeps its sequencer state.
+  // The active top frame must still precede Fetch1. A paired pop releases
+  // precisely this frame's PC cell on the same instruction.
   const auto active_pop = qualified_active_loop_pop(values, op, depth);
   llvm::Value *quiet = builder_.getTrue();
   for (auto *pending : {load(64, delayed_target_slot),
@@ -7847,7 +7882,8 @@ Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op,
                     builder_.CreateAnd(synchronized, builder_.CreateAnd(valid_depth, quiet)),
                     partial,
                     NativeExit::unsupported_loop_stack);
-  return depth;
+  return {.depth = depth,
+          .releases_pc = op.word == pop_loop_and_pc_word ? active_pop.single : nullptr};
 }
 
 void Lowering::move_loop_stack(Values &values, llvm::Value *depth, bool push) {
