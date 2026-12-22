@@ -1985,6 +1985,97 @@ void verify_visa_mixed_pipeline(const sharc::CompileOptions &options,
   for (const auto mode : {0U, simd}) { verify_mixed_decode(core, mode); }
 }
 
+fixture::Program visa_fetch_prefix_program(bool compact_precedes,
+                                           bool store,
+                                           std::uint32_t entry = visa_linear_entry) {
+  constexpr std::uint64_t short_nop = 0x000100000000;
+  constexpr unsigned fetch_reserve = 4;
+  sharc::CodeSpan span;
+  if (compact_precedes) { fixture::append(span, short_nop, fixture::Width::short_word); }
+  fixture::append(span, store ? store_fetch : read_fetch);
+  for (unsigned i = 0; i < fetch_reserve; ++i) { fixture::append(span, nop); }
+  fixture::append(span, short_nop, fixture::Width::short_word);
+  fixture::append(span, nop);
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, entry, span.parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(entry);
+  variant.layout.regions.push_back(fixture::normal_region(dm_base, dm_cells, dm_id));
+  return program;
+}
+
+void verify_visa_fetch_prefix_state(sharc::Core &core, DmWords &ram, bool store, unsigned mode) {
+  constexpr unsigned width = 3;
+  constexpr unsigned width_through_fetch = 4 * width;
+  constexpr unsigned total = 6;
+  constexpr unsigned width_through_short = (5 * width) + 1;
+  constexpr auto address = visa_linear_entry + width_through_fetch;
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.mode1 = mode;
+  for (auto &lane : registers.pe) { lane.data[0][0] = initial; }
+  core.set_registers(registers);
+  const auto deadline = core.state().progress.base_cycles + total;
+  const auto before = core.save();
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == visa_linear_entry + width,
+        "The full-width VISA prefix changed the first retirement");
+  if (store) {
+    check(ram[0] == address && ram[1] == (mode == simd ? address : untouched_word),
+          "A following compact packet advanced the earlier FADDR store");
+  } else {
+    const auto &lanes = core.registers().pe;
+    const auto fetch = std::uint64_t{address} << raw_bits;
+    check(lanes[0].data[0][0] == fetch && lanes[1].data[0][0] == (mode == simd ? fetch : initial),
+          "A following compact packet advanced the earlier FADDR register sample");
+  }
+  constexpr auto remaining = total - 1;
+  check(fixture::completed(core.run(remaining), remaining, remaining) &&
+            core.registers().pc == visa_linear_entry + width_through_short,
+        "The full-width prefix did not continue into the compact instruction");
+  const auto final = core.state();
+  const auto final_ram = ram;
+  core.restore(before);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run_until(deadline), total, total) && core.state() == final &&
+            ram == final_ram,
+        "Bounded replay changed the full-width FADDR sample");
+}
+
+void verify_visa_fetch_prefix(const sharc::CompileOptions &options,
+                              bool prepare_only,
+                              bool install_only) {
+  constexpr std::array forms{false, true};
+  for (const auto store : forms) {
+    const auto late = visa_fetch_prefix_program(true, store);
+    const auto denied = fixture::refusal(late.code, "Accepted FADDR after a compact packet");
+    check(denied.address == visa_linear_entry + 1 &&
+              denied.instruction == (store ? store_fetch : read_fetch),
+          "Mixed-predecessor FADDR refusal lost the issuing instruction");
+    auto wrapping = visa_fetch_prefix_program(false, store, 0);
+    auto &variant = wrapping.code.variants.front();
+    constexpr std::uint32_t last_pc = 0xffffff;
+    constexpr std::array compact{std::uint16_t{1}};
+    fixture::add_visa_code(wrapping, last_pc, compact);
+    variant.entries.push_back(last_pc);
+    const auto wrapped = fixture::refusal(wrapping.code, "Accepted FADDR after VISA PC wrap");
+    check(wrapped.address == 0 && wrapped.instruction == (store ? store_fetch : read_fetch),
+          "A compact predecessor across PC wrap lost the issuing instruction");
+    auto program = visa_fetch_prefix_program(false, store);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
+    }
+    const auto image = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    if (!install_only) {
+      for (const auto mode : {0U, simd}) { verify_visa_fetch_prefix_state(core, ram, store, mode); }
+    }
+  }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
@@ -1996,6 +2087,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_delayed_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_dm_pipeline(options, prepare_only, install_only);
   verify_visa_mixed_pipeline(options, prepare_only, install_only);
+  verify_visa_fetch_prefix(options, prepare_only, install_only);
   verify_visa_pipeline_compute(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
@@ -2042,9 +2134,15 @@ int main(int argc, char **argv) {
     const bool prepare_only = command == "--prepare-only";
     const bool install_only = command == "--install-only";
     const bool shifts_only = command == "--dm-shifts";
-    check(argc == 1 || prepare_only || install_only || shifts_only,
+    const bool prefixes_only = command == "--visa-fetch-prefix";
+    check(argc == 1 || prepare_only || install_only || shifts_only || prefixes_only,
           "Unexpected pipeline test option");
     for (const auto mode : fixture::numeric_modes) {
+      if (prefixes_only) {
+        verify_visa_fetch_prefix(
+            {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
+        continue;
+      }
       if (!shifts_only) { verify_programs(mode, prepare_only, install_only); }
       if (!prepare_only && !install_only) { verify_dm_pipeline_shifts(mode); }
     }

@@ -1593,8 +1593,15 @@ checks both parcel addresses and replays at an exact clock bound. Both
 successor instructions must be declared. Absolute and postmodified normal-word
 DM stores use the same Decode address in this stream. Installed fixtures check
 both successor widths, lane selection, the shared DAG update, missing successor
-refusal and bounded replay in both numerical modes. Mixed FADDR operands and general
-instruction alignment buffer state remain open. See Table 4-3.
+refusal and bounded replay in both numerical modes. General instruction
+alignment buffer timing remains open. See Table 4-3.
+A full-width linear prefix of a mixed VISA stream also admits FADDR register
+transfers and normal-word DM stores before a compact instruction reaches
+Fetch1. The issuing instruction and four declared successors must be
+full-width, and the contiguous prefix must contain no compact predecessor,
+including across the 24-bit PC wrap.
+Both numeric modes verify the 12-parcel Fetch1 sample and snapshot replay
+across the later compact packet. See Tables 4-2 and 4-3.
 Classic and full-width VISA Type 5a admit the qualified reads alongside a
 fixed ALU operation. Installed fixtures compare original register operands,
 transfer write priority on an aliased destination, arithmetic flags, SISD
