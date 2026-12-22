@@ -1584,6 +1584,12 @@ also admits Fetch1 in both slots and redirected Decode in the second slot.
 The installed SIMD cases check both branch outcomes, the two parcel bursts,
 lane predicates and absolute clock-bound snapshot replay. A first-slot
 DADDR read on a taken path remains guarded. See Tables 4-1 and 4-7.
+The second-slot DADDR register read and normal-word DM store also accept
+a compact fallthrough packet after a full-width prefix, delayed JUMP and
+two full-width slots when the target starts with a full-width packet.
+Installed tests distinguish the redirected Decode address from the
+sequential one and two-parcel successors and compare both lanes,
+the continuations and bounded replay.
 The linear full-width VISA cases also admit absolute and postmodified
 normal-word DM stores. Installed fixtures check both parcel samples,
 predicated SIMD lanes, the shared DAG update, bounded replay and mixed-stream

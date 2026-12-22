@@ -1986,6 +1986,126 @@ void verify_visa_mixed_pipeline(const sharc::CompileOptions &options,
   for (const auto mode : {0U, simd}) { verify_mixed_decode(core, mode); }
 }
 
+constexpr unsigned mixed_delay_fallthrough = visa_linear_entry + 9;
+constexpr unsigned mixed_delay_target = visa_linear_entry + 15;
+constexpr std::uint64_t mixed_delay_decode = read_decode | always;
+constexpr std::uint32_t mixed_delay_fallthrough_marker = 11;
+constexpr std::uint32_t mixed_delay_target_marker = 77;
+
+struct MixedDelayCase {
+  unsigned parcels;
+  std::uint64_t observer{mixed_delay_decode};
+  bool compact_slot{};
+};
+
+fixture::Program mixed_delay_program(MixedDelayCase input) {
+  const auto [parcels, observer, compact_slot] = input;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  constexpr std::uint64_t compact_immediate = 0x0f88002a0000; // R8 = 42.
+  constexpr std::uint64_t jump = 0x060004000000;              // IF EQ JUMP (DB).
+  const auto target = mixed_delay_target + parcels - (compact_slot ? 2U : 0U);
+  sharc::CodeSpan span;
+  fixture::append(span, jump | target);
+  fixture::append(span,
+                  compact_slot ? compact_nop : nop,
+                  compact_slot ? fixture::Width::short_word : fixture::Width::full_word);
+  fixture::append(span, observer);
+  const bool short_follower = parcels == 1;
+  fixture::append(span,
+                  short_follower ? compact_nop : compact_immediate,
+                  short_follower ? fixture::Width::short_word : fixture::Width::wide_word);
+  fixture::append(span, fixture::immediate(8, mixed_delay_fallthrough_marker));
+  fixture::append(span, nop);
+  fixture::append(span, fixture::immediate(8, mixed_delay_target_marker));
+  fixture::append(span, nop);
+  fixture::append(span, nop);
+  fixture::Program program(std::array{nop});
+  fixture::add_visa_code(program, visa_linear_entry, span.parcels);
+  program.code.variants.front().entries.push_back(visa_linear_entry);
+  return program;
+}
+
+struct MixedDelaySample {
+  unsigned parcels;
+  bool taken;
+  bool store;
+};
+
+void check_mixed_delay_decode(sharc::Core &core, DmWords &ram, MixedDelaySample input) {
+  const auto [parcels, taken, store] = input;
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  registers.mode1 = simd;
+  registers.pe[0].astat = taken ? zero : 0U;
+  registers.pe[1].astat = registers.pe[0].astat;
+  for (auto &lane : registers.pe) { lane.data[0][1] = initial; }
+  core.set_registers(registers);
+  ram.fill(untouched_word);
+  const auto before = core.save();
+  const auto clock = core.state().progress.base_cycles;
+  const auto target = mixed_delay_target + parcels;
+  const auto sampled = taken ? target : mixed_delay_fallthrough + parcels;
+  const auto resume = taken ? target : mixed_delay_fallthrough;
+  const auto clocks = taken ? 4U : 3U;
+  check(fixture::completed(core.run_until(clock + 2), 2, 2) &&
+            core.registers().pc == visa_linear_entry + 6 &&
+            core.registers().pe[0].data[0][1] == initial && ram[0] == untouched_word,
+        "A mixed-width JUMP did not hold the second delay slot");
+  check(fixture::completed(core.run_until(clock + clocks), 1, clocks - 2) &&
+            core.registers().pc == resume,
+        "Second-slot retirement did not reach its mixed-width continuation");
+  const auto data = store ? initial : (std::uint64_t{sampled} << raw_bits);
+  const auto word = store ? sampled : untouched_word;
+  check(core.registers().pe[0].data[0][1] == data && core.registers().pe[1].data[0][1] == data &&
+            ram[0] == word && ram[1] == word && ram[2] == untouched_word,
+        "Second-slot DADDR did not sample the redirected or compact sequential Decode address");
+  const auto after = core.state();
+  const auto written = ram;
+  core.restore(before);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run_until(clock + clocks), 3, clocks) && core.state() == after &&
+            ram == written,
+        "Bounded replay changed the mixed-width delayed DADDR sample");
+  const auto tail = taken ? 1U : 2U;
+  const auto marker = taken ? mixed_delay_target_marker : mixed_delay_fallthrough_marker;
+  check(fixture::completed(core.run(tail), tail, tail) &&
+            core.registers().pe[0].data[0][8] == (std::uint64_t{marker} << raw_bits),
+        "The mixed-width continuation did not reach its authored instruction");
+}
+
+void verify_mixed_delay_decode(const sharc::CompileOptions &options,
+                               bool prepare_only,
+                               bool install_only) {
+  for (const auto parcels : {1U, 2U}) {
+    for (const auto observer : {mixed_delay_decode, absolute_decode}) {
+      auto program = mixed_delay_program({.parcels = parcels, .observer = observer});
+      program.code.variants.front().layout.regions.push_back(
+          fixture::normal_region(dm_base, dm_cells, dm_id));
+      if (prepare_only) {
+        static_cast<void>(sharc::Core::lower(program.code, options));
+        continue;
+      }
+      const auto image = sharc::Core::compile(program.code, options);
+      DmWords ram{};
+      sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      if (install_only) { continue; }
+      for (const bool taken : {false, true}) {
+        check_mixed_delay_decode(
+            core, ram, {.parcels = parcels, .taken = taken, .store = observer == absolute_decode});
+      }
+    }
+  }
+  const auto fetch = mixed_delay_program({.parcels = 1, .observer = read_fetch});
+  const auto fetch_fault = fixture::refusal(fetch.code, "Accepted mixed-width delayed FADDR");
+  check(fetch_fault.address == visa_linear_entry + 6 && fetch_fault.instruction == read_fetch,
+        "Mixed-width delayed FADDR refusal lost the observer");
+  const auto short_slot = mixed_delay_program({.parcels = 1, .compact_slot = true});
+  const auto slot_fault = fixture::refusal(short_slot.code, "Accepted a compact first delay slot");
+  check(slot_fault.address == visa_linear_entry + 4 && slot_fault.instruction == mixed_delay_decode,
+        "Compact delay-slot refusal lost the observer");
+}
+
 fixture::Program visa_fetch_prefix_program(bool compact_precedes,
                                            bool store,
                                            std::uint32_t entry = visa_linear_entry) {
@@ -2162,6 +2282,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_delayed_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_dm_pipeline(options, prepare_only, install_only);
   verify_visa_mixed_pipeline(options, prepare_only, install_only);
+  verify_mixed_delay_decode(options, prepare_only, install_only);
   verify_visa_fetch_prefix(options, prepare_only, install_only);
   verify_visa_pipeline_compute(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
@@ -2212,9 +2333,16 @@ int main(int argc, char **argv) {
     const bool shifts_only = command == "--dm-shifts";
     const bool prefixes_only = command == "--visa-fetch-prefix";
     const bool pm_only = command == "--uncached-pm";
-    check(argc == 1 || prepare_only || install_only || shifts_only || prefixes_only || pm_only,
+    const bool delayed_decode_only = command == "--visa-delayed-decode";
+    check(argc == 1 || prepare_only || install_only || shifts_only || prefixes_only || pm_only ||
+              delayed_decode_only,
           "Unexpected pipeline test option");
     for (const auto mode : fixture::numeric_modes) {
+      if (delayed_decode_only) {
+        verify_mixed_delay_decode(
+            {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
+        continue;
+      }
       if (prefixes_only) {
         verify_visa_fetch_prefix(
             {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
