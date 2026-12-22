@@ -2378,6 +2378,7 @@ struct IndexedPmCase {
   unsigned sample_offset;
   unsigned predicates;
   bool reversed{};
+  bool preindexed{};
   bool external{};
 };
 
@@ -2390,14 +2391,16 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, IndexedPmCase in
   constexpr std::uint32_t stride = 2;
   const auto ordinary = input.external ? external_address : dm_base;
   const auto reversed = input.external ? dm_base : reversed_internal;
-  const auto address = input.reversed ? reversed : ordinary;
+  const auto postmodified = input.reversed ? reversed : ordinary;
+  const auto address = input.preindexed ? dm_base + stride : postmodified;
+  const auto delta = input.preindexed ? ordinary - address : stride;
   core.reset(indexed_pm_entry);
   auto initial = core.registers();
   initial.emuclk = indexed_pm_clock;
   initial.mode1 = simd | (input.reversed ? reverse_pm_index : 0U);
   initial.mode2 = cadis;
   initial.dag[0][index].index = address;
-  initial.dag[0][modifier].modifier = stride;
+  initial.dag[0][modifier].modifier = delta;
   for (unsigned lane = 0; lane < 2; ++lane) {
     initial.pe[lane].astat = (input.predicates & (1U << lane)) != 0 ? zero : 0U;
   }
@@ -2413,19 +2416,19 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, IndexedPmCase in
               effect.fault.address == indexed_pm_entry + 1 &&
               effect.progress == sharc::Progress{} && core.registers() == pending.registers &&
               core.state().progress == pending.progress && ram[0] == untouched_word,
-          "An external postmodified PM store changed state before refusal");
+          "An external indexed PM store changed state before refusal");
     return;
   }
-  const auto advanced = input.predicates == 0 ? address : address + stride;
+  const auto advanced = input.preindexed || input.predicates == 0 ? address : address + stride;
   const auto sample = indexed_pm_entry + input.sample_offset;
   check(fixture::completed(effect, 1, 2) && core.registers().dag[0][index].index == advanced &&
             ram[0] == ((input.predicates & 1U) != 0 ? sample : untouched_word) &&
             ram[1] == ((input.predicates & 2U) != 0 ? sample : untouched_word) &&
             ram[2] == untouched_word && core.instruction_cache().known_empty,
-        "The PM fetch conflict changed lane selection, the sample or the shared modifier");
+        "The PM fetch conflict changed lane selection, the sample or the final index");
   check(fixture::completed(core.run(1), 1, 1) &&
             core.registers().pe[0].data[0][1] == ((indexed_pm_clock + 3) << raw_bits),
-        "A postmodified PM store lost the fetch stall before the following execute cycle");
+        "An indexed PM store lost the fetch stall before the following execute cycle");
   const auto finished = core.state();
   const auto written = ram;
   core.restore(beginning);
@@ -2443,20 +2446,24 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
   constexpr std::uint64_t postmod_fetch = 0x52c1b0000000;  // IF EQ PM(I9,M11) = FADDR.
   constexpr std::uint64_t postmod_decode = 0x52c1b0800000; // IF EQ PM(I9,M11) = DADDR.
   constexpr auto dag_index_low = std::uint64_t{1} << 41;
+  constexpr auto postmodify = std::uint64_t{1} << 44;
 
   struct StoreForm {
     std::uint64_t word;
     unsigned offset;
     bool reversed{};
+    bool preindexed{};
   };
 
   constexpr std::array stores{
       StoreForm{.word = postmod_fetch, .offset = 4U},
       StoreForm{.word = postmod_decode, .offset = 2U},
-      StoreForm{.word = postmod_fetch & ~dag_index_low, .offset = 4U, .reversed = true}};
+      StoreForm{.word = postmod_fetch & ~dag_index_low, .offset = 4U, .reversed = true},
+      StoreForm{.word = postmod_fetch & ~postmodify, .offset = 4U, .preindexed = true},
+      StoreForm{.word = postmod_decode & ~postmodify, .offset = 2U, .preindexed = true}};
   auto indexed_options = options;
   indexed_options.mode1_contexts = std::vector{simd, simd | reverse_pm_index};
-  for (const auto &[store, offset, reversed] : stores) {
+  for (const auto &[store, offset, reversed, preindexed] : stores) {
     fixture::Program program(std::array{read_before, store, read_after, nop, nop, nop},
                              indexed_pm_entry);
     auto region = fixture::normal_region(dm_base, dm_cells, dm_id);
@@ -2472,13 +2479,20 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
     static_cast<void>(core.install(image, fixture::Program::variant_id));
     if (install_only) { continue; }
     for (unsigned predicates = 0; predicates < 4; ++predicates) {
-      check_uncached_indexed_pm(
-          core, ram, {.sample_offset = offset, .predicates = predicates, .reversed = reversed});
+      check_uncached_indexed_pm(core,
+                                ram,
+                                {.sample_offset = offset,
+                                 .predicates = predicates,
+                                 .reversed = reversed,
+                                 .preindexed = preindexed});
     }
-    check_uncached_indexed_pm(
-        core,
-        ram,
-        {.sample_offset = offset, .predicates = 1, .reversed = reversed, .external = true});
+    check_uncached_indexed_pm(core,
+                              ram,
+                              {.sample_offset = offset,
+                               .predicates = 1,
+                               .reversed = reversed,
+                               .preindexed = preindexed,
+                               .external = true});
   }
 }
 

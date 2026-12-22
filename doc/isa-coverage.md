@@ -1736,6 +1736,11 @@ Installed cases check all SIMD predicate pairs, both sampled addresses,
 the shared DAG update, EMUCLK and exact replay. BR8 qualifies the effective
 PM address and preserves the raw index update. External effective
 addresses refuse before changing architectural state.
+Pre-indexed Type 3a stores use the same address-stage conflict with a
+signed register displacement and no index writeback. Fixtures check both
+sampled addresses, separate SIMD predicates and precise refusal when the
+effective address leaves internal PM. See Programming Reference 2.4,
+Figure 6-5 and page 4-103.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

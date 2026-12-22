@@ -1376,7 +1376,7 @@ bool uncached_pipeline_store(const Instruction &op) {
                         move.address_operand >= internal_pipeline_first &&
                         move.address_operand < internal_pipeline_end;
   const bool indexed =
-      move.addressing == MemoryAddressing::postmodified && op.compute.kind == ComputeKind::none;
+      move.addressing != MemoryAddressing::absolute && op.compute.kind == ComputeKind::none;
   return move.space == MemorySpace::program && move.write && !move.force_long &&
          pipeline_address_register(move.reg) && op.address >= internal_pipeline_first &&
          op.address + loop_fetch_distance < internal_pipeline_end && (absolute || indexed);
@@ -7580,13 +7580,19 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
                                         builder_.getInt32(cache_disable));
     auto *qualified = builder_.CreateAnd(builder_.CreateIsNotNull(disabled),
                                          builder_.CreateIsNull(pipeline_stall(values, op)));
-    if (move.addressing == MemoryAddressing::postmodified) {
+    if (move.addressing != MemoryAddressing::absolute) {
+      const auto internal = [&](llvm::Value *address) {
+        auto *offset = builder_.CreateSub(address, builder_.getInt32(internal_pipeline_first));
+        return builder_.CreateICmpULT(
+            offset, builder_.getInt32(internal_pipeline_end - internal_pipeline_first));
+      };
+      auto *index = values[index_value + move.index];
       auto *address =
-          effective_address(move, values[index_value + move.index], builder_.getInt32(0));
-      auto *offset = builder_.CreateSub(address, builder_.getInt32(internal_pipeline_first));
-      auto *internal = builder_.CreateICmpULT(
-          offset, builder_.getInt32(internal_pipeline_end - internal_pipeline_first));
-      qualified = builder_.CreateAnd(qualified, internal);
+          effective_address(move, index, values[modifier_value + move.modifier.value()]);
+      qualified = builder_.CreateAnd(qualified, internal(address));
+      if (move.addressing == MemoryAddressing::indexed_offset) {
+        qualified = builder_.CreateAnd(qualified, internal(index));
+      }
     }
     auto *linear = builder_.CreateAnd(qualified, builder_.CreateIsNull(pending));
     // The PM address stage arbitrates the fetch even for an untaken predicate.
