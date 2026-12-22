@@ -1678,6 +1678,12 @@ A two-parcel Type 3b normal-word DM store also admits DADDR in the qualified
 linear stream. Installed cases check separate SIMD lane predicates, both
 addressing forms, the Decode sample after the compact successor, and exact
 clock and snapshot replay. Mixed Fetch1, PM and forced-long forms remain open.
+Classic Type 14a absolute normal-word internal PM stores admit FADDR and
+DADDR with effective MODE2.CADIS in the linear, hazard-free sequencer.
+The missed fetch samples one word earlier and extends the following
+execute interval by one CCLK. SISD and SIMD fixtures check both addresses,
+EMUCLK, exact replay, empty cache and refusal with cache enabled in both
+numerical modes. See the independent cache-conflict observations below.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

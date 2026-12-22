@@ -1340,7 +1340,21 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   validate_condition(instruction, identity);
 }
 
+bool uncached_pipeline_store(const Instruction &op) {
+  if (op.instruction_set != InstructionSet::isa || op.type != absolute_memory_type) {
+    return false;
+  }
+  const auto move = memory_move(op);
+  constexpr std::uint32_t first_internal = 0x80000;
+  constexpr std::uint32_t end_internal = 0x100000;
+  return move.space == MemorySpace::program && move.write && !move.force_long &&
+         pipeline_address_register(move.reg) && op.address >= first_internal &&
+         op.address + loop_fetch_distance < end_internal &&
+         move.address_operand >= first_internal && move.address_operand < end_internal;
+}
+
 bool pipeline_address_store(const Instruction &instruction, const MemoryMove &move) {
+  if (uncached_pipeline_store(instruction)) { return true; }
   const bool width = instruction.bits == full_instruction_bits ||
                      (instruction.bits == wide_instruction_bits && move.reg == daddr_register &&
                       instruction.type == register_offset_memory_type);
@@ -3632,7 +3646,9 @@ std::uint32_t Lowering::linear_pipeline_address(const Instruction &op, unsigned 
     }
   }
   const auto distance = reg == faddr_register ? loop_fetch_distance : loop_decode_distance;
-  return (op.address + distance * fetch_address_units(op.instruction_set)) & maximum_pc;
+  // An uncached internal PM data access postpones the conflicting fetch.
+  const auto advance = distance - unsigned{uncached_pipeline_store(op)};
+  return (op.address + advance * fetch_address_units(op.instruction_set)) & maximum_pc;
 }
 
 llvm::Value *Lowering::read_register(const Values &values, const Instruction &op, unsigned reg) {
@@ -5112,6 +5128,10 @@ void Lowering::data_transfer(Values &values,
     values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
   }
   if (program) { observe_program_cache_access(); }
+  if (uncached_pipeline_store(op)) {
+    values[extra_cycles_value] =
+        builder_.CreateAdd(values[extra_cycles_value], builder_.getInt64(1));
+  }
 }
 
 void Lowering::memory_instruction(Values &values,
@@ -7450,6 +7470,14 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
     selected = builder_.CreateOrReduce(condition(values, op));
   }
   auto *allowed = builder_.CreateNot(builder_.CreateAnd(occupied, selected));
+  if (uncached_pipeline_store(op)) {
+    auto *disabled = builder_.CreateAnd(load(32, cache_allocation_controls_slot),
+                                        builder_.getInt32(cache_disable));
+    auto *qualified = builder_.CreateAnd(builder_.CreateIsNotNull(disabled),
+                                         builder_.CreateIsNull(pipeline_stall(values, op)));
+    auto *linear = builder_.CreateAnd(qualified, builder_.CreateIsNull(pending));
+    allowed = builder_.CreateAnd(allowed, linear);
+  }
   instruction_guard(values, op, allowed, partial, NativeExit::unsupported_pipeline_address);
 }
 
