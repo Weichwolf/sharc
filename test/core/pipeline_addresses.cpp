@@ -2272,10 +2272,64 @@ void verify_uncached_pm_stores(const sharc::CompileOptions &options,
   }
 }
 
+struct VisaIabStart {
+  std::uint32_t address;
+  std::uint32_t mode;
+};
+
+void check_linear_visa_iab(sharc::Core &core, VisaIabStart start) {
+  const auto [entry, mode] = start;
+  constexpr unsigned initial_instructions = 6;
+  constexpr unsigned instruction_count = 8;
+  constexpr unsigned end_offset = 14;
+  constexpr unsigned mid_fetch = 21;
+  constexpr unsigned mid_decode = 14;
+  constexpr unsigned end_fetch = 27;
+  constexpr unsigned end_decode = 20;
+  // Table 4-3 permits one three-parcel request after opening space in the
+  // five-parcel buffer. At the second observation Fetch1 holds its last address.
+  constexpr std::array fetch_offsets{15U, 18U, 24U};
+  core.reset(entry, sharc::InstructionSet::visa);
+  auto registers = core.registers();
+  // Restart resets the pipeline and control state while retaining the data banks.
+  const auto retained_y = registers.pe[1].data[0];
+  registers.mode1 = mode;
+  core.set_registers(registers);
+  const auto beginning = core.save();
+  const auto deadline = core.state().progress.base_cycles + instruction_count;
+  check(fixture::completed(
+            core.run(initial_instructions), initial_instructions, initial_instructions),
+        "Mixed VISA did not reach the held Fetch1 sample");
+  check(core.registers().faddr == entry + mid_fetch && core.registers().daddr == entry + mid_decode,
+        "Paused VISA state missed the projected Fetch1 or Decode address");
+  const auto midpoint = core.save();
+  constexpr auto remainder = instruction_count - initial_instructions;
+  check(fixture::completed(core.run(remainder), remainder, remainder),
+        "Mixed VISA did not resume to the full-width Fetch1 sample");
+  const auto final = core.state();
+  check(final.registers.faddr == entry + end_fetch && final.registers.daddr == entry + end_decode,
+        "The resumed VISA state lost its original fetch phase");
+  for (unsigned reg = 0; reg < fetch_offsets.size(); ++reg) {
+    const auto expected = std::uint64_t{entry + fetch_offsets[reg]} << raw_bits;
+    check(final.registers.pe[0].data[0][reg] == expected &&
+              final.registers.pe[1].data[0][reg] == (mode == simd ? expected : retained_y[reg]),
+          "Mixed VISA reported the wrong Fetch1 address or SIMD lane");
+  }
+  core.restore(midpoint);
+  check(fixture::completed(core.run(remainder), remainder, remainder) && core.state() == final,
+        "The paused VISA snapshot lost its original fetch phase");
+  core.restore(beginning);
+  check(final.registers.pc == entry + end_offset &&
+            fixture::completed(core.run_until(deadline), instruction_count, instruction_count) &&
+            core.state() == final,
+        "An absolute cycle bound changed the mixed VISA Fetch1 projection");
+}
+
 void verify_linear_visa_iab(const sharc::CompileOptions &options,
                             bool prepare_only,
                             bool install_only) {
-  constexpr std::uint32_t entry = 0x124400;
+  constexpr std::uint32_t first_entry = 0x124400;
+  constexpr std::uint32_t second_entry = 0x134400;
   constexpr unsigned register_shift = 23;
   constexpr std::uint64_t short_nop = 0x000100000000;
   constexpr std::uint64_t packed_marker = std::uint64_t{0x3f} << 16;
@@ -2294,8 +2348,8 @@ void verify_linear_visa_iab(const sharc::CompileOptions &options,
   fixture::Program program(std::array{nop});
   auto &variant = program.code.variants.front();
   variant.spans.clear();
-  variant.entries = {entry};
-  fixture::add_visa_code(program, entry, span.parcels);
+  variant.entries = {first_entry, second_entry};
+  for (const auto entry : variant.entries) { fixture::add_visa_code(program, entry, span.parcels); }
   if (prepare_only) {
     static_cast<void>(sharc::Core::lower(program.code, options));
     return;
@@ -2304,55 +2358,15 @@ void verify_linear_visa_iab(const sharc::CompileOptions &options,
   sharc::Core core(program.memory(), options.mode);
   static_cast<void>(core.install(image, fixture::Program::variant_id));
   if (install_only) { return; }
-  constexpr unsigned first_observation = 3;
-  constexpr unsigned initial_instructions = 6;
-  constexpr unsigned instruction_count = 8;
-  constexpr unsigned end_offset = 14;
-  constexpr unsigned mid_fetch = 21;
-  constexpr unsigned mid_decode = 14;
-  constexpr unsigned end_fetch = 27;
-  constexpr unsigned end_decode = 20;
-  // Table 4-3 permits one three-parcel request after opening space in the
-  // five-parcel buffer. At the second observation Fetch1 holds its last address.
-  constexpr std::array fetch_offsets{15U, 18U, 24U};
-  for (const auto mode : {0U, simd}) {
-    core.reset(entry, sharc::InstructionSet::visa);
-    auto registers = core.registers();
-    registers.mode1 = mode;
-    core.set_registers(registers);
-    const auto beginning = core.save();
-    const auto deadline = core.state().progress.base_cycles + instruction_count;
-    check(fixture::completed(
-              core.run(initial_instructions), initial_instructions, initial_instructions),
-          "Mixed VISA did not reach the held Fetch1 sample");
-    check(core.registers().faddr == entry + mid_fetch &&
-              core.registers().daddr == entry + mid_decode,
-          "Paused VISA state missed the projected Fetch1 or Decode address");
-    const auto midpoint = core.save();
-    constexpr auto remainder = instruction_count - initial_instructions;
-    check(fixture::completed(core.run(remainder), remainder, remainder),
-          "Mixed VISA did not resume to the full-width Fetch1 sample");
-    const auto final = core.state();
-    check(final.registers.faddr == entry + end_fetch && final.registers.daddr == entry + end_decode,
-          "The resumed VISA state lost its original fetch phase");
-    for (unsigned reg = 0; reg < fetch_offsets.size(); ++reg) {
-      const auto expected = std::uint64_t{entry + fetch_offsets[reg]} << raw_bits;
-      check(final.registers.pe[0].data[0][reg] == expected &&
-                final.registers.pe[1].data[0][reg] == (mode == simd ? expected : 0),
-            "Mixed VISA reported the wrong Fetch1 address or SIMD lane");
+  for (const auto entry : variant.entries) {
+    for (const auto mode : {0U, simd}) {
+      check_linear_visa_iab(core, {.address = entry, .mode = mode});
     }
-    core.restore(midpoint);
-    check(fixture::completed(core.run(remainder), remainder, remainder) && core.state() == final,
-          "The paused VISA snapshot lost its original fetch phase");
-    core.restore(beginning);
-    check(final.registers.pc == entry + end_offset &&
-              fixture::completed(core.run_until(deadline), instruction_count, instruction_count) &&
-              core.state() == final,
-          "An absolute cycle bound changed the mixed VISA Fetch1 projection");
   }
-  variant.entries.push_back(entry + first_observation);
-  const auto fault = fixture::refusal(program.code, "Mixed Fetch1 accepted a second entry");
-  check(fault.address == entry + first_observation && fault.instruction == fetch_r0,
+  constexpr unsigned first_observation = 3;
+  variant.entries.push_back(first_entry + first_observation);
+  const auto fault = fixture::refusal(program.code, "Mixed Fetch1 accepted an overlapping entry");
+  check(fault.address == first_entry + first_observation && fault.instruction == fetch_r0,
         "Refusing an ambiguous Fetch1 entry lost the issuing instruction");
 }
 
