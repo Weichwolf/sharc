@@ -168,6 +168,7 @@ constexpr std::uint64_t pop_loop_word = 0x174000000000;
 constexpr std::uint64_t pop_pc_word = 0x170400000000;
 constexpr std::uint64_t push_pc_word = 0x170800000000;
 constexpr auto pop_pc_status_word = pop_pc_word | pop_status_word;
+constexpr auto push_pc_status_word = push_pc_word | push_status_word;
 constexpr unsigned direct_branch_type = 8;
 constexpr unsigned computed_branch_type = 9;
 constexpr unsigned return_branch_type = 11;
@@ -641,7 +642,8 @@ std::uint64_t ordinary_stack_word(const Instruction &op) {
 bool status_stack_operation(const Instruction &op) {
   const auto word = ordinary_stack_word(op);
   return op.type == stack_cache_type &&
-         (word == push_status_word || word == pop_status_word || word == pop_pc_status_word);
+         (word == push_status_word || word == pop_status_word || word == pop_pc_status_word ||
+          op.word == push_pc_status_word);
 }
 
 bool pops_pc(const Instruction &op) {
@@ -650,7 +652,7 @@ bool pops_pc(const Instruction &op) {
 }
 
 bool pushes_pc(const Instruction &op) {
-  return op.type == stack_cache_type && op.word == push_pc_word;
+  return op.type == stack_cache_type && (op.word == push_pc_word || op.word == push_pc_status_word);
 }
 
 bool pops_status(const Instruction &op) {
@@ -935,7 +937,12 @@ std::uint32_t mode_write_successor_mask(const Instruction &op) {
   const auto move = register_move(op);
   const bool status_move = !move.swap && user_status(move.destination) &&
                            (user_status(move.source) || move.source == mode1_ureg);
-  return status_move ? compatible_without_simd : 0;
+  if (status_move) { return compatible_without_simd; }
+  // A PCSTK read performs no ALU operation. Its destination can still
+  // depend on the register-bank and SIMD controls.
+  const bool pc_stack_read =
+      !move.swap && move.source == pcstk_register && data_register(move.destination);
+  return pc_stack_read ? saturation_mode : 0;
 }
 
 std::uint32_t next_pc(const Instruction &op, unsigned words = 1) {
@@ -2825,7 +2832,7 @@ private:
   void apply_pc_stack_stall(Values &values, llvm::Value *stall);
   void guard_pc_stack_write(const Values &values, const Instruction &op, bool partial);
   llvm::Value *guard_explicit_pc_pop(const Values &values, const Instruction &op, bool partial);
-  void push_explicit_pc(Values &values, const Instruction &op, bool partial);
+  void guard_explicit_pc_push(const Values &values, const Instruction &op, bool partial);
   void guard_pc_stack_pointer_write(const Values &values,
                                     const Instruction &op,
                                     llvm::Value *enabled,
@@ -6011,7 +6018,7 @@ Lowering::guard_explicit_pc_pop(const Values &values, const Instruction &op, boo
   return depth;
 }
 
-void Lowering::push_explicit_pc(Values &values, const Instruction &op, bool partial) {
+void Lowering::guard_explicit_pc_push(const Values &values, const Instruction &op, bool partial) {
   // CCES ADSP-21489 exposes the next instruction address in a linear push.
   // Overflow interrupt timing and delayed-branch arbitration have separate rules.
   constexpr unsigned before_overflow_request = Registers::pc_stack_capacity - 2;
@@ -6039,7 +6046,6 @@ void Lowering::push_explicit_pc(Values &values, const Instruction &op, bool part
     valid = builder_.CreateAnd(valid, builder_.CreateIsNull(pending_pc_stack(values)));
   }
   instruction_guard(values, op, valid, partial, NativeExit::unsupported_pc_push);
-  push_pc(values, builder_.getInt32(next_pc(op)));
 }
 
 void Lowering::guard_loop_counter_write(const Values &values, const Instruction &op, bool partial) {
@@ -7706,7 +7712,9 @@ void Lowering::stack_control_instruction(Values &values,
                                          bool partial,
                                          llvm::Value *stall) {
   if (pushes_pc(op)) {
-    push_explicit_pc(values, op, partial);
+    guard_explicit_pc_push(values, op, partial);
+    if (status_stack_operation(op)) { status_stack_instruction(values, op, partial, stall); }
+    push_pc(values, builder_.getInt32(next_pc(op)));
     return;
   }
   auto *loop =
