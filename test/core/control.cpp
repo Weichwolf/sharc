@@ -1634,6 +1634,7 @@ void mode2_alignment_controls() {
   constexpr unsigned classic_stride = 2;
   constexpr unsigned visa_stride = 6;
   constexpr std::uint64_t odd_load = 0x108000000000 | (first_word + 1);
+  constexpr std::uint64_t load_mode2 = 0x107400000000;
   constexpr std::array changes{
       Mode2AlignmentCase{.instruction = 0x140400000000 | mode2_alignment_monitor,
                          .enabled_before = false,
@@ -1650,6 +1651,11 @@ void mode2_alignment_controls() {
       Mode2AlignmentCase{.instruction = 0x703f3a000000,
                          .enabled_before = true,
                          .enabled_after = false}, // MODE2 = R2.
+      Mode2AlignmentCase{.instruction = load_mode2 | (first_word + 3),
+                         .enabled_before = false,
+                         .enabled_after = true},
+      Mode2AlignmentCase{
+          .instruction = load_mode2 | first_word, .enabled_before = true, .enabled_after = false},
   };
   std::array<std::uint64_t, (changes.size() * classic_stride) + 1> operations{};
   for (std::size_t index = 0; index < changes.size(); ++index) {
@@ -1662,12 +1668,13 @@ void mode2_alignment_controls() {
   for (const auto word : operations) { fixture::append(parcels, word); }
   fixture::add_visa_code(program, visa, parcels.parcels);
   auto &variant = program.code.variants.front();
-  variant.layout.regions.push_back(fixture::normal_region(first_word, 3, storage));
+  std::array words{
+      std::uint32_t{}, alignment_first_value, alignment_second_value, mode2_alignment_monitor};
+  variant.layout.regions.push_back(fixture::normal_region(first_word, words.size(), storage));
   for (unsigned index = 0; index < changes.size(); ++index) {
     if (index != 0) { variant.entries.push_back(fixture::code_address + (index * classic_stride)); }
     variant.entries.push_back(visa + (index * visa_stride));
   }
-  std::array words{std::uint32_t{}, alignment_first_value, alignment_second_value};
   constexpr std::array entries{
       std::pair{sharc::InstructionSet::isa, fixture::code_address},
       std::pair{sharc::InstructionSet::visa, visa},
