@@ -7800,7 +7800,9 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
                                                             llvm::Value *depth) {
   const ActiveLoopPop refused{.single = builder_.getFalse(), .nested = builder_.getFalse()};
   const bool together = op.word == pop_loop_and_pc_word;
-  if (op.instruction_set != InstructionSet::isa || (!together && op.word != pop_loop_word)) {
+  const bool visa = op.instruction_set == InstructionSet::visa;
+  if (visa ? !together || op.bits != full_instruction_bits
+           : !together && op.word != pop_loop_word) {
     return refused;
   }
   if (!together) {
@@ -7814,9 +7816,24 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
   for (const auto &shape : loop_shapes_ | std::views::values) {
     const auto offset = (op.address - shape.start) & maximum_pc;
     const auto fetch = (shape.fetch_pc() - shape.start) & maximum_pc;
-    if (!shape.counted() || shape.short_body() || shape.deferred || shape.fetch_sample ||
+    if (!shape.counted() || shape.short_body() || shape.deferred || (!visa && shape.fetch_sample) ||
+        shape.address_units != fetch_address_units(op.instruction_set) ||
         !shape.contains(op.address) || offset >= fetch) {
       continue;
+    }
+    if (visa) {
+      const auto start = addresses_.find(shape.start);
+      const auto end = addresses_.find(shape.end);
+      if (start == addresses_.end() || end == addresses_.end() || end->second < start->second ||
+          end->second - start->second + 1 != shape.length) {
+        continue;
+      }
+      const auto body = std::span(instructions_).subspan(start->second, shape.length);
+      if (!std::ranges::all_of(body, [](const Instruction &packet) {
+            return packet.bits == full_instruction_bits;
+          })) {
+        continue;
+      }
     }
     auto *active = active_loop(values, shape).matches;
     single = builder_.CreateOr(single, active);

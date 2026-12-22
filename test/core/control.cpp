@@ -8888,8 +8888,13 @@ void active_loop_stack_pop(sharc::ExecutionMode mode, bool near_fetch) {
         "The popped loop redirected execution or rewrote the stored cells at its former endpoint");
 }
 
-void paired_active_loop_stack_pop(sharc::ExecutionMode mode, bool at_fetch) {
-  constexpr auto base = fixture::code_address;
+void paired_active_loop_stack_pop(sharc::ExecutionMode mode,
+                                  sharc::InstructionSet instruction_set,
+                                  bool at_fetch) {
+  const bool visa = instruction_set == sharc::InstructionSet::visa;
+  constexpr std::uint32_t visa_entry = 0x120600;
+  const auto base = visa ? visa_entry : fixture::code_address;
+  const unsigned width = visa ? 3U : 1U;
   constexpr unsigned end_offset = 16;
   constexpr unsigned early_offset = 2;
   constexpr unsigned fetch_offset = 12;
@@ -8899,30 +8904,36 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode, bool at_fetch) {
   constexpr std::uint32_t marker = 0x456;
   const auto slot = at_fetch ? fetch_offset : early_offset;
   std::array<std::uint64_t, end_offset + 3> words{};
-  words[0] = counted_do_three | end_offset;
+  words[0] = counted_do_three | (std::uint64_t{end_offset} * width);
   words[slot] = pop_loop_and_pc;
   words[end_offset + 1] = fixture::immediate(2, marker);
-  fixture::Program program(words);
+  auto program = visa ? fixture::Program(std::array{std::uint64_t{0}}) : fixture::Program(words);
+  if (visa) {
+    sharc::CodeSpan span;
+    for (const auto word : words) { fixture::append(span, word); }
+    add_visa_code(program, base, span.parcels);
+    program.code.variants.front().entries.push_back(base);
+  }
   const auto image = fixture::compile(program.code, mode);
   sharc::Core core(program.memory(), mode);
-  core.reset(base);
+  core.reset(base, instruction_set);
   static_cast<void>(core.install(image, fixture::Program::variant_id));
   check(fixture::completed(core.run(slot), slot, slot) &&
             core.registers().loop_address_depth == 1 && core.registers().loop_counter_depth == 1 &&
-            core.registers().pc_stack_pointer == 1 && core.registers().pc_stack[0] == base + 1,
+            core.registers().pc_stack_pointer == 1 && core.registers().pc_stack[0] == base + width,
         "The long counted loop did not own its frame at the paired pop");
   const auto saved = core.save();
   const auto before = core.state();
   const auto result = core.run(1);
   if (at_fetch) {
-    check(result.has_fault && result.fault.address == base + slot &&
+    check(result.has_fault && result.fault.address == base + (slot * width) &&
               result.fault.instruction == pop_loop_and_pc && result.progress == sharc::Progress{} &&
               core.registers() == before.registers && core.state().progress == before.progress,
           "The paired pop at Fetch1 moved one of the active frame pointers");
     return;
   }
   const auto &after = core.registers();
-  check(fixture::completed(result, 1, 1) && after.pc == base + slot + 1 &&
+  check(fixture::completed(result, 1, 1) && after.pc == base + ((slot + 1) * width) &&
             after.loop_address_depth == 0 && after.loop_counter_depth == 0 &&
             after.pc_stack_pointer == 0 && (after.pe[0].stky & both_empty) == both_empty &&
             after.loop_address_stack == before.registers.loop_address_stack &&
@@ -8931,7 +8942,7 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode, bool at_fetch) {
         "The paired pop did not retire both pointers together or changed their saved cells");
   constexpr auto remainder = end_offset - early_offset + 1;
   check(fixture::completed(core.run(remainder), remainder, remainder) &&
-            core.registers().pc == base + end_offset + 2 &&
+            core.registers().pc == base + ((end_offset + 2) * width) &&
             core.registers().pe[0].data[0][2] == (std::uint64_t{marker} << 8),
         "The former loop still redirected the sequencer after the paired pop");
   const auto through_marker = core.state();
@@ -9028,8 +9039,10 @@ void loop_stack_forms() {
   for (const auto mode : fixture::numeric_modes) {
     active_loop_stack_pop(mode, false);
     active_loop_stack_pop(mode, true);
-    paired_active_loop_stack_pop(mode, false);
-    paired_active_loop_stack_pop(mode, true);
+    for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+      paired_active_loop_stack_pop(mode, set, false);
+      paired_active_loop_stack_pop(mode, set, true);
+    }
     nested_active_loop_stack_pop(mode);
   }
 }
