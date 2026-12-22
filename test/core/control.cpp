@@ -8802,12 +8802,93 @@ void active_loop_stack_pop(sharc::ExecutionMode mode, bool near_fetch) {
         "The popped loop redirected execution or rewrote the stored cells at its former endpoint");
 }
 
+void nested_active_loop_stack_pop(sharc::ExecutionMode mode) {
+  constexpr auto base = fixture::code_address;
+  constexpr unsigned outer_end = 28;
+  constexpr unsigned inner_end = 14;
+  constexpr unsigned inner_setup = 1;
+  constexpr unsigned pop_inner = 3;
+  constexpr unsigned pop_outer = 5;
+  constexpr unsigned pop_count = 4;
+  constexpr unsigned data_shift = 8;
+  constexpr std::uint64_t counted_do_two = 0x0c0002000000;
+  constexpr std::uint64_t counted_do_three = 0x0c0003000000;
+  constexpr std::uint64_t pop_pc = 0x170400000000;
+  constexpr std::uint32_t long_counted = 0xef000000;
+  constexpr std::uint32_t loop_empty = 1U << 26;
+  constexpr std::uint32_t pc_empty = 1U << 22;
+  constexpr unsigned marker = 0x123U;
+  std::array<std::uint64_t, outer_end + 3> words{};
+  words[0] = counted_do_two | outer_end;
+  words[inner_setup] = counted_do_three | (inner_end - inner_setup);
+  words[pop_inner] = explicit_loop_pop;
+  words[pop_inner + 1] = pop_pc;
+  words[pop_outer] = explicit_loop_pop;
+  words[pop_outer + 1] = pop_pc;
+  words[outer_end + 1] = fixture::immediate(0, marker);
+  fixture::Program program(words);
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  core.reset(base);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  check(fixture::completed(core.run(pop_inner), pop_inner, pop_inner),
+        "The two long counted DO instructions did not reach the first POP LOOP");
+  const auto pending = core.save();
+  const auto initial = core.registers();
+  check(initial.loop_address_depth == 2 && initial.loop_counter_depth == 2 &&
+            initial.pc_stack_pointer == 2 && initial.pc_stack[0] == base + 1 &&
+            initial.pc_stack[1] == base + inner_setup + 1 &&
+            initial.loop_address_stack[0] == (long_counted | (base + outer_end)) &&
+            initial.loop_address_stack[1] == (long_counted | (base + inner_end)) &&
+            initial.loop_counter_stack[0] == 2 && initial.loop_counter_stack[1] == 3,
+        "The nested DO instructions did not publish the expected two frames");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().loop_address_depth == 1 &&
+            core.registers().loop_counter_depth == 1 && core.registers().pc_stack_pointer == 2 &&
+            (core.registers().pe[0].stky & loop_empty) == 0,
+        "The inner POP LOOP did not leave the outer loop and both PC cells");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc_stack_pointer == 1 &&
+            core.registers().pc == base + pop_outer,
+        "The inner POP PCSTK did not leave the parent's PC cell on top");
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().loop_address_depth == 0 &&
+            core.registers().loop_counter_depth == 0 && core.registers().pc_stack_pointer == 0 &&
+            core.registers().loop_address_stack == initial.loop_address_stack &&
+            core.registers().loop_counter_stack == initial.loop_counter_stack &&
+            core.registers().pc_stack == initial.pc_stack &&
+            (core.registers().pe[0].stky & (loop_empty | pc_empty)) == (loop_empty | pc_empty),
+        "Popping the remaining frame changed retained cells or failed to set the empty flags");
+  const auto popped = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run_until(pop_inner + pop_count), pop_count, pop_count) &&
+            core.state() == popped,
+        "Grouped nested stack retirement changed the architectural state");
+  constexpr auto remainder = outer_end - pop_outer;
+  check(fixture::completed(core.run(remainder), remainder, remainder) &&
+            core.registers().pc == base + outer_end + 2 &&
+            core.registers().pe[0].data[0][0] == (std::uint64_t{marker} << data_shift),
+        "A popped nested frame redirected at an old loop endpoint");
+
+  core.reset(base);
+  auto with_older_pc = core.registers();
+  with_older_pc.pc_stack_pointer = 1;
+  with_older_pc.pc_stack[0] = base + outer_end + 1;
+  core.set_registers(with_older_pc);
+  check(fixture::completed(core.run(pop_inner), pop_inner, pop_inner),
+        "A pre-existing PC entry changed the two DO instructions");
+  const auto before = core.state();
+  const auto refused = core.run(1);
+  check(refused.has_fault && refused.fault.address == base + pop_inner &&
+            refused.fault.instruction == explicit_loop_pop &&
+            refused.progress == sharc::Progress{} && core.registers() == before.registers,
+        "The unqualified third PC entry let the nested loop pop change state");
+}
+
 void loop_stack_forms() {
   explicit_loop_stack_forms();
   combined_loop_stack_forms();
   for (const auto mode : fixture::numeric_modes) {
     active_loop_stack_pop(mode, false);
     active_loop_stack_pop(mode, true);
+    nested_active_loop_stack_pop(mode);
   }
 }
 

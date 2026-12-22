@@ -2562,8 +2562,16 @@ private:
   void loop_push(Values &values, const Instruction &op, bool partial);
   [[nodiscard]] llvm::Value *
   guard_explicit_loop_stack(const Values &values, const Instruction &op, bool partial);
-  llvm::Value *
+
+  struct ActiveLoopPop {
+    llvm::Value *single;
+    llvm::Value *nested;
+  };
+
+  [[nodiscard]] ActiveLoopPop
   qualified_active_loop_pop(const Values &values, const Instruction &op, llvm::Value *depth);
+  [[nodiscard]] llvm::Value *
+  nested_loop_pop(const Values &values, const LoopShape &inner, std::uint32_t pc);
   void move_loop_stack(Values &values, llvm::Value *depth, bool push);
   void stack_control_instruction(Values &values,
                                  const Instruction &op,
@@ -7649,26 +7657,55 @@ void Lowering::stack_control_instruction(Values &values,
   }
 }
 
-llvm::Value *Lowering::qualified_active_loop_pop(const Values &values,
-                                                 const Instruction &op,
-                                                 llvm::Value *depth) {
-  if (op.word != pop_loop_word || op.instruction_set != InstructionSet::isa) {
-    return builder_.getFalse();
-  }
+Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values,
+                                                            const Instruction &op,
+                                                            llvm::Value *depth) {
+  const ActiveLoopPop refused{.single = builder_.getFalse(), .nested = builder_.getFalse()};
+  if (op.word != pop_loop_word || op.instruction_set != InstructionSet::isa) { return refused; }
   const auto next = addresses_.find(next_pc(op));
   if (next == addresses_.end() || instructions_[next->second].word != pop_pc_word) {
-    return builder_.getFalse();
+    return refused;
   }
-  const auto loop = std::ranges::find_if(loop_shapes_, [&](const auto &pair) {
+  llvm::Value *single = builder_.getFalse();
+  llvm::Value *nested = builder_.getFalse();
+  for (const auto &shape : loop_shapes_ | std::views::values) {
+    const auto offset = (op.address - shape.start) & maximum_pc;
+    const auto fetch = (shape.fetch_pc() - shape.start) & maximum_pc;
+    if (!shape.counted() || shape.short_body() || shape.deferred || shape.fetch_sample ||
+        !shape.contains(op.address) || offset >= fetch) {
+      continue;
+    }
+    auto *active = active_loop(values, shape).matches;
+    single = builder_.CreateOr(single, active);
+    nested = builder_.CreateOr(
+        nested, builder_.CreateAnd(active, nested_loop_pop(values, shape, next_pc(op))));
+  }
+  return {.single = builder_.CreateAnd(builder_.CreateICmpEQ(depth, builder_.getInt32(1)), single),
+          .nested = builder_.CreateAnd(builder_.CreateICmpEQ(depth, builder_.getInt32(2)), nested)};
+}
+
+llvm::Value *
+Lowering::nested_loop_pop(const Values &values, const LoopShape &inner, std::uint32_t pc) {
+  if (inner.end < inner.start) { return builder_.getFalse(); }
+  const auto parent = std::ranges::find_if(loop_shapes_, [&](const auto &pair) {
     const auto &shape = pair.second;
+    // The separate PC pop must finish before the parent's Fetch1.
     return shape.counted() && !shape.short_body() && !shape.deferred && !shape.fetch_sample &&
-           shape.contains(op.address) &&
-           ((op.address - shape.start) & maximum_pc) <
-               ((shape.fetch_pc() - shape.start) & maximum_pc);
+           shape.start < inner.start && inner.start <= pc && pc < shape.fetch_pc() &&
+           inner.end < shape.end && shape.contains(pc);
   });
-  if (loop == loop_shapes_.end()) { return builder_.getFalse(); }
-  return builder_.CreateAnd(builder_.CreateICmpEQ(depth, builder_.getInt32(1)),
-                            active_loop(values, loop->second).matches);
+  if (parent == loop_shapes_.end()) { return builder_.getFalse(); }
+  auto *slot = builder_.getInt32(0);
+  auto *frame = builder_.CreateLoad(builder_.getInt32Ty(), loop_cell(loop_frames_slot, slot));
+  auto *address = builder_.CreateLoad(builder_.getInt32Ty(), loop_cell(loop_address_slot, slot));
+  auto *start = builder_.CreateLoad(builder_.getInt32Ty(), stack_cell(slot));
+  auto *two_pc_cells = builder_.CreateICmpEQ(values[pc_stack_depth_value], builder_.getInt32(2));
+  auto *matches = builder_.CreateICmpEQ(frame, builder_.getInt32(loop_frame_live));
+  matches = builder_.CreateAnd(matches, two_pc_cells);
+  matches = builder_.CreateAnd(
+      matches, builder_.CreateICmpEQ(address, builder_.getInt32(parent->second.address_word())));
+  return builder_.CreateAnd(matches,
+                            builder_.CreateICmpEQ(start, builder_.getInt32(parent->second.start)));
 }
 
 llvm::Value *
@@ -7680,9 +7717,9 @@ Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op,
   auto *depth = builder_.CreateZExt(address_depth, builder_.getInt32Ty());
   auto *valid_depth = push ? builder_.CreateICmpULT(depth, builder_.getInt32(loop_stack_capacity))
                            : builder_.CreateIsNotNull(depth);
-  // Only a matched long counted frame before its Fetch1 sample can lose
-  // its address and counter cells while keeping its PC cell for POP PCSTK.
-  auto *active_pop = qualified_active_loop_pop(values, op, depth);
+  // The active top frame must still precede Fetch1. The separate POP PCSTK
+  // retires its PC cell while any matched parent keeps its sequencer state.
+  const auto active_pop = qualified_active_loop_pop(values, op, depth);
   llvm::Value *quiet = builder_.getTrue();
   for (auto *pending : {load(64, delayed_target_slot),
                         load(64, loop_refill_slot),
@@ -7699,7 +7736,8 @@ Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op,
     auto *frame = builder_.CreateLoad(builder_.getInt32Ty(),
                                       loop_cell(loop_frames_slot, builder_.getInt32(index)));
     auto *clear_frame = builder_.CreateIsNull(frame);
-    if (index == 0) { clear_frame = builder_.CreateOr(clear_frame, active_pop); }
+    if (index == 0) { clear_frame = builder_.CreateOr(clear_frame, active_pop.single); }
+    if (index < 2) { clear_frame = builder_.CreateOr(clear_frame, active_pop.nested); }
     auto *clear_tail = builder_.CreateIsNull(load(64, counted_tail_slot + index));
     quiet = builder_.CreateAnd(quiet, builder_.CreateAnd(clear_frame, clear_tail));
   }
