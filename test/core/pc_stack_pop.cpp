@@ -17,6 +17,7 @@ using fixture::completed;
 constexpr std::uint64_t pop = 0x170400000000;
 constexpr std::uint64_t push = 0x170800000000;
 constexpr std::uint64_t pop_and_flush = 0x170600000000;
+constexpr std::uint64_t push_and_flush = 0x170a00000000;
 constexpr std::uint64_t pop_pc_and_status = 0x171400000000;
 constexpr std::uint64_t pop_pc_status_flush = 0x171600000000;
 constexpr std::uint64_t push_pc_and_status = 0x172800000000;
@@ -35,6 +36,7 @@ constexpr std::uint32_t sticky_mask = pc_empty | pc_full | untouched_sticky;
 constexpr std::uint8_t full = sharc::Registers::pc_stack_capacity;
 constexpr unsigned push_entry_offset = 17;
 constexpr unsigned paired_push_offset = 21;
+constexpr unsigned push_flush_offset = 25;
 constexpr sharc::InterruptRequest irq{.source = 4, .vector = 0x8c010};
 constexpr std::uint32_t enable_interrupts = 1U << 12;
 constexpr std::uint32_t saturating_alu = 1U << 13;
@@ -50,18 +52,34 @@ constexpr Entry classic{.pc = internal, .set = sharc::InstructionSet::isa, .widt
 constexpr Entry visa{.pc = external_visa, .set = sharc::InstructionSet::visa, .width = 3};
 
 fixture::Program program() {
-  constexpr std::array words{pop,        read_pcstk,
-                             pop,        nop,
-                             pm_load,    pop_and_flush,
-                             nop,        nop,
-                             pm_load,    pop_pc_and_status,
-                             read_pcstk, nop,
-                             pm_load,    pop_pc_status_flush,
-                             nop,        nop,
-                             nop,        push,
-                             read_pcstk, pop,
-                             nop,        push_pc_and_status,
-                             read_pcstk, pop_pc_and_status,
+  constexpr std::array words{pop,
+                             read_pcstk,
+                             pop,
+                             nop,
+                             pm_load,
+                             pop_and_flush,
+                             nop,
+                             nop,
+                             pm_load,
+                             pop_pc_and_status,
+                             read_pcstk,
+                             nop,
+                             pm_load,
+                             pop_pc_status_flush,
+                             nop,
+                             nop,
+                             nop,
+                             push,
+                             read_pcstk,
+                             pop,
+                             nop,
+                             push_pc_and_status,
+                             read_pcstk,
+                             pop_pc_and_status,
+                             nop,
+                             pm_load,
+                             push_and_flush,
+                             nop,
                              nop};
   fixture::Program result(words, internal);
   result.add_span(irq.vector, std::array{pop, nop});
@@ -76,12 +94,14 @@ fixture::Program program() {
                           internal + 12,
                           internal + push_entry_offset,
                           internal + paired_push_offset,
+                          internal + push_flush_offset,
                           external_visa,
                           external_visa + (4 * visa.width),
                           external_visa + (9 * visa.width),
                           external_visa + (12 * visa.width),
                           external_visa + (push_entry_offset * visa.width),
-                          external_visa + (paired_push_offset * visa.width)});
+                          external_visa + (paired_push_offset * visa.width),
+                          external_visa + (push_flush_offset * visa.width)});
   variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
                                     .first = cache_cell,
                                     .count = 1,
@@ -229,15 +249,19 @@ void exhausted_paired_push(sharc::Core &core, Entry entry, bool pc_limit) {
         "Either exhausted stack must refuse the complete push before effects");
 }
 
-void pop_flush(sharc::Core &core, Entry entry) {
-  entry.pc += 4 * entry.width;
-  const auto before = initialize(core, entry, 1);
+enum class PcStackAction : std::uint8_t { pop, push };
+
+void stack_and_flush(sharc::Core &core, Entry entry, PcStackAction action) {
+  const bool push_pc = action == PcStackAction::push;
+  entry.pc += (push_pc ? push_flush_offset : 4U) * entry.width;
+  const auto before = initialize(core, entry, push_pc ? 0 : 1);
+  auto cells = before.pc_stack;
+  if (push_pc) { cells[0] = entry.pc + (2 * entry.width); }
   check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
         "The program read did not mark cache validity unknown");
-  check(completed(core.run(1), 1, 1) && core.registers().pc_stack_pointer == 0 &&
-            core.registers().pc_stack == before.pc_stack &&
-            core.instruction_cache().invalidation_pending,
-        "POP PCSTK and FLUSH CACHE did not retire together");
+  check(completed(core.run(1), 1, 1) && core.registers().pc_stack_pointer == (push_pc ? 1 : 0) &&
+            core.registers().pc_stack == cells && core.instruction_cache().invalidation_pending,
+        "The PC stack action and FLUSH CACHE did not retire together");
   const auto pending = core.save();
   const bool internal_clock = entry.set == sharc::InstructionSet::isa;
   check(completed(core.run(1), 1, 1) && core.instruction_cache().known_empty == internal_clock,
@@ -249,6 +273,21 @@ void pop_flush(sharc::Core &core, Entry entry) {
   check(completed(core.run(2), 2, 2) && core.state() == settled &&
             core.instruction_cache().known_empty,
         "The saved combined operation lost its cache deadline");
+}
+
+void exhausted_push_flush(sharc::Core &core, Entry entry) {
+  entry.pc += push_flush_offset * entry.width;
+  static_cast<void>(initialize(core, entry, full - 2));
+  check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+        "The fixture did not establish unknown cache validity");
+  const auto before = core.registers();
+  const auto progress = core.state().progress;
+  const auto result = core.run(1);
+  check(result.has_fault && result.progress == sharc::Progress{} &&
+            result.fault.address == entry.pc + entry.width &&
+            result.fault.instruction == push_and_flush && core.registers() == before &&
+            core.state().progress == progress && !core.instruction_cache().invalidation_pending,
+        "The refused PC push must leave the cache and architectural state untouched");
 }
 
 void empty_pop(sharc::Core &core, Entry entry) {
@@ -365,7 +404,9 @@ int main(int argc, char **argv) {
         paired_stack_push(core, entry);
         exhausted_paired_push(core, entry, false);
         exhausted_paired_push(core, entry, true);
-        pop_flush(core, entry);
+        stack_and_flush(core, entry, PcStackAction::pop);
+        stack_and_flush(core, entry, PcStackAction::push);
+        exhausted_push_flush(core, entry);
         empty_pop(core, entry);
         paired_stack_pop(core, entry, false);
         paired_stack_pop(core, entry, true);
