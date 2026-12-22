@@ -7637,17 +7637,21 @@ void mode_alu_saturation_write() {
   }
 }
 
-void mode_truncation_fix_successor() {
+struct FixSuccessor {
+  std::uint64_t instruction;
+  std::array<std::uint64_t, 2> input;
+  std::array<std::uint64_t, 2> scale;
+};
+
+void mode_truncation_fix_successor(const FixSuccessor &form) {
   constexpr std::uint32_t trunc = 1U << 15;
   constexpr std::uint32_t simd = 1U << 21;
   constexpr std::uint64_t set_trunc = 0x140200000000 | trunc;
   constexpr std::uint64_t clear_trunc = 0x142200000000 | trunc;
-  constexpr std::uint64_t fix = 0x013e000c9120; // R1 = FIX F2.
-  constexpr std::uint64_t minus_one_and_quarter = 0xbfa0000000;
-  constexpr std::uint64_t one_and_three_quarters = 0x3fe0000000;
   constexpr std::array<std::uint64_t, 2> nearest{0xffffffff00, 0x200};
   constexpr std::array<std::uint64_t, 2> floor{0xfffffffe00, 0x100};
-  constexpr std::array words{set_trunc, fix, fix, clear_trunc, fix, fix};
+  const auto fix = form.instruction;
+  const std::array words{set_trunc, fix, fix, clear_trunc, fix, fix};
   constexpr std::uint32_t short_base = 0x120500;
   fixture::Program program(words);
   sharc::CodeSpan short_code;
@@ -7665,8 +7669,10 @@ void mode_truncation_fix_successor() {
       core.reset(start, visa ? sharc::InstructionSet::visa : sharc::InstructionSet::isa);
       auto registers = core.registers();
       registers.mode1 = simd;
-      registers.pe[0].data[0][2] = minus_one_and_quarter;
-      registers.pe[1].data[0][2] = one_and_three_quarters;
+      for (unsigned lane = 0; lane < form.input.size(); ++lane) {
+        registers.pe[lane].data[0][2] = form.input[lane];
+        registers.pe[lane].data[0][3] = form.scale[lane];
+      }
       fixture::install(core, image, registers);
       const auto begin = core.save();
       const auto expect_fix =
@@ -7695,6 +7701,19 @@ void mode_truncation_fix_successor() {
             "A complete grant changed MODE1/FIX retirement");
     }
   }
+}
+
+void mode_truncation_fix_successors() {
+  // Both forms present -1.25 and +1.75 to the conversion. The scaled form
+  // uses opposite exponent adjustments in the two physical lanes.
+  constexpr FixSuccessor unscaled{.instruction = 0x013e000c9120, // R1 = FIX F2.
+                                  .input = {0xbfa0000000, 0x3fe0000000},
+                                  .scale = {0, 0}};
+  constexpr FixSuccessor scaled{.instruction = 0x013e000d9123, // R1 = FIX F2 BY R3.
+                                .input = {0xbf20000000, 0x4060000000},
+                                .scale = {0x100, 0xffffffff00}};
+  mode_truncation_fix_successor(unscaled);
+  mode_truncation_fix_successor(scaled);
 }
 
 void mode_simd_successor_guard() {
@@ -9019,7 +9038,7 @@ void mode1_writes() {
   mode_data_write();
   mode_lane_and_load_writes();
   mode_alu_saturation_write();
-  mode_truncation_fix_successor();
+  mode_truncation_fix_successors();
   mode_alu_saturation_counted_loop();
   mode_alu_saturation_absolute_successor();
   mode_simd_absolute_dag_loop();
@@ -9163,7 +9182,7 @@ int main(int argc, char **argv) {
     } else if (option == "--fixed-flag-polls") {
       fixed_flag_polls();
     } else if (option == "--mode-truncation-fix") {
-      mode_truncation_fix_successor();
+      mode_truncation_fix_successors();
     } else if (option == "--counted-index-updates") {
       counted_turn_index_updates();
     } else if (option == "--counted-terminal-prefix") {
