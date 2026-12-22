@@ -1355,17 +1355,23 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
   validate_condition(instruction, identity);
 }
 
+constexpr std::uint32_t internal_pipeline_first = 0x80000;
+constexpr std::uint32_t internal_pipeline_end = 0x100000;
+
 bool uncached_pipeline_store(const Instruction &op) {
-  if (op.instruction_set != InstructionSet::isa || op.type != absolute_memory_type) {
+  if (op.instruction_set != InstructionSet::isa ||
+      (op.type != absolute_memory_type && op.type != register_offset_memory_type)) {
     return false;
   }
   const auto move = memory_move(op);
-  constexpr std::uint32_t first_internal = 0x80000;
-  constexpr std::uint32_t end_internal = 0x100000;
+  const bool absolute = move.addressing == MemoryAddressing::absolute &&
+                        move.address_operand >= internal_pipeline_first &&
+                        move.address_operand < internal_pipeline_end;
+  const bool indexed =
+      move.addressing == MemoryAddressing::postmodified && op.compute.kind == ComputeKind::none;
   return move.space == MemorySpace::program && move.write && !move.force_long &&
-         pipeline_address_register(move.reg) && op.address >= first_internal &&
-         op.address + loop_fetch_distance < end_internal &&
-         move.address_operand >= first_internal && move.address_operand < end_internal;
+         pipeline_address_register(move.reg) && op.address >= internal_pipeline_first &&
+         op.address + loop_fetch_distance < internal_pipeline_end && (absolute || indexed);
 }
 
 bool pipeline_address_store(const Instruction &instruction, const MemoryMove &move) {
@@ -7562,12 +7568,22 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
   }
   auto *allowed = builder_.CreateNot(builder_.CreateAnd(occupied, selected));
   if (uncached_pipeline_store(op)) {
+    const auto move = memory_move(op);
     auto *disabled = builder_.CreateAnd(load(32, cache_allocation_controls_slot),
                                         builder_.getInt32(cache_disable));
     auto *qualified = builder_.CreateAnd(builder_.CreateIsNotNull(disabled),
                                          builder_.CreateIsNull(pipeline_stall(values, op)));
+    if (move.addressing == MemoryAddressing::postmodified) {
+      auto *address =
+          effective_address(move, values[index_value + move.index], builder_.getInt32(0));
+      auto *offset = builder_.CreateSub(address, builder_.getInt32(internal_pipeline_first));
+      auto *internal = builder_.CreateICmpULT(
+          offset, builder_.getInt32(internal_pipeline_end - internal_pipeline_first));
+      qualified = builder_.CreateAnd(qualified, internal);
+    }
     auto *linear = builder_.CreateAnd(qualified, builder_.CreateIsNull(pending));
-    allowed = builder_.CreateAnd(allowed, linear);
+    // The PM address stage arbitrates the fetch even for an untaken predicate.
+    allowed = builder_.CreateAnd(builder_.CreateNot(occupied), linear);
   }
   instruction_guard(values, op, allowed, partial, NativeExit::unsupported_pipeline_address);
 }
