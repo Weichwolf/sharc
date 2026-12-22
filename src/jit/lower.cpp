@@ -1392,6 +1392,16 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
 constexpr std::uint32_t internal_pipeline_first = 0x80000;
 constexpr std::uint32_t internal_pipeline_end = 0x100000;
 
+bool compact_preindexed_fetch_store(const Instruction &op) {
+  if (op.instruction_set != InstructionSet::visa || op.bits != wide_instruction_bits ||
+      op.type != register_offset_memory_type) {
+    return false;
+  }
+  const auto move = memory_move(op);
+  return move.reg == faddr_register && move.space == MemorySpace::data && move.write &&
+         !move.force_long && move.addressing == MemoryAddressing::indexed_offset;
+}
+
 bool uncached_pipeline_store(const Instruction &op) {
   if (op.instruction_set != InstructionSet::isa ||
       (op.type != absolute_memory_type && op.type != register_offset_memory_type)) {
@@ -1412,7 +1422,9 @@ bool uncached_pipeline_store(const Instruction &op) {
 }
 
 bool pipeline_address_store(const Instruction &instruction, const MemoryMove &move) {
-  if (uncached_pipeline_store(instruction)) { return true; }
+  if (uncached_pipeline_store(instruction) || compact_preindexed_fetch_store(instruction)) {
+    return true;
+  }
   const bool width = instruction.bits == full_instruction_bits ||
                      (instruction.bits == wide_instruction_bits && move.reg == daddr_register &&
                       instruction.type == register_offset_memory_type);
@@ -7646,6 +7658,20 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
     selected = builder_.CreateOrReduce(condition(values, op));
   }
   auto *allowed = builder_.CreateNot(builder_.CreateAnd(occupied, selected));
+  if (compact_preindexed_fetch_store(op)) {
+    const auto move = memory_move(op);
+    auto *index = values[index_value + move.index];
+    auto *delta = values[modifier_value + move.modifier.value()];
+    auto *address = effective_address(move, index, delta);
+    auto *offset = builder_.CreateSub(address, builder_.getInt32(internal_pipeline_first));
+    const auto lanes = simd_memory_pair(move, context_) ? 2U : 1U;
+    auto *in_sram = builder_.CreateICmpULE(
+        offset, builder_.getInt32(internal_pipeline_end - internal_pipeline_first - lanes));
+    auto *qualified =
+        builder_.CreateAnd(in_sram, builder_.CreateIsNull(pipeline_stall(values, op)));
+    allowed =
+        builder_.CreateAnd(allowed, builder_.CreateOr(builder_.CreateNot(selected), qualified));
+  }
   if (uncached_pipeline_store(op)) {
     const auto move = memory_move(op);
     auto *disabled = builder_.CreateAnd(load(32, cache_allocation_controls_slot),
@@ -12595,9 +12621,11 @@ bool project_visa_stream(VisaStream stream, VisaPipelineSamples &samples) {
   }
   auto address = first;
   for (const auto &op : stream | std::views::values) {
+    const bool head_fetch_store = op->address == first && compact_preindexed_fetch_store(*op);
     if (op->address != address || op->instruction_set != InstructionSet::visa ||
-        !linear_mixed_pipeline_packet(*op) || single_memory_transfer(*op) ||
-        conditional_memory(*op) || op->compute.kind != ComputeKind::none) {
+        !linear_mixed_pipeline_packet(*op) ||
+        ((single_memory_transfer(*op) || conditional_memory(*op)) && !head_fetch_store) ||
+        op->compute.kind != ComputeKind::none) {
       return false;
     }
     address = next_pc(*op);

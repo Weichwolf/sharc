@@ -1493,7 +1493,8 @@ constexpr std::uint64_t compact_pm_decode = 0x52c1b0bf0000;
 void check_compact_pipeline_store(sharc::Core &core,
                                   DmWords &ram,
                                   LinearCase input,
-                                  bool premodified) {
+                                  bool premodified,
+                                  unsigned sampled_offset = 3) {
   seed_parallel(core, input, visa_linear_entry, sharc::InstructionSet::visa);
   auto before = core.registers();
   constexpr std::uint32_t negative_two = 0xfffffffe;
@@ -1507,22 +1508,88 @@ void check_compact_pipeline_store(sharc::Core &core,
   auto expected = ram;
   constexpr auto decode = visa_linear_entry + 3;
   for (unsigned lane = 0; lane < 2; ++lane) {
-    if ((selected & (1U << lane)) != 0) { expected[2 + lane] = decode; }
+    if ((selected & (1U << lane)) != 0) { expected[2 + lane] = visa_linear_entry + sampled_offset; }
   }
   auto dag = before.dag;
   if (!premodified && selected != 0) { dag[0][1].index += 2; }
   check(fixture::completed(core.run(1), 1, 1) && ram == expected &&
             core.registers().pe == before.pe && core.registers().dag == dag &&
             core.registers().pc == visa_linear_entry + 2,
-        "Compact DADDR store changed an unselected word, sample, predicate or DAG");
+        "The compact pipeline store changed an unselected word, sample, predicate or DAG");
   check(fixture::completed(core.run(1), 1, 1) && core.registers().pc == decode,
-        "The successor of the compact DADDR store did not retire at its parcel boundary");
+        "The successor of the compact pipeline store did not retire at its parcel boundary");
   const auto after = core.state();
   core.restore(saved);
   ram.fill(untouched_word);
   check(fixture::completed(core.run_until(deadline), 2, 2) && core.state() == after &&
             ram == expected,
-        "An absolute grant changed the compact DADDR store or scheduler clocks");
+        "An absolute grant changed the compact pipeline store or scheduler clocks");
+}
+
+constexpr std::uint64_t compact_preindexed_fetch = 0x42c0b03f0000; // IF EQ DM(M3,I1) = FADDR.
+
+fixture::Program compact_fetch_store_program() {
+  sharc::CodeSpan span;
+  fixture::append(span, compact_preindexed_fetch, fixture::Width::wide_word);
+  fixture::append(span, compact_decode_nop, fixture::Width::short_word);
+  fixture::append(span, compact_decode_follower, fixture::Width::wide_word);
+  constexpr unsigned padding = 5;
+  for (unsigned packet = 0; packet < padding; ++packet) { fixture::append(span, nop); }
+  fixture::Program program(std::array{nop});
+  auto &variant = program.code.variants.front();
+  variant.spans.clear();
+  variant.entries = {visa_linear_entry};
+  variant.layout.regions.push_back(fixture::normal_region(dm_base, dm_cells, dm_id));
+  fixture::add_visa_code(program, visa_linear_entry, span.parcels);
+  return program;
+}
+
+void check_external_compact_fetch(sharc::Core &core, DmWords &ram) {
+  constexpr std::uint32_t external = 0x200000;
+  seed_parallel(core, {.mode = 0, .predicates = 1}, visa_linear_entry, sharc::InstructionSet::visa);
+  auto initial_state = core.registers();
+  initial_state.dag[0][1].index = external;
+  core.set_registers(initial_state);
+  ram.fill(untouched_word);
+  const auto state = core.state();
+  const auto denied = core.run(1);
+  check(denied.has_fault && denied.fault.reason == sharc::FaultReason::unsupported_feature &&
+            denied.fault.address == visa_linear_entry &&
+            denied.fault.instruction == compact_preindexed_fetch &&
+            core.state().progress == state.progress && core.registers() == state.registers &&
+            std::ranges::all_of(ram, [](auto word) { return word == untouched_word; }),
+        "An external compact Fetch1 store published an effect before refusal");
+}
+
+void verify_compact_fetch_store(const sharc::CompileOptions &options,
+                                bool prepare_only,
+                                bool install_only) {
+  auto program = compact_fetch_store_program();
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto native = sharc::Core::compile(program.code, options);
+  DmWords ram{};
+  sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+  static_cast<void>(core.install(native, fixture::Program::variant_id));
+  if (install_only) { return; }
+  // At the third Decode the IAB cannot accept the burst at +12. Fetch1
+  // still holds +9 while the initial two-parcel store is executing.
+  constexpr unsigned fetch = 9;
+  for (const auto mode : {0U, simd}) {
+    for (unsigned predicates = 0; predicates < 4; ++predicates) {
+      check_compact_pipeline_store(
+          core, ram, {.mode = mode, .predicates = predicates}, true, fetch);
+    }
+  }
+  check_external_compact_fetch(core, ram);
+  constexpr unsigned second_packet = 2;
+  program.code.variants.front().entries.push_back(visa_linear_entry + second_packet);
+  const auto fault = fixture::refusal(program.code, "Accepted an ambiguous compact Fetch1 store");
+  check(fault.address == visa_linear_entry && fault.instruction == compact_preindexed_fetch,
+        "The ambiguous compact Fetch1 refusal lost its issuing parcel");
 }
 
 void verify_compact_pipeline_stores(const sharc::CompileOptions &options,
@@ -2821,6 +2888,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_pipeline(options, prepare_only, install_only);
   verify_compact_pipeline_moves(options, prepare_only, install_only);
   verify_compact_pipeline_stores(options, prepare_only, install_only);
+  verify_compact_fetch_store(options, prepare_only, install_only);
   verify_visa_dm_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_pipeline(options, prepare_only, install_only);
   verify_visa_delayed_dm_pipeline(options, prepare_only, install_only);
@@ -2871,6 +2939,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
 auto focused_check(std::string_view command) {
   constexpr std::array choices{
       std::pair{std::string_view{"--visa-fetch-prefix"}, &verify_visa_fetch_prefix},
+      std::pair{std::string_view{"--compact-fetch-store"}, &verify_compact_fetch_store},
       std::pair{std::string_view{"--uncached-pm"}, &verify_uncached_pm_stores},
       std::pair{std::string_view{"--uncached-indexed-pm"}, &verify_uncached_indexed_pm},
       std::pair{std::string_view{"--visa-delayed-decode"}, &verify_mixed_delay_decode},

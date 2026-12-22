@@ -1773,7 +1773,14 @@ old OR target and exact clock and snapshot replay in both numerical modes.
 A two-parcel Type 3b normal-word DM store also admits DADDR in the qualified
 linear stream. Installed cases check separate SIMD lane predicates, both
 addressing forms, the Decode sample after the compact successor, and exact
-clock and snapshot replay. Mixed Fetch1, PM and forced-long forms remain open.
+clock and snapshot replay. A pre-indexed Type 3b normal-word DM store can
+sample Fetch1 at the head of a single-entry internal VISA stream. Its
+effective DM address must stay in internal SRAM and issue without a DAG
+stall. The independent expected parcel comes from the 5-parcel IAB and
+three-parcel fetches described in Programming Reference 2.4, Figure 4-3.
+The fixture checks the saved predicates, unchanged index, precise external
+and ambiguous-entry refusal, original clocks and replay. Other mixed Fetch1,
+PM and forced-long forms remain open.
 Classic Type 14a absolute normal-word internal PM stores admit FADDR and
 DADDR with effective MODE2.CADIS in the linear, hazard-free sequencer.
 The missed fetch samples one word earlier and extends the following
