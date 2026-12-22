@@ -1781,12 +1781,14 @@ signed register displacement and no index writeback. Fixtures check both
 sampled addresses, separate SIMD predicates and precise refusal when the
 effective address leaves internal PM. See Programming Reference 2.4,
 Figure 6-5 and page 4-103.
-Classic Type 3a indexed PM stores of FADDR or DADDR can pair the same
-qualified cache-disabled fetch miss with fixed register ADD, SUBTRACT,
-AND, OR, XOR, PASS, NEG or NOT. The instruction's saved predicate selects
-the ALU operation and store together. Installed fixtures check the result,
-zero and sign flags in both SIMD lanes, the SRAM word, the fetch stall,
-and refusal before either effect when the effective address is external.
+Classic Type 3a indexed PM stores of FADDR or DADDR pair the same
+qualified cache-disabled fetch miss with the fixed single-ALU operations.
+The instruction's saved predicate selects the ALU operation and store
+together. Installed fixtures cover signed and unsigned comparison, carry
+and borrow, average rounding, saturation, absolute value and selection.
+They check raw results, ASTAT, sticky overflow, the SRAM word and the
+fetch stall for all SIMD lane predicates, and refusal before either
+effect when the effective address is external.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
