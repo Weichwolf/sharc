@@ -153,7 +153,7 @@ void timer_mode_internal_dm(sharc::ExecutionMode mode) {
   constexpr std::uint32_t dm = 0x92000;
   constexpr std::uint32_t external = 0x200000;
   constexpr auto timer_enable = 1U << 5;
-  constexpr auto cache_disable = 1U << 4;
+  constexpr auto external_cache_disable = 1U << 6;
   constexpr auto reserved = 0x42000000U;
   constexpr auto simd = 1U << 21;
   constexpr auto count = 7U;
@@ -173,7 +173,7 @@ void timer_mode_internal_dm(sharc::ExecutionMode mode) {
   fixture::add_visa_code(program, visa, parcel_code.parcels);
   auto &variant = program.code.variants.front();
   variant.entries.push_back(visa);
-  std::array<std::uint32_t, 3> ram{timer_enable, 0U, cache_disable};
+  std::array<std::uint32_t, 3> ram{timer_enable, 0U, external_cache_disable};
   variant.layout.regions.push_back(fixture::normal_region(dm, ram.size(), ram_id));
   const auto native = fixture::compile(program.code, mode);
   for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
@@ -213,6 +213,67 @@ void timer_mode_internal_dm(sharc::ExecutionMode mode) {
     core.restore(before);
     check(completed(core.run_until(stopped.progress.base_cycles), 5, 5) && core.state() == stopped,
           "Grouping the absolute DM timer updates changed clock or architectural state");
+  }
+}
+
+void cache_mode_internal_dm(sharc::ExecutionMode mode) {
+  constexpr std::uint32_t dm = 0x92000;
+  constexpr std::uint32_t pm = 0x94000;
+  constexpr std::uint32_t isa = fixture::code_address;
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr unsigned group_offset = 3;
+  constexpr unsigned wide = 3;
+  constexpr std::uint32_t ram_id = 47;
+  constexpr auto cache_disable = 1U << 4;
+  constexpr auto reserved = 0x42000000U;
+  constexpr std::uint64_t read_mode = 0x107400000000 | dm;
+  constexpr std::uint64_t pm_read = 0x120000000000 | pm;
+  constexpr std::array words{read_mode, pm_read, nop, read_mode, nop, pm_read};
+  fixture::Program program(words);
+  sharc::CodeSpan parcels;
+  for (const auto word : words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa, parcels.parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries.insert(variant.entries.end(),
+                         {isa + group_offset, visa, visa + (group_offset * wide)});
+  variant.layout.regions.push_back(fixture::normal_region(dm, 1, ram_id));
+  auto cacheable = fixture::normal_region(pm, 1, fixture::Program::storage_id);
+  cacheable.space = sharc::MemorySpace::program;
+  cacheable.writable = false;
+  variant.layout.regions.push_back(cacheable);
+  const auto image = fixture::compile(program.code, mode);
+  for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+    const auto entry = set == sharc::InstructionSet::isa ? isa : visa;
+    const auto width = set == sharc::InstructionSet::isa ? 1U : wide;
+    for (const auto prior : {0U, cache_disable}) {
+      std::array ram{prior ^ cache_disable};
+      sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(ram))), mode);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      core.reset(entry, set);
+      auto initial = core.registers();
+      initial.mode2 = reserved | prior;
+      core.set_registers(initial);
+      check(completed(core.run(1), 1, 1) && core.registers().mode2 == (reserved | ram[0]),
+            "The internal DM load did not change CADIS through its normal retirement");
+      const auto pending = core.save();
+      const auto before = core.state();
+      for (unsigned replay = 0; replay < 2; ++replay) {
+        const auto fault = core.run(1);
+        check(fault.has_fault && fault.fault.address == entry + width &&
+                  fault.fault.instruction == pm_read && fault.progress == sharc::Progress{} &&
+                  core.state().progress == before.progress &&
+                  core.registers() == before.registers && core.instruction_cache().known_empty,
+              "An immediate PM follower escaped the CADIS effect boundary");
+        core.restore(pending);
+      }
+      core.reset(entry + (group_offset * width), set);
+      initial = core.registers();
+      initial.mode2 = reserved | prior;
+      core.set_registers(initial);
+      check(completed(core.run(3), 3, 3) &&
+                core.instruction_cache().known_empty == (ram[0] == cache_disable),
+            "The internal DM load changed the first permitted cacheable read");
+    }
   }
 }
 
@@ -591,6 +652,7 @@ int main() {
       programmed_timer(mode);
       timer_mode_transfers(mode);
       timer_mode_internal_dm(mode);
+      cache_mode_internal_dm(mode);
       timer_mode_callback_refusal(mode);
       compact_cache_timer_modes(mode);
       parallel_timer_transfer(mode);

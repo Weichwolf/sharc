@@ -590,7 +590,10 @@ and full-width VISA. The core preserves the remaining register state and
 requires direct SRAM backing before reading the loaded word. Installed
 cases check both timer effect clocks, disabled counter edges, precise
 refusal of callback reads and other writable controls, and absolute-clock
-replay in both numerical modes. Other MODE2 memory effects remain open.
+replay in both numerical modes. These loads also admit CADIS changes.
+The installed fixture checks the refused immediate PM follower after both
+toggling directions, continued allocation after a NOP and exact replay.
+Other MODE2 memory effects remain open.
 Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
 16-/32-/48-bit fixture checks the resulting count and the CADIS follower
 constraint in both execution modes.
