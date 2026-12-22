@@ -134,6 +134,14 @@ struct State {
 
 enum class OwnerIoPolicy : std::uint8_t { fence_callbacks, local_callbacks };
 
+struct LocalCycleFence {
+  void *context{};
+  // Receives the scheduled fence and the settled CCLK after any retiring refill.
+  // Return the next absolute fence or zero to return to the owner at this one.
+  std::uint64_t (*advance)(void *, std::uint64_t, std::uint64_t) noexcept {};
+  std::uint64_t first{};
+};
+
 struct RunResult {
   Progress progress;
   ExecutionState execution{ExecutionState::stopped};
@@ -219,6 +227,8 @@ struct CompileOptions {
   std::optional<std::vector<std::uint32_t>> mode1_contexts = std::nullopt;
   // Prepare for grants that may pause before an owner data access.
   bool owner_io_boundaries{};
+  // Prepare native continuations across synchronous owner-local data fences.
+  bool local_cycle_fences{};
 };
 
 struct NativeSymbol {
@@ -349,6 +359,14 @@ public:
   // Callbacks and writable memory must remain local to the owner during the grant.
   [[nodiscard]] RunResult run_until_before_io(std::uint64_t base_cycle_deadline,
                                               OwnerIoPolicy policy);
+
+  // Let a synchronous owner-local data transfer extend a native grant.
+  // The callback runs before the next packet issues. It may access local
+  // writable data backing. It must leave the installed code and core state alone.
+  // The owner handles a returned fence if the native path did not call it.
+  [[nodiscard]] RunResult run_until_before_io(std::uint64_t base_cycle_deadline,
+                                              OwnerIoPolicy policy,
+                                              LocalCycleFence fence);
 
   // Stopped-owner foreground guarantee in nominal cycles, excluding asynchronous IRQs.
   // Only straight-line register work is certified. The owner maintains the code and

@@ -171,6 +171,17 @@ interrupt returns and interrupt-clear jumps. Unsettled control effects and an
 active core timer require the owner to use ordinary dispatch. The consumer
 owns synchronization and recovery of local writes during a speculative grant.
 
+An image can also opt into `local_cycle_fences`. The stopped owner supplies
+a first absolute CCLK deadline and an upper bound on the native grant. Where
+the native path can settle that deadline, it calls the owner before the next
+packet issues with both the scheduled and settled CCLK. The callback can
+publish private data visible through existing bindings. It returns a next
+fence strictly after the settled clock and within the grant, or zero to return
+control. The callback cannot inspect live guest registers, re-enter the core
+or change installed code. A new internal interrupt latch or a control
+boundary prevents continuation. The owner handles an unserved fence after
+the return.
+
 A local-callback grant can report the final instruction's issue clock in
 base cycles relative to the grant's start. This is the clock before that
 instruction's interlocks or refill. The result separately carries total

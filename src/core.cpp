@@ -990,7 +990,8 @@ struct Core::Impl {
   RunResult execute(std::uint64_t instructions,
                     std::uint64_t cycles,
                     detail::OwnerBoundary owner_boundaries = detail::no_owner_boundary,
-                    std::optional<std::uint64_t> *last_instruction = nullptr);
+                    std::optional<std::uint64_t> *last_instruction = nullptr,
+                    const LocalCycleFence *fence = nullptr);
 
   void remember_resume(const detail::ControlWords &control) {
     const auto &identity = installed->image->identity;
@@ -1351,11 +1352,25 @@ RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline) {
 }
 
 RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline, OwnerIoPolicy policy) {
+  return run_until_before_io(base_cycle_deadline, policy, {});
+}
+
+RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline,
+                                    OwnerIoPolicy policy,
+                                    LocalCycleFence fence) {
   if (impl_->installed && !impl_->installed->image->options.owner_io_boundaries) {
     throw std::logic_error("SHARC native image lacks owner I/O boundaries");
   }
   const auto now = impl_->state.progress.base_cycles;
   const auto local = policy == OwnerIoPolicy::local_callbacks;
+  if (fence.advance != nullptr && impl_->installed &&
+      !impl_->installed->image->options.local_cycle_fences) {
+    throw std::logic_error("SHARC native image lacks local cycle fences");
+  }
+  if (fence.advance != nullptr &&
+      (!local || fence.first <= now || fence.first > base_cycle_deadline)) {
+    throw std::invalid_argument("SHARC local cycle fence outside its owner grant");
+  }
   const auto execution = impl_->state.execution;
   const auto resumable =
       execution == ExecutionState::stopped || execution == ExecutionState::yielded;
@@ -1367,7 +1382,8 @@ RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline, OwnerIoPo
   auto result = impl_->execute(std::numeric_limits<std::uint64_t>::max(),
                                base_cycle_deadline > now ? base_cycle_deadline - now : 0,
                                local ? detail::local_io_boundaries : detail::all_io_boundaries,
-                               local ? &last_instruction : nullptr);
+                               local ? &last_instruction : nullptr,
+                               fence.advance == nullptr ? nullptr : &fence);
   result.last_instruction_start = last_instruction;
   return result;
 }
@@ -2274,17 +2290,49 @@ void observe_last_instruction(const detail::ControlWords &control,
   *last_instruction = progress.base_cycles + (start - 1);
 }
 
+class CycleAdmission {
+public:
+  CycleAdmission(std::uint64_t now, std::uint64_t cycles, const LocalCycleFence *fence)
+      : limit_(cycles), stop_(fence == nullptr ? cycles : fence->first - now), fence_(fence) {}
+
+  [[nodiscard]] std::uint64_t remaining(std::uint64_t elapsed) const {
+    return stop_ - std::min(stop_, elapsed);
+  }
+
+  void prepare(detail::ControlWords &control,
+               std::uint64_t elapsed,
+               const Registers &registers,
+               bool single_step) const {
+    control[detail::cycle_budget] = remaining(elapsed);
+    if (fence_ == nullptr || single_step) { return; }
+    control[detail::local_cycle_callback] = reinterpret_cast<std::uintptr_t>(fence_->advance);
+    control[detail::local_cycle_context] = reinterpret_cast<std::uintptr_t>(fence_->context);
+    control[detail::local_cycle_limit] = limit_ - elapsed;
+    control[detail::local_cycle_irq_latch] = registers.irptl;
+  }
+
+  void observe(const detail::ControlWords &control, std::uint64_t elapsed) {
+    if (fence_ != nullptr) { stop_ = elapsed + control[detail::cycle_budget]; }
+  }
+
+private:
+  std::uint64_t limit_, stop_;
+  const LocalCycleFence *fence_;
+};
+
 } // namespace
 
 RunResult Core::Impl::execute(std::uint64_t instructions,
                               std::uint64_t cycles,
                               detail::OwnerBoundary owner_boundaries,
-                              std::optional<std::uint64_t> *last_instruction) {
+                              std::optional<std::uint64_t> *last_instruction,
+                              const LocalCycleFence *fence) {
   idle_owner();
   if (const auto blocked = open_run(instructions != 0 && cycles != 0)) { return *blocked; }
   const auto &image = *installed->image;
   const auto &registers = state.registers;
   Progress progress;
+  CycleAdmission admission(state.progress.base_cycles, cycles, fence);
   const auto failure = [&](FaultReason reason, std::string message) {
     auto result = fail(reason, std::move(message));
     result.progress = progress;
@@ -2296,8 +2344,9 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
                      "execution PC is not a declared entry or saved continuation");
     }
     if (owner_events != 0) { return yield(progress); }
-    const auto cycle_budget = cycles - std::min(cycles, progress.base_cycles);
-    if (instructions == progress.instructions || cycle_budget == 0) { break; }
+    if (instructions == progress.instructions || admission.remaining(progress.base_cycles) == 0) {
+      break;
+    }
     const auto mode = registers.mode1;
     const auto earlier = interrupt_mode_effect.value(state.progress.base_cycles, mode);
     // The decoded successor still sees the old multiplier bank names. Stop
@@ -2311,8 +2360,8 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
     detail::ControlWords control{};
     const bool single_step = needs_instruction_boundary(issue_mode);
     control[detail::instruction_budget] = single_step ? 1 : instructions - progress.instructions;
-    control[detail::cycle_budget] = cycle_budget;
     control[detail::owner_boundary_mask] = owner_boundaries;
+    admission.prepare(control, progress.base_cycles, registers, single_step);
     state.execution = ExecutionState::running;
     const auto previous_count = registers.tcount;
     const auto previous_period = registers.tperiod;
@@ -2322,6 +2371,7 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
                            .base_cycles = control[detail::retired_cycles]};
     observe_last_instruction(control, progress, retired, last_instruction);
     observe_pipeline(retired);
+    admission.observe(control, progress.base_cycles);
     progress.instructions += retired.instructions;
     progress.base_cycles += retired.base_cycles;
     state.progress.instructions += retired.instructions;
@@ -2337,7 +2387,7 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
     const bool can_continue = continue_after(reason, single_step || mode2_transition, retired);
     if (timer_interrupt_on_return(timer_expired)) { return yield(progress); }
     if (!can_continue || owner_events != 0 || progress.instructions == instructions ||
-        progress.base_cycles >= cycles) {
+        admission.remaining(progress.base_cycles) == 0) {
       break;
     }
   }

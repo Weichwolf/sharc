@@ -219,6 +219,10 @@ enum ControlSlot : std::uint8_t {
   io_instruction_clock,
   owner_boundary_mask,
   last_instruction_start,
+  local_cycle_callback,
+  local_cycle_context,
+  local_cycle_limit,
+  local_cycle_irq_latch,
   control_count
 };
 
