@@ -166,6 +166,7 @@ constexpr std::uint64_t pop_status_word = 0x171000000000;
 constexpr std::uint64_t push_loop_word = 0x178000000000;
 constexpr std::uint64_t pop_loop_word = 0x174000000000;
 constexpr std::uint64_t pop_pc_word = 0x170400000000;
+constexpr std::uint64_t push_pc_word = 0x170800000000;
 constexpr auto pop_pc_status_word = pop_pc_word | pop_status_word;
 constexpr unsigned direct_branch_type = 8;
 constexpr unsigned computed_branch_type = 9;
@@ -646,6 +647,10 @@ bool status_stack_operation(const Instruction &op) {
 bool pops_pc(const Instruction &op) {
   const auto word = ordinary_stack_word(op);
   return op.type == stack_cache_type && (word == pop_pc_word || word == pop_pc_status_word);
+}
+
+bool pushes_pc(const Instruction &op) {
+  return op.type == stack_cache_type && op.word == push_pc_word;
 }
 
 bool pops_status(const Instruction &op) {
@@ -1607,14 +1612,14 @@ bool visa_classic_lowering(const Instruction &op) {
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
          op.type == immediate_move_type || op.type == index_modify_type ||
          op.type == immediate_shift_type || op.type == system_bit_type || op.type == nop_type ||
-         status_stack_operation(op) || pops_pc(op) || flush_cache(op) ||
+         status_stack_operation(op) || pops_pc(op) || pushes_pc(op) || flush_cache(op) ||
          explicit_loop_stack_operation(op);
 }
 
 void validate_classic_fields(const Instruction &instruction, std::string_view identity) {
   if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction) ||
       inactive_emulator_idle(instruction) || flush_cache(instruction) ||
-      status_stack_operation(instruction) || pops_pc(instruction) ||
+      status_stack_operation(instruction) || pops_pc(instruction) || pushes_pc(instruction) ||
       explicit_loop_stack_operation(instruction)) {
     return;
   }
@@ -2813,6 +2818,7 @@ private:
   void apply_pc_stack_stall(Values &values, llvm::Value *stall);
   void guard_pc_stack_write(const Values &values, const Instruction &op, bool partial);
   llvm::Value *guard_explicit_pc_pop(const Values &values, const Instruction &op, bool partial);
+  void push_explicit_pc(Values &values, const Instruction &op, bool partial);
   void guard_pc_stack_pointer_write(const Values &values,
                                     const Instruction &op,
                                     llvm::Value *enabled,
@@ -5993,6 +5999,37 @@ Lowering::guard_explicit_pc_pop(const Values &values, const Instruction &op, boo
   return depth;
 }
 
+void Lowering::push_explicit_pc(Values &values, const Instruction &op, bool partial) {
+  // CCES ADSP-21489 exposes the next instruction address in a linear push.
+  // Overflow interrupt timing and delayed-branch arbitration have separate rules.
+  constexpr unsigned before_overflow_request = Registers::pc_stack_capacity - 2;
+  auto *depth = pc_stack_depth(values);
+  auto *allowed = builder_.getInt1(!delay_boundary(op.address));
+  llvm::Value *valid = builder_.CreateAnd(
+      allowed, builder_.CreateICmpULT(depth, builder_.getInt32(before_overflow_request)));
+  for (auto *pending : {load(64, delayed_target_slot),
+                        load(8, loop_address_depth_slot),
+                        load(8, loop_counter_depth_slot),
+                        load(64, loop_refill_slot),
+                        load(32, loop_retarget_slot),
+                        load(64, return_loop_tail_slot),
+                        load(64, short_counted_tail_slot),
+                        load(64, short_parent_tail_slot),
+                        short_word(short_remaining),
+                        short_word(short_parent_remaining),
+                        short_word(short_addresses)}) {
+    valid = builder_.CreateAnd(valid, builder_.CreateIsNull(pending));
+  }
+  for (std::uint32_t index = 0; index < loop_stack_capacity; ++index) {
+    valid = builder_.CreateAnd(valid, builder_.CreateIsNull(load(64, counted_tail_slot + index)));
+  }
+  if (stack_pointer_effects_) {
+    valid = builder_.CreateAnd(valid, builder_.CreateIsNull(pending_pc_stack(values)));
+  }
+  instruction_guard(values, op, valid, partial, NativeExit::unsupported_pc_push);
+  push_pc(values, builder_.getInt32(next_pc(op)));
+}
+
 void Lowering::guard_loop_counter_write(const Values &values, const Instruction &op, bool partial) {
   if (single_memory_transfer(op) || conditional_memory(op)) {
     const auto next_fetch = loop_fetches_.find(next_pc(op));
@@ -7646,6 +7683,10 @@ void Lowering::stack_control_instruction(Values &values,
                                          const Instruction &op,
                                          bool partial,
                                          llvm::Value *stall) {
+  if (pushes_pc(op)) {
+    push_explicit_pc(values, op, partial);
+    return;
+  }
   auto *loop =
       explicit_loop_stack_operation(op) ? guard_explicit_loop_stack(values, op, partial) : nullptr;
   auto *pc = pops_pc(op) ? guard_explicit_pc_pop(values, op, partial) : nullptr;
@@ -11504,7 +11545,7 @@ void Lowering::build_instruction_nodes() {
         writes_mode(op) || writes_lirptl_bits(op) || writes_mode2(op)) {
       timed_control_writes_.insert(op.address);
     }
-    if (flush_cache(op) || explicit_loop_stack_operation(op) ||
+    if (flush_cache(op) || explicit_loop_stack_operation(op) || pushes_pc(op) ||
         (owner_io_boundaries_ && (interrupt_return(op) || interrupt_clear(op)))) {
       timed_control_writes_.insert(op.address);
     }
@@ -11578,7 +11619,8 @@ void Lowering::emit() {
                    !loop_tests_.empty() || !jump_refills_.empty() ||
                    std::ranges::any_of(instructions_, [this](const auto &op) {
                      return op.type == return_branch_type || call_branch_instruction(op) ||
-                            pops_pc(op) || loop_return_at(op.address, reentry_calls_) != nullptr;
+                            pops_pc(op) || pushes_pc(op) ||
+                            loop_return_at(op.address, reentry_calls_) != nullptr;
                    });
   costs_ = block_costs();
   plan_loops();

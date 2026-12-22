@@ -13,6 +13,7 @@ namespace {
 using fixture::check;
 using fixture::completed;
 constexpr std::uint64_t pop = 0x170400000000;
+constexpr std::uint64_t push = 0x170800000000;
 constexpr std::uint64_t pop_and_flush = 0x170600000000;
 constexpr std::uint64_t pop_pc_and_status = 0x171400000000;
 constexpr std::uint64_t pop_pc_status_flush = 0x171600000000;
@@ -29,6 +30,7 @@ constexpr std::uint32_t untouched_sticky = 1U << 12;
 constexpr std::uint32_t status_empty = 1U << 24;
 constexpr std::uint32_t sticky_mask = pc_empty | pc_full | untouched_sticky;
 constexpr std::uint8_t full = sharc::Registers::pc_stack_capacity;
+constexpr unsigned push_entry_offset = 17;
 constexpr sharc::InterruptRequest irq{.source = 4, .vector = 0x8c010};
 constexpr std::uint32_t enable_interrupts = 1U << 12;
 constexpr std::uint32_t mask_irq = 1U << 4;
@@ -43,22 +45,16 @@ constexpr Entry classic{.pc = internal, .set = sharc::InstructionSet::isa, .widt
 constexpr Entry visa{.pc = external_visa, .set = sharc::InstructionSet::visa, .width = 3};
 
 fixture::Program program() {
-  constexpr std::array words{pop,
-                             read_pcstk,
-                             pop,
-                             nop,
-                             pm_load,
-                             pop_and_flush,
-                             nop,
-                             nop,
-                             pm_load,
-                             pop_pc_and_status,
-                             read_pcstk,
-                             nop,
-                             pm_load,
-                             pop_pc_status_flush,
-                             nop,
-                             nop,
+  constexpr std::array words{pop,        read_pcstk,
+                             pop,        nop,
+                             pm_load,    pop_and_flush,
+                             nop,        nop,
+                             pm_load,    pop_pc_and_status,
+                             read_pcstk, nop,
+                             pm_load,    pop_pc_status_flush,
+                             nop,        nop,
+                             nop,        push,
+                             read_pcstk, pop,
                              nop};
   fixture::Program result(words, internal);
   result.add_span(irq.vector, std::array{pop, nop});
@@ -71,10 +67,12 @@ fixture::Program program() {
                          {internal + 4,
                           internal + 9,
                           internal + 12,
+                          internal + push_entry_offset,
                           external_visa,
                           external_visa + (4 * visa.width),
                           external_visa + (9 * visa.width),
-                          external_visa + (12 * visa.width)});
+                          external_visa + (12 * visa.width),
+                          external_visa + (push_entry_offset * visa.width)});
   variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
                                     .first = cache_cell,
                                     .count = 1,
@@ -121,6 +119,42 @@ void plain_pop(sharc::Core &core, Entry entry, std::uint8_t depth) {
   core.restore(start);
   check(completed(core.run(2), 2, 2) && core.state() == final,
         "Grouped execution or replay changed the explicit pop");
+}
+
+void plain_push(sharc::Core &core, Entry entry, std::uint8_t depth) {
+  entry.pc += push_entry_offset * entry.width;
+  const auto before = initialize(core, entry, depth);
+  const auto start = core.save();
+  const auto first_deadline = core.state().progress.base_cycles + 1;
+  const auto following = entry.pc + entry.width;
+  auto expected_stack = before.pc_stack;
+  expected_stack[depth] = following;
+  check(completed(core.run_until(first_deadline), 1, 1) && core.registers().pc == following &&
+            core.registers().pc_stack_pointer == depth + 1 &&
+            core.registers().pc_stack == expected_stack && core.registers().irptl == before.irptl &&
+            (core.registers().pe[0].stky & sticky_mask) == untouched_sticky,
+        "The explicit push did not store the next instruction address in an untagged cell");
+  check(completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][0] == (std::uint64_t{following} << 8),
+        "The first instruction after the push did not read the new top");
+  check(completed(core.run(1), 1, 1) && core.registers().pc_stack_pointer == depth &&
+            core.registers().pc_stack == expected_stack,
+        "The popped return cell did not remain in the PC stack backing");
+  const auto retired = core.state();
+  core.restore(start);
+  check(completed(core.run(3), 3, 3) && core.state() == retired,
+        "Grouped replay changed the explicit push or pop");
+}
+
+void exhausted_push(sharc::Core &core, Entry entry, std::uint8_t depth) {
+  entry.pc += push_entry_offset * entry.width;
+  const auto before = initialize(core, entry, depth);
+  const auto progress = core.state().progress;
+  const auto result = core.run(1);
+  check(result.has_fault && result.progress == sharc::Progress{} &&
+            result.fault.address == entry.pc && result.fault.instruction == push &&
+            core.registers() == before && core.state().progress == progress,
+        "A push near overflow changed state before refusing the packet");
 }
 
 void pop_flush(sharc::Core &core, Entry entry) {
@@ -252,6 +286,10 @@ int main(int argc, char **argv) {
       for (const auto entry : {classic, visa}) {
         plain_pop(core, entry, 1);
         plain_pop(core, entry, full);
+        plain_push(core, entry, 0);
+        plain_push(core, entry, 1);
+        exhausted_push(core, entry, full - 2);
+        exhausted_push(core, entry, full);
         pop_flush(core, entry);
         empty_pop(core, entry);
         paired_stack_pop(core, entry, false);

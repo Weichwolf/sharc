@@ -462,6 +462,12 @@ untagged PC cells are the only PC stack entries and both pop pairs precede
 the relevant Fetch1 samples. Active sequencer reconstruction and loop
 overflow effects remain open.
 
+Standalone Classic and full-width VISA Type 20a PUSH PCSTK in a settled
+linear stream store the untagged successor address and increase PCSTKP.
+The qualified profile stops before the stack overflow interrupt boundary.
+Installed tests check both address units, occupied and empty entry, the
+following PCSTK read, exact replay and precise refusal near overflow.
+
 Classic and full-width VISA Type 20a POP PCSTK move the PC stack pointer
 and retain the stored cells. POP PCSTK with FLUSH CACHE retires both
 operations together. Installed tests check an immediately following PCSTK
