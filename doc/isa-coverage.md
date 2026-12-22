@@ -270,7 +270,10 @@ MODE1 bit operations can update interrupt controls, rounding, truncation, ALU
 saturation, circular buffer control, register banks, multiplier register
 selection, PEy enable, indexed broadcast and short-word sign extension. A
 Classic fixture checks TRUNC set, clear and toggle, the Decode hold and FIX
-after a NOP. A TRUNC change directly before FIX remains unsupported.
+after a NOP. Installed Classic and full-width VISA fixtures also check
+unconditional FIX immediately after a TRUNC change. Both lanes keep the old
+rounding direction through the Decode hold and use the new direction on the
+next instruction (Programming Reference rev. 2.4, pp. A-32–A-34 and 11-37).
 An ALUSAT-only change can precede a literal register write or an absolute
 memory transfer. Installed ISA and VISA fixtures check raw absolute loads and
 stores, the Decode hold, positive and negative SIMD overflow, and snapshot

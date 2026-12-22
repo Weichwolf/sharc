@@ -7637,6 +7637,66 @@ void mode_alu_saturation_write() {
   }
 }
 
+void mode_truncation_fix_successor() {
+  constexpr std::uint32_t trunc = 1U << 15;
+  constexpr std::uint32_t simd = 1U << 21;
+  constexpr std::uint64_t set_trunc = 0x140200000000 | trunc;
+  constexpr std::uint64_t clear_trunc = 0x142200000000 | trunc;
+  constexpr std::uint64_t fix = 0x013e000c9120; // R1 = FIX F2.
+  constexpr std::uint64_t minus_one_and_quarter = 0xbfa0000000;
+  constexpr std::uint64_t one_and_three_quarters = 0x3fe0000000;
+  constexpr std::array<std::uint64_t, 2> nearest{0xffffffff00, 0x200};
+  constexpr std::array<std::uint64_t, 2> floor{0xfffffffe00, 0x100};
+  constexpr std::array words{set_trunc, fix, fix, clear_trunc, fix, fix};
+  constexpr std::uint32_t short_base = 0x120500;
+  fixture::Program program(words);
+  sharc::CodeSpan short_code;
+  for (const auto word : words) { fixture::append(short_code, word); }
+  add_visa_code(program, short_base, short_code.parcels);
+  program.code.variants.front().entries.push_back(short_base);
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = sharc::Core::compile(
+        program.code,
+        {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{simd, simd | trunc}});
+    for (const bool visa : {false, true}) {
+      sharc::Core core(program.memory(), mode);
+      const auto start = visa ? short_base : fixture::code_address;
+      const unsigned stride = visa ? 3 : 1;
+      core.reset(start, visa ? sharc::InstructionSet::visa : sharc::InstructionSet::isa);
+      auto registers = core.registers();
+      registers.mode1 = simd;
+      registers.pe[0].data[0][2] = minus_one_and_quarter;
+      registers.pe[1].data[0][2] = one_and_three_quarters;
+      fixture::install(core, image, registers);
+      const auto begin = core.save();
+      const auto expect_fix =
+          [&](unsigned index, unsigned clocks, const std::array<std::uint64_t, 2> &expected) {
+            check(fixture::completed(core.run(1), 1, clocks) &&
+                      core.registers().pc == start + stride * index &&
+                      core.registers().pe[0].data[0][1] == expected[0] &&
+                      core.registers().pe[1].data[0][1] == expected[1],
+                  "FIX selected the wrong MODE1 context or issue clock");
+          };
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().mode1 == (simd | trunc),
+            "MODE1 TRUNC set did not retire");
+      const auto pending = core.save();
+      expect_fix(2, 2, nearest);
+      expect_fix(3, 1, floor);
+      check(fixture::completed(core.run(1), 1, 1) && core.registers().mode1 == simd,
+            "MODE1 TRUNC clear did not retire");
+      expect_fix(5, 2, floor);
+      expect_fix(6, 1, nearest);
+      const auto complete = core.state();
+      core.restore(pending);
+      check(fixture::completed(core.run(5), 5, 7) && core.state() == complete,
+            "The pending MODE1 hold changed grouped FIX replay");
+      core.restore(begin);
+      check(fixture::completed(core.run(6), 6, 8) && core.state() == complete,
+            "A complete grant changed MODE1/FIX retirement");
+    }
+  }
+}
+
 void mode_simd_successor_guard() {
   constexpr auto base = fixture::code_address;
   constexpr std::uint64_t set_simd = 0x140200000000 | (1U << 21);
@@ -8955,6 +9015,22 @@ void loop_stack_forms() {
   }
 }
 
+void mode1_writes() {
+  mode_data_write();
+  mode_lane_and_load_writes();
+  mode_alu_saturation_write();
+  mode_truncation_fix_successor();
+  mode_alu_saturation_counted_loop();
+  mode_alu_saturation_absolute_successor();
+  mode_simd_absolute_dag_loop();
+  mode_simd_successor_guard();
+  mode_register_moves();
+  mode_memory_loads();
+  mode_load_from_data_register();
+  predicated_mode_register_moves(false);
+  predicated_mode_register_moves(true);
+}
+
 int run_control_suite() {
   return fixture::run_test([] {
     owner_boundary_forms();
@@ -9040,18 +9116,7 @@ int run_control_suite() {
     visa_compact_register_memory();
     visa_compact_register_memory(RegisterMemoryPredicate::flag_clear);
     visa_short_dm_transfer();
-    mode_data_write();
-    mode_lane_and_load_writes();
-    mode_alu_saturation_write();
-    mode_alu_saturation_counted_loop();
-    mode_alu_saturation_absolute_successor();
-    mode_simd_absolute_dag_loop();
-    mode_simd_successor_guard();
-    mode_register_moves();
-    mode_memory_loads();
-    mode_load_from_data_register();
-    predicated_mode_register_moves(false);
-    predicated_mode_register_moves(true);
+    mode1_writes();
     floating_control_moves();
     disabled_core_timer_registers();
     visa_interrupt_return();
@@ -9097,6 +9162,8 @@ int main(int argc, char **argv) {
       loop_stack_forms();
     } else if (option == "--fixed-flag-polls") {
       fixed_flag_polls();
+    } else if (option == "--mode-truncation-fix") {
+      mode_truncation_fix_successor();
     } else if (option == "--counted-index-updates") {
       counted_turn_index_updates();
     } else if (option == "--counted-terminal-prefix") {

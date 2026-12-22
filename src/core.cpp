@@ -2365,10 +2365,10 @@ RunResult Core::Impl::execute(std::uint64_t instructions,
     }
     const auto mode = registers.mode1;
     const auto earlier = interrupt_mode_effect.value(state.progress.base_cycles, mode);
-    // The decoded successor still sees the old multiplier bank names. Stop
-    // after that instruction so subsequent packets use the new mapping.
-    constexpr auto swap = detail::multiplier_swap_mode;
-    const auto issue_mode = (mode & ~swap) | (earlier & swap);
+    // The decoded successor keeps the old multiplier bank names and rounding
+    // direction through the hold. Stop before issuing under the settled mode.
+    constexpr auto delayed_decode = detail::multiplier_swap_mode | detail::truncation_mode;
+    const auto issue_mode = (mode & ~delayed_decode) | (earlier & delayed_decode);
     const auto index = prepared_unit(issue_mode);
     if (!index) { return failure(FaultReason::unsupported_feature, "no prepared MODE1 context"); }
     selection =
