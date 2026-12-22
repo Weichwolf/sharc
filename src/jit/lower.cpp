@@ -625,11 +625,10 @@ bool loads_mode2_from_memory(const Instruction &op) {
   const auto move = memory_move(op);
   const bool direct_sram = absolute && move.address_operand >= internal_dm_first &&
                            move.address_operand < internal_dm_end;
-  const bool preindexed = indexed && move.addressing == MemoryAddressing::indexed_offset &&
-                          branch_condition(op) == true_condition &&
-                          op.compute.kind == ComputeKind::none;
+  const bool register_indexed =
+      indexed && branch_condition(op) == true_condition && op.compute.kind == ComputeKind::none;
   return !move.write && move.reg == mode2_ureg && move.space == MemorySpace::data &&
-         !move.force_long && (direct_sram || preindexed);
+         !move.force_long && (direct_sram || register_indexed);
 }
 
 constexpr std::uint64_t stack_cache_prefix = 0x170000000000;
@@ -1419,7 +1418,7 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
-           "MODE2 load requires a qualified full-width internal DM form");
+           "MODE2 load requires a qualified internal DM form");
   }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,

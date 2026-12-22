@@ -601,7 +601,11 @@ Classic and full-width VISA Type 3a and compact VISA Type 3b accept an
 unconditional, non-modifying indexed DM load to MODE2 without parallel
 computation. The installed fixtures check a negative modifier, both CADIS
 directions, the unchanged DAG register, the PM follower and refusal before
-an external read. Other MODE2 memory effects remain open.
+an external read. Their postmodified forms read the original internal DM
+address and apply the DAG update at retirement. Installed fixtures check a
+negative modifier, the TIMEN enable deadline and snapshot replay. A loaded
+external-cache control bit refuses the instruction before the DAG update.
+Other MODE2 memory effects remain open.
 Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
 16-/32-/48-bit fixture checks the resulting count and the CADIS follower
 constraint in both execution modes.
