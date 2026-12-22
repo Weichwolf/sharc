@@ -21,6 +21,7 @@ constexpr std::uint64_t push_and_flush = 0x170a00000000;
 constexpr std::uint64_t pop_pc_and_status = 0x171400000000;
 constexpr std::uint64_t pop_pc_status_flush = 0x171600000000;
 constexpr std::uint64_t push_pc_and_status = 0x172800000000;
+constexpr std::uint64_t push_pc_status_flush = 0x172a00000000;
 constexpr std::uint64_t nop = 0;
 constexpr std::uint64_t read_pcstk = 0x767e00000000; // R0 = PCSTK.
 constexpr std::uint32_t internal = 0x88000;
@@ -37,6 +38,7 @@ constexpr std::uint8_t full = sharc::Registers::pc_stack_capacity;
 constexpr unsigned push_entry_offset = 17;
 constexpr unsigned paired_push_offset = 21;
 constexpr unsigned push_flush_offset = 25;
+constexpr unsigned paired_push_flush_offset = 29;
 constexpr sharc::InterruptRequest irq{.source = 4, .vector = 0x8c010};
 constexpr std::uint32_t enable_interrupts = 1U << 12;
 constexpr std::uint32_t saturating_alu = 1U << 13;
@@ -80,6 +82,11 @@ fixture::Program program() {
                              pm_load,
                              push_and_flush,
                              nop,
+                             nop,
+                             pm_load,
+                             push_pc_status_flush,
+                             read_pcstk,
+                             pop_pc_and_status,
                              nop};
   fixture::Program result(words, internal);
   result.add_span(irq.vector, std::array{pop, nop});
@@ -95,13 +102,15 @@ fixture::Program program() {
                           internal + push_entry_offset,
                           internal + paired_push_offset,
                           internal + push_flush_offset,
+                          internal + paired_push_flush_offset,
                           external_visa,
                           external_visa + (4 * visa.width),
                           external_visa + (9 * visa.width),
                           external_visa + (12 * visa.width),
                           external_visa + (push_entry_offset * visa.width),
                           external_visa + (paired_push_offset * visa.width),
-                          external_visa + (push_flush_offset * visa.width)});
+                          external_visa + (push_flush_offset * visa.width),
+                          external_visa + (paired_push_flush_offset * visa.width)});
   variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
                                     .first = cache_cell,
                                     .count = 1,
@@ -186,8 +195,11 @@ void exhausted_push(sharc::Core &core, Entry entry, std::uint8_t depth) {
         "A push near overflow changed state before refusing the packet");
 }
 
-void paired_stack_push(sharc::Core &core, Entry entry) {
-  entry.pc += paired_push_offset * entry.width;
+enum class CacheAction : std::uint8_t { retain, flush };
+
+void paired_stack_push(sharc::Core &core, Entry entry, CacheAction cache) {
+  const bool flushing = cache == CacheAction::flush;
+  entry.pc += (flushing ? paired_push_flush_offset : paired_push_offset) * entry.width;
   auto initial = initialize(core, entry, 1);
   initial.status_depth = 1;
   initial.status_stack[0] = {.astat_x = 2, .astat_y = 8};
@@ -196,6 +208,11 @@ void paired_stack_push(sharc::Core &core, Entry entry) {
   initial.pe[0].astat = 1;
   initial.pe[1].astat = 4;
   core.set_registers(initial);
+  if (flushing) {
+    check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+          "The combined push fixture did not fill the cache");
+    entry.pc += entry.width;
+  }
   const auto before = core.registers();
   const auto snapshot = core.save();
   const auto next = entry.pc + entry.width;
@@ -215,10 +232,12 @@ void paired_stack_push(sharc::Core &core, Entry entry) {
   check(pushed.pc_stack_pointer == 2 && pushed.pc_stack == pc_cells && pushed.status_depth == 2 &&
             pushed.status_stack == status_cells && pushed.pc == next &&
             pushed.mode1 == enable_interrupts && pushed.mmask == saturating_alu &&
-            pushed.pe[0].stky == untouched_sticky && pushed.irptl == before.irptl,
+            pushed.pe[0].stky == untouched_sticky && pushed.irptl == before.irptl &&
+            core.instruction_cache().invalidation_pending == flushing,
         "The combined push lost either frame or applied the wrong mode mask");
   check(completed(core.run(1), 1, 2) &&
-            core.registers().pe[0].data[0][0] == (std::uint64_t{next} << 8),
+            core.registers().pe[0].data[0][0] == (std::uint64_t{next} << 8) &&
+            (!flushing || core.instruction_cache().known_empty),
         "PUSH STS must hold Decode once while the follower reads the new PCSTK");
   check(completed(core.run(1), 1, 1) && completed(core.run(1), 1, 2),
         "The combined pop lost its single Decode hold");
@@ -229,23 +248,32 @@ void paired_stack_push(sharc::Core &core, Entry entry) {
         "The pair did not restore the prior live frames and retain the backing cells");
   const auto final = core.state();
   core.restore(snapshot);
-  check(completed(core.run(4), 4, 6) && core.state() == final,
+  check(completed(core.run(4), 4, 6) && core.state() == final &&
+            (!flushing || core.instruction_cache().known_empty),
         "Grouped replay changed the combined stack push or pop");
 }
 
-void exhausted_paired_push(sharc::Core &core, Entry entry, bool pc_limit) {
-  entry.pc += paired_push_offset * entry.width;
+void exhausted_paired_push(sharc::Core &core, Entry entry, bool pc_limit, CacheAction cache) {
+  const bool flushing = cache == CacheAction::flush;
+  entry.pc += (flushing ? paired_push_flush_offset : paired_push_offset) * entry.width;
   auto initial = initialize(core, entry, pc_limit ? full - 2 : 0);
   if (!pc_limit) { initial.status_depth = sharc::Registers::status_stack_capacity; }
   initial.mode1 = saturating_alu;
   initial.mmask = saturating_alu;
   core.set_registers(initial);
+  if (flushing) {
+    check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+          "The refusal fixture did not fill the cache");
+    entry.pc += entry.width;
+  }
   const auto before = core.registers();
   const auto progress = core.state().progress;
   const auto result = core.run(1);
+  const auto instruction = flushing ? push_pc_status_flush : push_pc_and_status;
   check(result.has_fault && result.progress == sharc::Progress{} &&
-            result.fault.address == entry.pc && result.fault.instruction == push_pc_and_status &&
-            core.registers() == before && core.state().progress == progress,
+            result.fault.address == entry.pc && result.fault.instruction == instruction &&
+            core.registers() == before && core.state().progress == progress &&
+            !core.instruction_cache().invalidation_pending,
         "Either exhausted stack must refuse the complete push before effects");
 }
 
@@ -401,9 +429,11 @@ int main(int argc, char **argv) {
         plain_push(core, entry, 1);
         exhausted_push(core, entry, full - 2);
         exhausted_push(core, entry, full);
-        paired_stack_push(core, entry);
-        exhausted_paired_push(core, entry, false);
-        exhausted_paired_push(core, entry, true);
+        for (const auto cache : {CacheAction::retain, CacheAction::flush}) {
+          paired_stack_push(core, entry, cache);
+          exhausted_paired_push(core, entry, false, cache);
+          exhausted_paired_push(core, entry, true, cache);
+        }
         stack_and_flush(core, entry, PcStackAction::pop);
         stack_and_flush(core, entry, PcStackAction::push);
         exhausted_push_flush(core, entry);
