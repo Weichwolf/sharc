@@ -477,7 +477,11 @@ for its usual one clock. Adding FLUSH CACHE starts the same invalidation
 deadline on that issue clock. The held follower can observe the pushed PC
 after either cache delay. A full status or PC stack refuses all effects.
 Installed fixtures check the untagged successor, saved MODE1 and ASTAT lanes,
-retained cells after the paired pop and grouped replay.
+retained cells after the paired pop and grouped replay. A settled linear
+packet can also push LOOP and PCSTK together, or push all three stacks
+when the loop stacks start empty. The installed fixtures check distinct raw
+loop cells, the status Decode hold,
+cache deadlines and refusal before any effect if a required stack is full.
 See Programming Reference 2.4, section 9-70.
 
 Classic and full-width VISA Type 20a POP PCSTK move the PC stack pointer

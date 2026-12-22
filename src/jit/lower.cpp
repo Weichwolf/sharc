@@ -635,11 +635,12 @@ constexpr auto pop_loop_bit = pop_loop_word ^ stack_cache_prefix;
 constexpr auto push_status_bit = push_status_word ^ stack_cache_prefix;
 constexpr auto pop_status_bit = pop_status_word ^ stack_cache_prefix;
 constexpr auto pop_pc_bit = pop_pc_word ^ stack_cache_prefix;
+constexpr auto push_pc_bit = push_pc_word ^ stack_cache_prefix;
 
 bool explicit_loop_stack_operation(const Instruction &op) {
   if (op.type != stack_cache_type) { return false; }
   const auto word = op.word & ~flush_cache_bit;
-  return (word & ~push_status_bit) == push_loop_word ||
+  return (word & ~(push_status_bit | push_pc_bit)) == push_loop_word ||
          (word & ~(pop_status_bit | pop_pc_bit)) == pop_loop_word;
 }
 
@@ -660,7 +661,7 @@ bool pops_pc(const Instruction &op) {
 }
 
 bool pushes_pc(const Instruction &op) {
-  const auto word = op.word & ~flush_cache_bit;
+  const auto word = ordinary_stack_word(op);
   return op.type == stack_cache_type && (word == push_pc_word || word == push_pc_status_word);
 }
 
@@ -7734,18 +7735,16 @@ void Lowering::stack_control_instruction(Values &values,
                                          const Instruction &op,
                                          bool partial,
                                          llvm::Value *stall) {
-  if (pushes_pc(op)) {
-    guard_explicit_pc_push(values, op, partial);
-    if (status_stack_operation(op)) { status_stack_instruction(values, op, partial, stall); }
-    push_pc(values, builder_.getInt32(next_pc(op)));
-    return;
-  }
   auto *loop =
       explicit_loop_stack_operation(op) ? guard_explicit_loop_stack(values, op, partial) : nullptr;
+  const bool push_pc_frame = pushes_pc(op);
+  if (push_pc_frame) { guard_explicit_pc_push(values, op, partial); }
   auto *pc = pops_pc(op) ? guard_explicit_pc_pop(values, op, partial) : nullptr;
   if (status_stack_operation(op)) { status_stack_instruction(values, op, partial, stall); }
   if (loop != nullptr) { move_loop_stack(values, loop, (op.word & push_loop_bit) != 0); }
-  if (pc != nullptr) {
+  if (push_pc_frame) {
+    push_pc(values, builder_.getInt32(next_pc(op)));
+  } else if (pc != nullptr) {
     values[pc_stack_depth_value] = builder_.CreateSub(pc, builder_.getInt32(1));
     stack_status(values);
   }
