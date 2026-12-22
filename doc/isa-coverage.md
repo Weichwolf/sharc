@@ -447,6 +447,13 @@ counts, snapshots and precise refusal at the stack limits. The instructions
 may include FLUSH CACHE. The flush starts only after the stack operation
 retires. Other combined stack opcodes and hardware overflow effects remain open.
 
+Standalone Classic and full-width VISA Type 20a PUSH LOOP and POP LOOP
+move both loop stack pointers together when no hardware loop is active.
+The raw address and counter cells, PC stack and LCNTR are preserved.
+Installed fixtures check exposed cells, empty readback, the empty STKYx
+flag, bounded execution, exact snapshot replay and precise empty-pop
+refusal. Active sequencer reconstruction and loop overflow effects remain open.
+
 Classic and full-width VISA Type 20a POP PCSTK move the PC stack pointer
 and retain the stored cells. POP PCSTK with FLUSH CACHE retires both
 operations together. Installed tests check an immediately following PCSTK

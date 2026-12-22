@@ -161,6 +161,8 @@ constexpr std::uint64_t flush_cache_bit = std::uint64_t{1} << 33;
 constexpr std::uint64_t flush_cache_word = 0x170200000000;
 constexpr std::uint64_t push_status_word = 0x172000000000;
 constexpr std::uint64_t pop_status_word = 0x171000000000;
+constexpr std::uint64_t push_loop_word = 0x178000000000;
+constexpr std::uint64_t pop_loop_word = 0x174000000000;
 constexpr std::uint64_t pop_pc_word = 0x170400000000;
 constexpr auto pop_pc_status_word = pop_pc_word | pop_status_word;
 constexpr unsigned direct_branch_type = 8;
@@ -604,19 +606,38 @@ bool loads_mode_from_memory(const Instruction &op) {
   return loads_scalar_from_memory(op, mode1_ureg);
 }
 
-bool status_stack_operation(const Instruction &op) {
+constexpr std::uint64_t stack_cache_prefix = 0x170000000000;
+constexpr auto push_loop_bit = push_loop_word ^ stack_cache_prefix;
+constexpr auto pop_loop_bit = pop_loop_word ^ stack_cache_prefix;
+constexpr auto push_status_bit = push_status_word ^ stack_cache_prefix;
+constexpr auto pop_status_bit = pop_status_word ^ stack_cache_prefix;
+constexpr auto pop_pc_bit = pop_pc_word ^ stack_cache_prefix;
+
+bool explicit_loop_stack_operation(const Instruction &op) {
+  if (op.type != stack_cache_type) { return false; }
   const auto word = op.word & ~flush_cache_bit;
+  return (word & ~push_status_bit) == push_loop_word ||
+         (word & ~(pop_status_bit | pop_pc_bit)) == pop_loop_word;
+}
+
+std::uint64_t ordinary_stack_word(const Instruction &op) {
+  const auto word = op.word & ~flush_cache_bit;
+  return explicit_loop_stack_operation(op) ? word & ~(push_loop_bit | pop_loop_bit) : word;
+}
+
+bool status_stack_operation(const Instruction &op) {
+  const auto word = ordinary_stack_word(op);
   return op.type == stack_cache_type &&
          (word == push_status_word || word == pop_status_word || word == pop_pc_status_word);
 }
 
 bool pops_pc(const Instruction &op) {
-  const auto word = op.word & ~flush_cache_bit;
+  const auto word = ordinary_stack_word(op);
   return op.type == stack_cache_type && (word == pop_pc_word || word == pop_pc_status_word);
 }
 
 bool pops_status(const Instruction &op) {
-  const auto word = op.word & ~flush_cache_bit;
+  const auto word = ordinary_stack_word(op);
   return op.type == stack_cache_type && (word == pop_status_word || word == pop_pc_status_word);
 }
 
@@ -778,7 +799,8 @@ bool inactive_emulator_idle(const Instruction &op) {
 bool flush_cache(const Instruction &op) {
   return op.type == stack_cache_type &&
          (op.word == flush_cache_word ||
-          ((op.word & flush_cache_bit) != 0 && (status_stack_operation(op) || pops_pc(op))));
+          ((op.word & flush_cache_bit) != 0 &&
+           (status_stack_operation(op) || pops_pc(op) || explicit_loop_stack_operation(op))));
 }
 
 bool program_data_access(const Instruction &op) {
@@ -1548,13 +1570,15 @@ bool visa_classic_lowering(const Instruction &op) {
          op.type == register_offset_memory_type || op.type == immediate_offset_memory_type ||
          op.type == immediate_move_type || op.type == index_modify_type ||
          op.type == immediate_shift_type || op.type == system_bit_type || op.type == nop_type ||
-         status_stack_operation(op) || pops_pc(op) || flush_cache(op);
+         status_stack_operation(op) || pops_pc(op) || flush_cache(op) ||
+         explicit_loop_stack_operation(op);
 }
 
 void validate_classic_fields(const Instruction &instruction, std::string_view identity) {
   if ((instruction.type == nop_type && instruction.word == 0) || idle(instruction) ||
       inactive_emulator_idle(instruction) || flush_cache(instruction) ||
-      (status_stack_operation(instruction) || pops_pc(instruction))) {
+      status_stack_operation(instruction) || pops_pc(instruction) ||
+      explicit_loop_stack_operation(instruction)) {
     return;
   }
   if (instruction.type == index_modify_type) { return; }
@@ -2499,6 +2523,13 @@ private:
                            const LoopShape &shape,
                            HardwareTurnPlan plan);
   void loop_push(Values &values, const Instruction &op, bool partial);
+  [[nodiscard]] llvm::Value *
+  guard_explicit_loop_stack(const Values &values, const Instruction &op, bool partial);
+  void move_loop_stack(Values &values, llvm::Value *depth, bool push);
+  void stack_control_instruction(Values &values,
+                                 const Instruction &op,
+                                 bool partial,
+                                 llvm::Value *stall);
   [[nodiscard]] bool delayed_idle_jump(const Instruction &op) const;
   void guard_deferred_loop(const Values &values, const Instruction &op, bool partial);
   void suspend_short_parent(Values &values,
@@ -4787,15 +4818,8 @@ void Lowering::instruction(Values &values,
     return;
   }
   if (!branch(op)) { values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op)); }
-  if (pops_pc(op)) {
-    auto *depth = guard_explicit_pc_pop(values, op, partial);
-    if (pops_status(op)) { status_stack_instruction(values, op, partial, stall); }
-    values[pc_stack_depth_value] = builder_.CreateSub(depth, builder_.getInt32(1));
-    stack_status(values);
-    return;
-  }
-  if (status_stack_operation(op)) {
-    status_stack_instruction(values, op, partial, stall);
+  if (op.type == stack_cache_type) {
+    stack_control_instruction(values, op, partial, stall);
     return;
   }
   if (writes_mode(op) || writes_flag_value(op) || writes_mode2(op)) {
@@ -7534,6 +7558,69 @@ void Lowering::plan_overlapping_loop_fetches(const LoopMap &shapes) {
       shifted_fetches_.insert(parent->first);
     }
   }
+}
+
+void Lowering::stack_control_instruction(Values &values,
+                                         const Instruction &op,
+                                         bool partial,
+                                         llvm::Value *stall) {
+  auto *loop =
+      explicit_loop_stack_operation(op) ? guard_explicit_loop_stack(values, op, partial) : nullptr;
+  auto *pc = pops_pc(op) ? guard_explicit_pc_pop(values, op, partial) : nullptr;
+  if (status_stack_operation(op)) { status_stack_instruction(values, op, partial, stall); }
+  if (loop != nullptr) { move_loop_stack(values, loop, (op.word & push_loop_bit) != 0); }
+  if (pc != nullptr) {
+    values[pc_stack_depth_value] = builder_.CreateSub(pc, builder_.getInt32(1));
+    stack_status(values);
+  }
+}
+
+llvm::Value *
+Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op, bool partial) {
+  const bool push = (op.word & push_loop_bit) != 0;
+  auto *address_depth = load(8, loop_address_depth_slot);
+  auto *counter_depth = load(8, loop_counter_depth_slot);
+  auto *synchronized = builder_.CreateICmpEQ(address_depth, counter_depth);
+  auto *depth = builder_.CreateZExt(address_depth, builder_.getInt32Ty());
+  auto *valid_depth = push ? builder_.CreateICmpULT(depth, builder_.getInt32(loop_stack_capacity))
+                           : builder_.CreateIsNotNull(depth);
+  // Explicit stack cells can be inspected before any hardware loop is armed.
+  // Moving an active sequencer frame requires its pipeline continuation.
+  llvm::Value *quiet = builder_.getTrue();
+  for (auto *pending : {load(64, delayed_target_slot),
+                        load(64, loop_refill_slot),
+                        load(32, loop_retarget_slot),
+                        load(64, return_loop_tail_slot),
+                        load(64, short_counted_tail_slot),
+                        load(64, short_parent_tail_slot),
+                        short_word(short_remaining),
+                        short_word(short_parent_remaining),
+                        short_word(short_addresses)}) {
+    quiet = builder_.CreateAnd(quiet, builder_.CreateIsNull(pending));
+  }
+  for (std::uint32_t index = 0; index < loop_stack_capacity; ++index) {
+    auto *frame = builder_.CreateLoad(builder_.getInt32Ty(),
+                                      loop_cell(loop_frames_slot, builder_.getInt32(index)));
+    auto *clear_frame = builder_.CreateIsNull(frame);
+    auto *clear_tail = builder_.CreateIsNull(load(64, counted_tail_slot + index));
+    quiet = builder_.CreateAnd(quiet, builder_.CreateAnd(clear_frame, clear_tail));
+  }
+  instruction_guard(values,
+                    op,
+                    builder_.CreateAnd(synchronized, builder_.CreateAnd(valid_depth, quiet)),
+                    partial,
+                    NativeExit::unsupported_loop_stack);
+  return depth;
+}
+
+void Lowering::move_loop_stack(Values &values, llvm::Value *depth, bool push) {
+  auto *next = push ? builder_.CreateAdd(depth, builder_.getInt32(1))
+                    : builder_.CreateSub(depth, builder_.getInt32(1));
+  auto *raw = builder_.CreateTrunc(next, builder_.getInt8Ty());
+  store(raw, loop_address_depth_slot);
+  store(raw, loop_counter_depth_slot);
+  builder_.CreateStore(builder_.getInt32(0), loop_cell(loop_frames_slot, push ? depth : next));
+  loop_status(values, next);
 }
 
 void Lowering::loop_push(Values &values, const Instruction &op, bool partial) {
