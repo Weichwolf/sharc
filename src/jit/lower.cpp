@@ -12317,12 +12317,24 @@ bool compact_visa_reaches_pc_wrap(const InstructionMap &code) {
   return false;
 }
 
+bool full_width_visa_redirect(const InstructionMap &code, const Instruction &jump) {
+  const auto &first = *code.at(next_pc(jump));
+  const auto &second = *code.at(next_pc(first));
+  const auto &target = *code.at(branch_target(jump));
+  return jump.bits == full_instruction_bits && first.bits == full_instruction_bits &&
+         second.bits == full_instruction_bits && target.bits == full_instruction_bits;
+}
+
 void validate_mixed_visa_reads(const InstructionMap &code,
                                const Instruction &observer,
                                std::string_view identity) {
   // A contiguous predecessor can reach parcel zero from the top of PC space.
   std::optional<std::uint32_t> previous_next{0U};
   auto full_width_prefix = !compact_visa_reaches_pc_wrap(code);
+  const auto has_redirect = std::ranges::any_of(code, [](const auto &entry) {
+    const auto &op = *entry.second;
+    return op.instruction_set == InstructionSet::visa && branch(op);
+  });
   for (const auto &entry : code) {
     const auto &op = *entry.second;
     if (op.instruction_set != InstructionSet::visa) {
@@ -12334,10 +12346,14 @@ void validate_mixed_visa_reads(const InstructionMap &code,
     previous_next = next_pc(op);
     const auto reg = data_source_register(op);
     // Table 4-2 applies before a compact packet reaches the alignment buffer.
-    if (reg == faddr_register && (!full_width_prefix || !declared_visa_full_fetch(code, op))) {
+    if (reg == faddr_register &&
+        (has_redirect || !full_width_prefix || !declared_visa_full_fetch(code, op))) {
       reject(
           op, identity, FaultReason::unsupported_instruction, "Mixed VISA FADDR needs IAB timing");
     }
+    // Table 4-7 places a freshly fetched full-width target in Decode
+    // during the second slot. The untaken path uses the declared widths.
+    if (branch(op) && full_width_prefix && full_width_visa_redirect(code, op)) { continue; }
     if (!linear_mixed_pipeline_packet(op)) {
       reject(observer,
              identity,
@@ -12374,7 +12390,7 @@ void validate_visa_pipeline_reads(const InstructionMap &code, std::string_view i
   if (std::ranges::any_of(code, [&](const auto &entry) {
         const auto &op = *entry.second;
         if (op.instruction_set != InstructionSet::visa) { return false; }
-        if (branch(op)) { return mixed || !qualified_visa_pipeline_jump(code, op); }
+        if (branch(op)) { return !qualified_visa_pipeline_jump(code, op); }
         return idle(op) || loop_setup(op) || flush_cache(op) || program_data_access(op);
       })) {
     reject(*observer->second,
