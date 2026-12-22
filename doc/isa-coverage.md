@@ -1717,6 +1717,13 @@ The missed fetch samples one word earlier and extends the following
 execute interval by one CCLK. SISD and SIMD fixtures check both addresses,
 EMUCLK, exact replay, empty cache and refusal with cache enabled in both
 numerical modes. See the independent cache-conflict observations below.
+Classic Type 3a postmodified normal-word PM stores use the same qualified
+fetch miss with an internal indexed address and effective CADIS. The
+address stage accounts for the miss when both predicates are false.
+Installed cases check all SIMD predicate pairs, both sampled addresses,
+the shared DAG update, EMUCLK and exact replay. BR8 qualifies the effective
+PM address and preserves the raw index update. External effective
+addresses refuse before changing architectural state.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

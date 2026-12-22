@@ -2,6 +2,7 @@
 #include "../support/check.hpp"
 #include "../support/isa.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
@@ -2355,6 +2356,118 @@ void verify_linear_visa_iab(const sharc::CompileOptions &options,
         "Refusing an ambiguous Fetch1 entry lost the issuing instruction");
 }
 
+constexpr std::uint32_t indexed_pm_entry = 0x88200;
+constexpr std::uint64_t indexed_pm_clock = 0x65100;
+constexpr std::uint32_t reverse_pm_index = 1U;
+
+struct IndexedPmCase {
+  unsigned sample_offset;
+  unsigned predicates;
+  bool reversed{};
+  bool external{};
+};
+
+void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, IndexedPmCase input) {
+  constexpr auto cadis = 1U << 4;
+  constexpr std::uint32_t external_address = 0x200000;
+  constexpr std::uint32_t reversed_internal = 0x9000; // Bit-reversed representation of 0x90000.
+  const auto index = input.reversed ? 8U : 9U;
+  constexpr unsigned modifier = 11;
+  constexpr std::uint32_t stride = 2;
+  const auto ordinary = input.external ? external_address : dm_base;
+  const auto reversed = input.external ? dm_base : reversed_internal;
+  const auto address = input.reversed ? reversed : ordinary;
+  core.reset(indexed_pm_entry);
+  auto initial = core.registers();
+  initial.emuclk = indexed_pm_clock;
+  initial.mode1 = simd | (input.reversed ? reverse_pm_index : 0U);
+  initial.mode2 = cadis;
+  initial.dag[0][index].index = address;
+  initial.dag[0][modifier].modifier = stride;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    initial.pe[lane].astat = (input.predicates & (1U << lane)) != 0 ? zero : 0U;
+  }
+  core.set_registers(initial);
+  ram.fill(untouched_word);
+  const auto beginning = core.save();
+  const auto clock = core.state().progress.base_cycles;
+  check(fixture::completed(core.run(1), 1, 1), "The PM fixture did not reach its store");
+  const auto pending = core.state();
+  const auto effect = core.run(1);
+  if (input.external) {
+    check(effect.has_fault && effect.fault.reason == sharc::FaultReason::unsupported_feature &&
+              effect.fault.address == indexed_pm_entry + 1 &&
+              effect.progress == sharc::Progress{} && core.registers() == pending.registers &&
+              core.state().progress == pending.progress && ram[0] == untouched_word,
+          "An external postmodified PM store changed state before refusal");
+    return;
+  }
+  const auto advanced = input.predicates == 0 ? address : address + stride;
+  const auto sample = indexed_pm_entry + input.sample_offset;
+  check(fixture::completed(effect, 1, 2) && core.registers().dag[0][index].index == advanced &&
+            ram[0] == ((input.predicates & 1U) != 0 ? sample : untouched_word) &&
+            ram[1] == ((input.predicates & 2U) != 0 ? sample : untouched_word) &&
+            ram[2] == untouched_word && core.instruction_cache().known_empty,
+        "The PM fetch conflict changed lane selection, the sample or the shared modifier");
+  check(fixture::completed(core.run(1), 1, 1) &&
+            core.registers().pe[0].data[0][1] == ((indexed_pm_clock + 3) << raw_bits),
+        "A postmodified PM store lost the fetch stall before the following execute cycle");
+  const auto finished = core.state();
+  const auto written = ram;
+  core.restore(beginning);
+  ram.fill(untouched_word);
+  check(fixture::completed(core.run_until(clock + 4), 3, 4) && core.state() == finished &&
+            ram == written,
+        "The indexed PM store changed on replay from before the fetch conflict");
+}
+
+void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
+                                bool prepare_only,
+                                bool install_only) {
+  constexpr std::uint64_t read_before = 0x76be80000000;    // R0 = EMUCLK.
+  constexpr std::uint64_t read_after = 0x76be80800000;     // R1 = EMUCLK.
+  constexpr std::uint64_t postmod_fetch = 0x52c1b0000000;  // IF EQ PM(I9,M11) = FADDR.
+  constexpr std::uint64_t postmod_decode = 0x52c1b0800000; // IF EQ PM(I9,M11) = DADDR.
+  constexpr auto dag_index_low = std::uint64_t{1} << 41;
+
+  struct StoreForm {
+    std::uint64_t word;
+    unsigned offset;
+    bool reversed{};
+  };
+
+  constexpr std::array stores{
+      StoreForm{.word = postmod_fetch, .offset = 4U},
+      StoreForm{.word = postmod_decode, .offset = 2U},
+      StoreForm{.word = postmod_fetch & ~dag_index_low, .offset = 4U, .reversed = true}};
+  auto indexed_options = options;
+  indexed_options.mode1_contexts = std::vector{simd, simd | reverse_pm_index};
+  for (const auto &[store, offset, reversed] : stores) {
+    fixture::Program program(std::array{read_before, store, read_after, nop, nop, nop},
+                             indexed_pm_entry);
+    auto region = fixture::normal_region(dm_base, dm_cells, dm_id);
+    region.space = sharc::MemorySpace::program;
+    program.code.variants.front().layout.regions.push_back(region);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, indexed_options));
+      continue;
+    }
+    const auto image = sharc::Core::compile(program.code, indexed_options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    for (unsigned predicates = 0; predicates < 4; ++predicates) {
+      check_uncached_indexed_pm(
+          core, ram, {.sample_offset = offset, .predicates = predicates, .reversed = reversed});
+    }
+    check_uncached_indexed_pm(
+        core,
+        ram,
+        {.sample_offset = offset, .predicates = 1, .reversed = reversed, .external = true});
+  }
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
@@ -2372,6 +2485,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_pipeline_compute(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_uncached_pm_stores(options, prepare_only, install_only);
+  verify_uncached_indexed_pm(options, prepare_only, install_only);
   for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
     verify_pipeline_shift_programs(options, set, prepare_only, install_only);
     verify_pipeline_float_programs(options, set, prepare_only, install_only);
@@ -2408,6 +2522,18 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   }
 }
 
+auto focused_check(std::string_view command) {
+  constexpr std::array choices{
+      std::pair{std::string_view{"--visa-fetch-prefix"}, &verify_visa_fetch_prefix},
+      std::pair{std::string_view{"--uncached-pm"}, &verify_uncached_pm_stores},
+      std::pair{std::string_view{"--uncached-indexed-pm"}, &verify_uncached_indexed_pm},
+      std::pair{std::string_view{"--visa-delayed-decode"}, &verify_mixed_delay_decode},
+      std::pair{std::string_view{"--linear-visa-iab"}, &verify_linear_visa_iab}};
+  const auto *const selected = std::ranges::find_if(
+      choices, [command](const auto &choice) { return choice.first == command; });
+  return selected == choices.end() ? nullptr : selected->second;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -2416,31 +2542,12 @@ int main(int argc, char **argv) {
     const bool prepare_only = command == "--prepare-only";
     const bool install_only = command == "--install-only";
     const bool shifts_only = command == "--dm-shifts";
-    const bool prefixes_only = command == "--visa-fetch-prefix";
-    const bool pm_only = command == "--uncached-pm";
-    const bool delayed_decode_only = command == "--visa-delayed-decode";
-    const bool linear_iab_only = command == "--linear-visa-iab";
-    check(argc == 1 || prepare_only || install_only || shifts_only || prefixes_only || pm_only ||
-              delayed_decode_only || linear_iab_only,
+    const auto selected = focused_check(command);
+    check(argc == 1 || prepare_only || install_only || shifts_only || selected != nullptr,
           "Unexpected pipeline test option");
     for (const auto mode : fixture::numeric_modes) {
-      if (linear_iab_only) {
-        verify_linear_visa_iab(
-            {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
-        continue;
-      }
-      if (delayed_decode_only) {
-        verify_mixed_delay_decode(
-            {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
-        continue;
-      }
-      if (prefixes_only) {
-        verify_visa_fetch_prefix(
-            {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
-        continue;
-      }
-      if (pm_only) {
-        verify_uncached_pm_stores(
+      if (selected != nullptr) {
+        selected(
             {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
         continue;
       }
