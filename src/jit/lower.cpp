@@ -652,7 +652,8 @@ bool pops_pc(const Instruction &op) {
 }
 
 bool pushes_pc(const Instruction &op) {
-  return op.type == stack_cache_type && (op.word == push_pc_word || op.word == push_pc_status_word);
+  return op.type == stack_cache_type &&
+         ((op.word & ~flush_cache_bit) == push_pc_word || op.word == push_pc_status_word);
 }
 
 bool pops_status(const Instruction &op) {
@@ -817,9 +818,9 @@ bool inactive_emulator_idle(const Instruction &op) {
 
 bool flush_cache(const Instruction &op) {
   return op.type == stack_cache_type &&
-         (op.word == flush_cache_word ||
-          ((op.word & flush_cache_bit) != 0 &&
-           (status_stack_operation(op) || pops_pc(op) || explicit_loop_stack_operation(op))));
+         (op.word == flush_cache_word || ((op.word & flush_cache_bit) != 0 &&
+                                          (status_stack_operation(op) || pops_pc(op) ||
+                                           pushes_pc(op) || explicit_loop_stack_operation(op))));
 }
 
 bool program_data_access(const Instruction &op) {

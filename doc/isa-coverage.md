@@ -467,6 +467,10 @@ linear stream store the untagged successor address and increase PCSTKP.
 The qualified profile stops before the stack overflow interrupt boundary.
 Installed tests check both address units, occupied and empty entry, the
 following PCSTK read, exact replay and precise refusal near overflow.
+PUSH PCSTK with FLUSH CACHE also retires in that linear profile. The cache
+invalidation matures after one following instruction for an internal packet or
+two for an external packet. The fixtures check both clocks, the retained
+successor, snapshot replay and complete refusal at the PC stack limit.
 In the same linear profile, Type 20a can combine PUSH PCSTK with PUSH STS.
 The two frames retire together. PUSH STS applies MMASK and holds Decode
 for its usual one clock. Installed fixtures check the untagged successor,
