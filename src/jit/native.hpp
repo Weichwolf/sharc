@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
@@ -289,6 +290,15 @@ struct NativeUnit {
 struct LoopHandoff {
   std::uint32_t from{}, to{}, address{};
 };
+
+struct VisaPipelineSample {
+  std::uint32_t fetch1;
+  std::uint32_t decode;
+};
+
+using VisaPipelineSamples = std::map<std::uint32_t, VisaPipelineSample>;
+[[nodiscard]] VisaPipelineSamples
+linear_visa_pipeline_samples(const CodeImage &image, std::span<const Instruction> instructions);
 
 struct PreparedImage {
   CodeImage code;

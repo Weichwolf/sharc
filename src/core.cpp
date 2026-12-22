@@ -203,6 +203,7 @@ struct NativeImage::Impl {
   std::vector<FixedPointBranch> fixed_point_branches;
   std::vector<FixedFlagPoll> flag_polls;
   std::map<std::uint64_t, unsigned> compressed_widths;
+  detail::VisaPipelineSamples visa_pipeline;
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> units_by_entry;
 };
 
@@ -1178,6 +1179,7 @@ NativeImage Core::bind(const SemanticImage &image, const NativeSymbols &symbols)
   bound->register_steps = register_steps(decoded, bound->image->code);
   bound->fixed_point_branches = fixed_point_branches(decoded);
   bound->flag_polls = fixed_flag_polls(decoded);
+  bound->visa_pipeline = detail::linear_visa_pipeline_samples(bound->image->code, decoded);
   for (const auto &op : decoded) {
     if (op.instruction_set == InstructionSet::visa && op.bits < detail::full_instruction_bits) {
       bound->compressed_widths.emplace(instruction_key(op.variant, op.address),
@@ -1959,8 +1961,14 @@ void Core::Impl::observe_pipeline(Progress retired) {
   }
   const auto units = detail::fetch_address_units(state.instruction_set);
   if (state.instruction_set == InstructionSet::visa) {
-    registers.daddr = (registers.pc + units * detail::loop_decode_distance) & detail::maximum_pc;
-    registers.faddr = (registers.pc + units * detail::loop_fetch_distance) & detail::maximum_pc;
+    const auto sample = installed->visa_pipeline.find(registers.pc);
+    if (sample != installed->visa_pipeline.end()) {
+      registers.daddr = sample->second.decode;
+      registers.faddr = sample->second.fetch1;
+    } else {
+      registers.daddr = (registers.pc + units * detail::loop_decode_distance) & detail::maximum_pc;
+      registers.faddr = (registers.pc + units * detail::loop_fetch_distance) & detail::maximum_pc;
+    }
   }
   if (!interrupt_frames.empty()) { clear_in_service_latches(registers); }
   if (delayed_target == 0) {
