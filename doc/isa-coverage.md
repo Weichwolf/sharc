@@ -467,6 +467,12 @@ linear stream store the untagged successor address and increase PCSTKP.
 The qualified profile stops before the stack overflow interrupt boundary.
 Installed tests check both address units, occupied and empty entry, the
 following PCSTK read, exact replay and precise refusal near overflow.
+In the same linear profile, Type 20a can combine PUSH PCSTK with PUSH STS.
+The two frames retire together. PUSH STS applies MMASK and holds Decode
+for its usual one clock. Installed fixtures check the untagged successor,
+saved MODE1 and ASTAT lanes, retained cells after the paired pop, grouped
+replay and precise refusal when either stack cannot accept its frame.
+See Programming Reference 2.4, section 9-70.
 
 Classic and full-width VISA Type 20a POP PCSTK move the PC stack pointer
 and retain the stored cells. POP PCSTK with FLUSH CACHE retires both
