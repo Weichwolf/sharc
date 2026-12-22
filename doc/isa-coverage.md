@@ -468,9 +468,10 @@ the relevant Fetch1 samples. Active sequencer reconstruction and loop
 overflow effects remain open.
 The sole active long counted frame can also be discarded by one combined
 POP LOOP and POP PCSTK before Fetch1 in Classic and full-width VISA. The
-VISA body uses full-width packets. Installed fixtures check both pointer
-changes on the issue clock, preserved raw cells, continuation past the former
-endpoint in the current PC units and precise refusal at Fetch1.
+VISA loop can contain compact packets before the Fetch1 sample. Installed
+fixtures check the measured parcel boundary, both pointer changes on the issue
+clock, preserved raw cells, continuation past the former endpoint and precise
+refusal at Fetch1.
 The combined form can also discard the two nested Classic frames when its
 two untagged PC cells are the only PC stack entries and both retirement
 sites precede Fetch1. The fixture checks the preserved parent frame

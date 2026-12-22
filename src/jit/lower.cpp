@@ -7821,20 +7821,6 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
         !shape.contains(op.address) || offset >= fetch) {
       continue;
     }
-    if (visa) {
-      const auto start = addresses_.find(shape.start);
-      const auto end = addresses_.find(shape.end);
-      if (start == addresses_.end() || end == addresses_.end() || end->second < start->second ||
-          end->second - start->second + 1 != shape.length) {
-        continue;
-      }
-      const auto body = std::span(instructions_).subspan(start->second, shape.length);
-      if (!std::ranges::all_of(body, [](const Instruction &packet) {
-            return packet.bits == full_instruction_bits;
-          })) {
-        continue;
-      }
-    }
     auto *active = active_loop(values, shape).matches;
     single = builder_.CreateOr(single, active);
     if (!visa) {
