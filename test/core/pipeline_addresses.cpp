@@ -2435,33 +2435,43 @@ constexpr std::uint32_t indexed_pm_entry = 0x88200;
 constexpr std::uint64_t indexed_pm_clock = 0x65100;
 constexpr std::uint32_t reverse_pm_index = 1U;
 
+enum class IndexedPmAlu : std::uint8_t { none, add, subtract };
+
 struct IndexedPmCase {
   unsigned sample_offset;
   unsigned predicates;
   bool reversed{};
   bool preindexed{};
   bool external{};
-  bool with_add{};
+  IndexedPmAlu alu{};
 };
 
-constexpr unsigned indexed_pm_add_left = 4;
-constexpr unsigned indexed_pm_add_right = 5;
-constexpr unsigned indexed_pm_add_destination = 6;
-constexpr unsigned indexed_pm_add_operand = 3;
-constexpr std::uint64_t indexed_pm_add_initial = 0x52;
+constexpr unsigned indexed_pm_alu_left = 4;
+constexpr unsigned indexed_pm_alu_right = 5;
+constexpr unsigned indexed_pm_alu_destination = 6;
+constexpr unsigned indexed_pm_alu_operand = 3;
+constexpr std::uint64_t indexed_pm_alu_initial = 0x52;
 constexpr auto indexed_pm_add =
-    fixture::add(indexed_pm_add_destination, indexed_pm_add_left, indexed_pm_add_right) &
+    fixture::add(indexed_pm_alu_destination, indexed_pm_alu_left, indexed_pm_alu_right) &
     compute_field;
+constexpr std::uint64_t indexed_pm_subtract = 0x2645; // R6 = R4 - R5.
 
 void check_indexed_pm_compute(const sharc::Registers &registers, IndexedPmCase input) {
   for (unsigned lane = 0; lane < 2; ++lane) {
-    const bool compute = input.with_add && (input.predicates & (1U << lane)) != 0;
-    const auto expected =
-        compute ? (2U * indexed_pm_add_operand + lane) * one : indexed_pm_add_initial;
-    const auto expected_zero = !compute && (input.predicates & (1U << lane)) != 0 ? zero : 0U;
-    check(registers.pe[lane].data[0][indexed_pm_add_destination] == expected &&
+    const bool selected = (input.predicates & (1U << lane)) != 0;
+    auto expected = indexed_pm_alu_initial;
+    auto expected_zero = selected ? zero : 0U;
+    if (selected && input.alu == IndexedPmAlu::add) {
+      expected = (2U * indexed_pm_alu_operand + lane) * one;
+      expected_zero = 0;
+    }
+    if (selected && input.alu == IndexedPmAlu::subtract) {
+      expected = lane * one;
+      expected_zero = lane == 0 ? zero : 0U;
+    }
+    check(registers.pe[lane].data[0][indexed_pm_alu_destination] == expected &&
               (registers.pe[lane].astat & zero) == expected_zero,
-          "The PM address-stage conflict changed the parallel fixed addition");
+          "The PM address-stage conflict changed the parallel fixed ALU operation");
   }
 }
 
@@ -2487,9 +2497,9 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, IndexedPmCase in
   for (unsigned lane = 0; lane < 2; ++lane) {
     auto &peer = initial.pe[lane];
     peer.astat = (input.predicates & (1U << lane)) != 0 ? zero : 0U;
-    peer.data[0][indexed_pm_add_left] = (indexed_pm_add_operand + lane) * one;
-    peer.data[0][indexed_pm_add_right] = indexed_pm_add_operand * one;
-    peer.data[0][indexed_pm_add_destination] = indexed_pm_add_initial;
+    peer.data[0][indexed_pm_alu_left] = (indexed_pm_alu_operand + lane) * one;
+    peer.data[0][indexed_pm_alu_right] = indexed_pm_alu_operand * one;
+    peer.data[0][indexed_pm_alu_destination] = indexed_pm_alu_initial;
   }
   core.set_registers(initial);
   ram.fill(untouched_word);
@@ -2541,7 +2551,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
     unsigned offset;
     bool reversed{};
     bool preindexed{};
-    bool with_add{};
+    IndexedPmAlu alu{};
   };
 
   constexpr std::array stores{
@@ -2550,14 +2560,21 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
       StoreForm{.word = postmod_fetch & ~dag_index_low, .offset = 4U, .reversed = true},
       StoreForm{.word = postmod_fetch & ~postmodify, .offset = 4U, .preindexed = true},
       StoreForm{.word = postmod_decode & ~postmodify, .offset = 2U, .preindexed = true},
-      StoreForm{.word = postmod_fetch | indexed_pm_add, .offset = 4U, .with_add = true},
+      StoreForm{.word = postmod_fetch | indexed_pm_add, .offset = 4U, .alu = IndexedPmAlu::add},
       StoreForm{.word = (postmod_decode & ~postmodify) | indexed_pm_add,
                 .offset = 2U,
                 .preindexed = true,
-                .with_add = true}};
+                .alu = IndexedPmAlu::add},
+      StoreForm{.word = postmod_decode | indexed_pm_subtract,
+                .offset = 2U,
+                .alu = IndexedPmAlu::subtract},
+      StoreForm{.word = (postmod_fetch & ~postmodify) | indexed_pm_subtract,
+                .offset = 4U,
+                .preindexed = true,
+                .alu = IndexedPmAlu::subtract}};
   auto indexed_options = options;
   indexed_options.mode1_contexts = std::vector{simd, simd | reverse_pm_index};
-  for (const auto &[store, offset, reversed, preindexed, with_add] : stores) {
+  for (const auto &[store, offset, reversed, preindexed, alu] : stores) {
     fixture::Program program(std::array{read_before, store, read_after, nop, nop, nop},
                              indexed_pm_entry);
     auto region = fixture::normal_region(dm_base, dm_cells, dm_id);
@@ -2579,7 +2596,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
                                  .predicates = predicates,
                                  .reversed = reversed,
                                  .preindexed = preindexed,
-                                 .with_add = with_add});
+                                 .alu = alu});
     }
     check_uncached_indexed_pm(core,
                               ram,
@@ -2588,7 +2605,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
                                .reversed = reversed,
                                .preindexed = preindexed,
                                .external = true,
-                               .with_add = with_add});
+                               .alu = alu});
   }
 }
 
