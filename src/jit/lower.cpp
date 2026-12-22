@@ -937,6 +937,13 @@ std::uint32_t mode_write_successor_mask(const Instruction &op) {
       branch_condition(op) == true_condition) {
     return multiplier_swap_mode;
   }
+  if (op.type == conditional_compute_type && floating_compute(op.compute) &&
+      branch_condition(op) == true_condition) {
+    const auto operation = static_cast<FloatingOp>(op.compute.opcode);
+    if (operation == FloatingOp::fix || operation == FloatingOp::fix_scaled) {
+      return truncation_mode;
+    }
+  }
   // Literal register writes and absolute transfers do not use ALU saturation.
   // Other MODE1 bits can still select banks, lanes or transfer widths.
   if (op.type == immediate_move_type) { return saturation_mode; }
