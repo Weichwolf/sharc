@@ -1628,6 +1628,13 @@ full-width, and the contiguous prefix must contain no compact predecessor,
 including across the 24-bit PC wrap.
 Both numeric modes verify the 12-parcel Fetch1 sample and snapshot replay
 across the later compact packet. See Tables 4-2 and 4-3.
+A contiguous linear VISA stream in one internal SRAM block with one entry
+also admits 32-bit and 48-bit FADDR register reads after compact packets.
+The qualified stream has no data memory packets or transfers of control.
+The installed fixture distinguishes a new Fetch1 request from its retained
+address across backpressure, checks SIMD lanes and exposes the same phase
+through the stopped FADDR and DADDR registers. The test replays a bounded
+snapshot and refuses an ambiguous second entry.
 Classic and full-width VISA Type 5a admit the qualified reads alongside a
 fixed ALU operation. Installed fixtures compare original register operands,
 transfer write priority on an aliased destination, arithmetic flags, SISD

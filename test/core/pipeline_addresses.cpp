@@ -2271,6 +2271,90 @@ void verify_uncached_pm_stores(const sharc::CompileOptions &options,
   }
 }
 
+void verify_linear_visa_iab(const sharc::CompileOptions &options,
+                            bool prepare_only,
+                            bool install_only) {
+  constexpr std::uint32_t entry = 0x124400;
+  constexpr unsigned register_shift = 23;
+  constexpr std::uint64_t short_nop = 0x000100000000;
+  constexpr std::uint64_t packed_marker = std::uint64_t{0x3f} << 16;
+  constexpr auto fetch_r0 = read_fetch | packed_marker;
+  constexpr auto fetch_r1 = fetch_r0 | (std::uint64_t{1} << register_shift);
+  constexpr auto fetch_r2 = read_fetch | (std::uint64_t{2} << register_shift);
+  sharc::CodeSpan span;
+  for (unsigned i = 0; i < 3; ++i) { fixture::append(span, short_nop, fixture::Width::short_word); }
+  fixture::append(span, fetch_r0, fixture::Width::wide_word);
+  fixture::append(span, fixture::immediate(3, 1));
+  fixture::append(span, fetch_r1, fixture::Width::wide_word);
+  fixture::append(span, short_nop, fixture::Width::short_word);
+  fixture::append(span, fetch_r2);
+  constexpr unsigned prefetch_tail = 6;
+  for (unsigned i = 0; i < prefetch_tail; ++i) { fixture::append(span, nop); }
+  fixture::Program program(std::array{nop});
+  auto &variant = program.code.variants.front();
+  variant.spans.clear();
+  variant.entries = {entry};
+  fixture::add_visa_code(program, entry, span.parcels);
+  if (prepare_only) {
+    static_cast<void>(sharc::Core::lower(program.code, options));
+    return;
+  }
+  const auto image = sharc::Core::compile(program.code, options);
+  sharc::Core core(program.memory(), options.mode);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  if (install_only) { return; }
+  constexpr unsigned first_observation = 3;
+  constexpr unsigned initial_instructions = 6;
+  constexpr unsigned instruction_count = 8;
+  constexpr unsigned end_offset = 14;
+  constexpr unsigned mid_fetch = 21;
+  constexpr unsigned mid_decode = 14;
+  constexpr unsigned end_fetch = 27;
+  constexpr unsigned end_decode = 20;
+  // Table 4-3 permits one three-parcel request after opening space in the
+  // five-parcel buffer. At the second observation Fetch1 holds its last address.
+  constexpr std::array fetch_offsets{15U, 18U, 24U};
+  for (const auto mode : {0U, simd}) {
+    core.reset(entry, sharc::InstructionSet::visa);
+    auto registers = core.registers();
+    registers.mode1 = mode;
+    core.set_registers(registers);
+    const auto beginning = core.save();
+    const auto deadline = core.state().progress.base_cycles + instruction_count;
+    check(fixture::completed(
+              core.run(initial_instructions), initial_instructions, initial_instructions),
+          "Mixed VISA did not reach the held Fetch1 sample");
+    check(core.registers().faddr == entry + mid_fetch &&
+              core.registers().daddr == entry + mid_decode,
+          "Paused VISA state missed the projected Fetch1 or Decode address");
+    const auto midpoint = core.save();
+    constexpr auto remainder = instruction_count - initial_instructions;
+    check(fixture::completed(core.run(remainder), remainder, remainder),
+          "Mixed VISA did not resume to the full-width Fetch1 sample");
+    const auto final = core.state();
+    check(final.registers.faddr == entry + end_fetch && final.registers.daddr == entry + end_decode,
+          "The resumed VISA state lost its original fetch phase");
+    for (unsigned reg = 0; reg < fetch_offsets.size(); ++reg) {
+      const auto expected = std::uint64_t{entry + fetch_offsets[reg]} << raw_bits;
+      check(final.registers.pe[0].data[0][reg] == expected &&
+                final.registers.pe[1].data[0][reg] == (mode == simd ? expected : 0),
+            "Mixed VISA reported the wrong Fetch1 address or SIMD lane");
+    }
+    core.restore(midpoint);
+    check(fixture::completed(core.run(remainder), remainder, remainder) && core.state() == final,
+          "The paused VISA snapshot lost its original fetch phase");
+    core.restore(beginning);
+    check(final.registers.pc == entry + end_offset &&
+              fixture::completed(core.run_until(deadline), instruction_count, instruction_count) &&
+              core.state() == final,
+          "An absolute cycle bound changed the mixed VISA Fetch1 projection");
+  }
+  variant.entries.push_back(entry + first_observation);
+  const auto fault = fixture::refusal(program.code, "Mixed Fetch1 accepted a second entry");
+  check(fault.address == entry + first_observation && fault.instruction == fetch_r0,
+        "Refusing an ambiguous Fetch1 entry lost the issuing instruction");
+}
+
 void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_only) {
   const sharc::CompileOptions options{
       .mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}};
@@ -2284,6 +2368,7 @@ void verify_programs(sharc::ExecutionMode mode, bool prepare_only, bool install_
   verify_visa_mixed_pipeline(options, prepare_only, install_only);
   verify_mixed_delay_decode(options, prepare_only, install_only);
   verify_visa_fetch_prefix(options, prepare_only, install_only);
+  verify_linear_visa_iab(options, prepare_only, install_only);
   verify_visa_pipeline_compute(options, prepare_only, install_only);
   verify_pipeline_compute_programs(options, prepare_only, install_only);
   verify_uncached_pm_stores(options, prepare_only, install_only);
@@ -2334,10 +2419,16 @@ int main(int argc, char **argv) {
     const bool prefixes_only = command == "--visa-fetch-prefix";
     const bool pm_only = command == "--uncached-pm";
     const bool delayed_decode_only = command == "--visa-delayed-decode";
+    const bool linear_iab_only = command == "--linear-visa-iab";
     check(argc == 1 || prepare_only || install_only || shifts_only || prefixes_only || pm_only ||
-              delayed_decode_only,
+              delayed_decode_only || linear_iab_only,
           "Unexpected pipeline test option");
     for (const auto mode : fixture::numeric_modes) {
+      if (linear_iab_only) {
+        verify_linear_visa_iab(
+            {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);
+        continue;
+      }
       if (delayed_decode_only) {
         verify_mixed_delay_decode(
             {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{0U, simd}}, false, false);

@@ -1005,6 +1005,20 @@ miss stretched the execute interval to the successor. An installed-image
 comparison at `517befa` gave intervals of one cycle for both buses and
 retired the three-instruction sequence in three base cycles for both.
 
+### VISA Fetch1 after compact instructions
+
+The linear projection starts with two three-parcel bursts before Decode.
+Fetch1 can issue when the distance from the current Decode packet to the
+next burst fits the five-parcel IAB and one three-parcel pending burst.
+During backpressure the projected sample holds the last issued Fetch1
+address. On a linear stream this reproduces Programming Reference
+Tables 4-2 and 4-3 and four samples from the independently recorded
+ADSP-21489 CCES 2.12.1 core-facts probe. The native qualification uses a
+single internal SRAM block and one linear register-only entry. Redirects,
+block boundaries and instructions with device or memory interlocks require
+additional timing evidence.
+[Independent core-facts probe](https://github.com/ymatrix1/nd-matrix-1/blob/4ce76caf18e7d77127f1dd1db3588e9a1316a6df/docs/research/sharc-core-facts-probes.md)
+
 ### PC stack top writes
 
 Thirty-eight register and immediate write probes and 64 memory load

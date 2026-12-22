@@ -1305,8 +1305,7 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
   const bool pipeline_read =
       pipeline_address_register(move.source) && data_register(move.destination) && !move.swap &&
       pipeline_compute &&
-      (instruction.bits == full_instruction_bits ||
-       (instruction.bits == wide_instruction_bits && move.source == daddr_register));
+      (instruction.bits == full_instruction_bits || instruction.bits == wide_instruction_bits);
   const bool readable = ordinary_ureg(move.source) || move.source == px_register ||
                         readable_control_register(move.source) || pipeline_read;
   const bool writable = writable_ureg(move.destination) || writes_mode_value(instruction) ||
@@ -2072,7 +2071,8 @@ public:
            const NativeUnit &unit,
            const LoopPlan &loops,
            const DelayPlan &delays,
-           PipelineWrites writes)
+           PipelineWrites writes,
+           const VisaPipelineSamples &visa_pipeline_samples)
       : module_(module),
         memory_mode_(options.memory_mode),
         owner_io_boundaries_(options.owner_io_boundaries),
@@ -2096,6 +2096,7 @@ public:
         unit_(unit),
         variant_(variant),
         delays_(delays),
+        visa_pipeline_samples_(visa_pipeline_samples),
         loop_shapes_(loops.shapes),
         reentry_calls_(loops.reentry_calls),
         aborts_(loops.aborts),
@@ -2961,6 +2962,7 @@ private:
   const NativeUnit &unit_;
   const CodeVariant &variant_;
   const DelayPlan &delays_;
+  const VisaPipelineSamples &visa_pipeline_samples_;
   const LoopMap &loop_shapes_;
   const LoopMap &reentry_calls_;
   const LoopMap &aborts_;
@@ -3674,6 +3676,10 @@ std::optional<DelayedPipelineRead> Lowering::delayed_pipeline_read(const Instruc
 }
 
 std::uint32_t Lowering::linear_pipeline_address(const Instruction &op, unsigned reg) const {
+  if (reg == faddr_register && op.instruction_set == InstructionSet::visa) {
+    const auto sample = visa_pipeline_samples_.find(op.address);
+    if (sample != visa_pipeline_samples_.end()) { return sample->second.fetch1; }
+  }
   if (op.instruction_set == InstructionSet::visa && reg == daddr_register) {
     const auto following = addresses_.find(next_pc(op));
     if (following != addresses_.end()) {
@@ -12443,9 +12449,58 @@ bool full_width_visa_redirect(const InstructionMap &code, const Instruction &jum
          second.bits == full_instruction_bits && target.bits == full_instruction_bits;
 }
 
+VisaPipelineSamples project_visa_pipeline(const CodeVariant &variant, const InstructionMap &code) {
+  if (variant.entries.size() != 1 || !variant.interrupt_vectors.empty() || variant.deferred_loop ||
+      code.empty() || variant.entries.front() != code.begin()->first) {
+    return {};
+  }
+  constexpr std::uint32_t short_sram_start = 0x100000;
+  constexpr std::uint32_t short_sram_end = 0x200000;
+  constexpr std::uint32_t block_parcels = 0x40000;
+  const auto first = code.begin()->first;
+  const auto *const last = code.rbegin()->second;
+  const auto block_end = (first / block_parcels + 1) * block_parcels;
+  if (first < short_sram_start || last->address >= short_sram_end || next_pc(*last) > block_end) {
+    return {};
+  }
+  auto address = first;
+  for (const auto &op : code | std::views::values) {
+    if (op->address != address || op->instruction_set != InstructionSet::visa ||
+        !linear_mixed_pipeline_packet(*op) || single_memory_transfer(*op) ||
+        conditional_memory(*op) || op->compute.kind != ComputeKind::none) {
+      return {};
+    }
+    address = next_pc(*op);
+  }
+  constexpr auto burst = full_instruction_bits / short_instruction_bits;
+  constexpr auto buffer_and_prefetch = 5U + burst;
+  // Fetch1 and Fetch2 fill the first two bursts before the first Decode.
+  // At the same clock as Decode, Fetch1 can accept another burst once at
+  // most one pending burst and the five alignment-buffer parcels remain.
+  auto fetch = first + burst;
+  auto next_fetch = fetch + burst;
+  auto issuing = code.begin();
+  unsigned decoded{};
+  VisaPipelineSamples samples;
+  for (auto decode = code.begin(); decode != code.end(); ++decode, ++decoded) {
+    if (next_fetch + burst > block_end) { break; }
+    if (next_fetch - decode->first <= buffer_and_prefetch) {
+      fetch = next_fetch;
+      next_fetch += burst;
+    }
+    if (decoded < loop_decode_distance) { continue; }
+    if (fetch + burst <= address) {
+      samples.emplace(issuing->first, VisaPipelineSample{.fetch1 = fetch, .decode = decode->first});
+    }
+    ++issuing;
+  }
+  return samples;
+}
+
 void validate_mixed_visa_reads(const InstructionMap &code,
                                const Instruction &observer,
-                               std::string_view identity) {
+                               std::string_view identity,
+                               const VisaPipelineSamples &pipeline_samples) {
   // A contiguous predecessor can reach parcel zero from the top of PC space.
   std::optional<std::uint32_t> previous_next{0U};
   auto full_width_prefix = !compact_visa_reaches_pc_wrap(code);
@@ -12464,7 +12519,7 @@ void validate_mixed_visa_reads(const InstructionMap &code,
     previous_next = next_pc(op);
     const auto reg = data_source_register(op);
     // Table 4-2 applies before a compact packet reaches the alignment buffer.
-    if (reg == faddr_register &&
+    if (reg == faddr_register && !pipeline_samples.contains(op.address) &&
         (has_redirect || !full_width_prefix || !declared_visa_full_fetch(code, op))) {
       reject(
           op, identity, FaultReason::unsupported_instruction, "Mixed VISA FADDR needs IAB timing");
@@ -12494,7 +12549,9 @@ bool qualified_visa_pipeline_jump(const InstructionMap &code, const Instruction 
          declared_visa_decode_successors(code, *target->second);
 }
 
-void validate_visa_pipeline_reads(const InstructionMap &code, std::string_view identity) {
+void validate_visa_pipeline_reads(const InstructionMap &code,
+                                  std::string_view identity,
+                                  const VisaPipelineSamples &pipeline_samples) {
   const auto observer = std::ranges::find_if(code, [](const auto &entry) {
     const auto &op = *entry.second;
     return op.instruction_set == InstructionSet::visa &&
@@ -12516,7 +12573,7 @@ void validate_visa_pipeline_reads(const InstructionMap &code, std::string_view i
            FaultReason::unsupported_instruction,
            "VISA pipeline address requires linear code or a qualified full-width delayed JUMP");
   }
-  if (mixed) { validate_mixed_visa_reads(code, *observer->second, identity); }
+  if (mixed) { validate_mixed_visa_reads(code, *observer->second, identity, pipeline_samples); }
 }
 
 void plan_native_units(PreparedImage &image,
@@ -12566,6 +12623,24 @@ encode_module(llvm::Module &module, llvm::DIBuilder &debug, std::string_view ide
 }
 } // namespace
 
+VisaPipelineSamples linear_visa_pipeline_samples(const CodeImage &image,
+                                                 std::span<const Instruction> instructions) {
+  if (image.variants.size() != 1 || !image.transitions.empty() ||
+      std::ranges::none_of(instructions,
+                           [](const Instruction &op) {
+                             return op.instruction_set == InstructionSet::visa &&
+                                    data_source_register(op) == faddr_register;
+                           }) ||
+      std::ranges::none_of(instructions, [](const Instruction &op) {
+        return op.instruction_set == InstructionSet::visa && op.bits != full_instruction_bits;
+      })) {
+    return {};
+  }
+  InstructionMap code;
+  for (const auto &op : instructions) { code.emplace(op.address, &op); }
+  return project_visa_pipeline(image.variants.front(), code);
+}
+
 unsigned int fixed_point_branch_cycles(const Instruction &op) {
   if (op.type != direct_branch_type || call_branch_instruction(op) || loop_abort(op) ||
       delayed(op) || (op.word & clear_interrupt_branch) != 0 ||
@@ -12612,6 +12687,7 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
   }
   result->code = image;
   result->options = options;
+  const auto visa_pipeline = linear_visa_pipeline_samples(image, instructions);
   std::vector<Continuation> continuations;
   std::map<std::uint32_t, LoopPlan> variant_loops;
   std::map<std::uint32_t, DelayPlan> variant_delays;
@@ -12619,7 +12695,7 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
   for (const auto &variant : image.variants) {
     validate_memory_layout(variant, result->identity);
     const auto &code = variant_code[variant.id];
-    validate_visa_pipeline_reads(code, result->identity);
+    validate_visa_pipeline_reads(code, result->identity, visa_pipeline);
     variant_delays.emplace(variant.id, plan_delay_slots(code, result->identity));
     auto plan = validate_loop_bodies(code, result->identity);
     add_deferred_loop(variant, code, plan, result->identity);
@@ -12689,7 +12765,8 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
           unit,
           plan,
           delays,
-          pipeline_writes)
+          pipeline_writes,
+          visa_pipeline)
           .emit();
     }
     return encode_module(module, debug, result->identity);
