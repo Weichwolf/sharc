@@ -611,6 +611,7 @@ Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
 constraint in both execution modes.
 
 Classic and full-width VISA MODE2 writes can set, clear or toggle U64MAE.
+Absolute internal DM loads to MODE2 can also set and clear the monitor.
 The immediately following odd normal-word forced-long load observes the
 new monitor bit. Installed fixtures check the data pair, U64MA sticky bit,
 illegal-input latch, unaffected MODE2 bits and grouped snapshot replay.
