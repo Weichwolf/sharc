@@ -12671,22 +12671,33 @@ encode_module(llvm::Module &module, llvm::DIBuilder &debug, std::string_view ide
 }
 } // namespace
 
-VisaPipelineSamples linear_visa_pipeline_samples(const CodeImage &image,
-                                                 std::span<const Instruction> instructions) {
-  if (image.variants.size() != 1 || !image.transitions.empty() ||
-      std::ranges::none_of(instructions,
-                           [](const Instruction &op) {
-                             return op.instruction_set == InstructionSet::visa &&
-                                    data_source_register(op) == faddr_register;
-                           }) ||
-      std::ranges::none_of(instructions, [](const Instruction &op) {
-        return op.instruction_set == InstructionSet::visa && op.bits != full_instruction_bits;
+VisaPipelineByVariant linear_visa_pipeline_samples(const CodeImage &image,
+                                                   std::span<const Instruction> instructions) {
+  if (!image.transitions.empty() || std::ranges::none_of(instructions, [](const Instruction &op) {
+        return op.instruction_set == InstructionSet::visa &&
+               data_source_register(op) == faddr_register;
       })) {
     return {};
   }
-  InstructionMap code;
-  for (const auto &op : instructions) { code.emplace(op.address, &op); }
-  return project_visa_pipeline(image.variants.front(), code);
+  std::map<std::uint32_t, InstructionMap> code;
+  for (const auto &op : instructions) { code[op.variant].emplace(op.address, &op); }
+  VisaPipelineByVariant samples;
+  for (const auto &variant : image.variants) {
+    const auto &packets = code[variant.id];
+    const auto visa_read = [](const auto &item) {
+      const auto &op = *item.second;
+      return op.instruction_set == InstructionSet::visa &&
+             data_source_register(op) == faddr_register;
+    };
+    const auto compact = [](const auto &item) {
+      const auto &op = *item.second;
+      return op.instruction_set == InstructionSet::visa && op.bits != full_instruction_bits;
+    };
+    if (std::ranges::any_of(packets, visa_read) && std::ranges::any_of(packets, compact)) {
+      samples.emplace(variant.id, project_visa_pipeline(variant, packets));
+    }
+  }
+  return samples;
 }
 
 unsigned int fixed_point_branch_cycles(const Instruction &op) {
@@ -12735,7 +12746,7 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
   }
   result->code = image;
   result->options = options;
-  const auto visa_pipeline = linear_visa_pipeline_samples(image, instructions);
+  auto visa_pipeline = linear_visa_pipeline_samples(image, instructions);
   std::vector<Continuation> continuations;
   std::map<std::uint32_t, LoopPlan> variant_loops;
   std::map<std::uint32_t, DelayPlan> variant_delays;
@@ -12743,7 +12754,7 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
   for (const auto &variant : image.variants) {
     validate_memory_layout(variant, result->identity);
     const auto &code = variant_code[variant.id];
-    validate_visa_pipeline_reads(code, result->identity, visa_pipeline);
+    validate_visa_pipeline_reads(code, result->identity, visa_pipeline[variant.id]);
     variant_delays.emplace(variant.id, plan_delay_slots(code, result->identity));
     auto plan = validate_loop_bodies(code, result->identity);
     add_deferred_loop(variant, code, plan, result->identity);
@@ -12814,7 +12825,7 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
           plan,
           delays,
           pipeline_writes,
-          visa_pipeline)
+          visa_pipeline.at(unit.variant))
           .emit();
     }
     return encode_module(module, debug, result->identity);

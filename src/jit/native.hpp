@@ -297,7 +297,8 @@ struct VisaPipelineSample {
 };
 
 using VisaPipelineSamples = std::map<std::uint32_t, VisaPipelineSample>;
-[[nodiscard]] VisaPipelineSamples
+using VisaPipelineByVariant = std::map<std::uint32_t, VisaPipelineSamples>;
+[[nodiscard]] VisaPipelineByVariant
 linear_visa_pipeline_samples(const CodeImage &image, std::span<const Instruction> instructions);
 
 struct PreparedImage {
