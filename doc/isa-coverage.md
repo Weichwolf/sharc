@@ -1758,11 +1758,11 @@ sampled addresses, separate SIMD predicates and precise refusal when the
 effective address leaves internal PM. See Programming Reference 2.4,
 Figure 6-5 and page 4-103.
 Classic Type 3a indexed PM stores of FADDR or DADDR can pair the same
-qualified cache-disabled fetch miss with fixed register addition or
-subtraction. The instruction's saved predicate selects the arithmetic
-and store together. Installed fixtures check the result and zero flag in
-both SIMD lanes, the SRAM word, the fetch stall, and refusal before
-arithmetic when the effective address is external.
+qualified cache-disabled fetch miss with fixed register ADD, SUBTRACT,
+AND, OR or XOR. The instruction's saved predicate selects the ALU
+operation and store together. Installed fixtures check the result and
+zero flag in both SIMD lanes, the SRAM word, the fetch stall, and
+refusal before either effect when the effective address is external.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

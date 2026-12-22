@@ -1384,11 +1384,12 @@ bool uncached_pipeline_store(const Instruction &op) {
   const bool absolute = move.addressing == MemoryAddressing::absolute &&
                         move.address_operand >= internal_pipeline_first &&
                         move.address_operand < internal_pipeline_end;
-  const bool integer_add_or_subtract =
-      op.compute.kind == ComputeKind::alu &&
-      (op.compute.opcode == alu::add || op.compute.opcode == alu::subtract);
+  constexpr std::array fixed_opcodes{
+      alu::add, alu::subtract, alu::bit_and, alu::bit_or, alu::bit_xor};
+  const bool fixed_alu = op.compute.kind == ComputeKind::alu &&
+                         std::ranges::contains(fixed_opcodes, op.compute.opcode);
   const bool indexed = move.addressing != MemoryAddressing::absolute &&
-                       (op.compute.kind == ComputeKind::none || integer_add_or_subtract);
+                       (op.compute.kind == ComputeKind::none || fixed_alu);
   return move.space == MemorySpace::program && move.write && !move.force_long &&
          pipeline_address_register(move.reg) && op.address >= internal_pipeline_first &&
          op.address + loop_fetch_distance < internal_pipeline_end && (absolute || indexed);
