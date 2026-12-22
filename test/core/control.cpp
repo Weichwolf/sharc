@@ -8558,6 +8558,171 @@ void visa_code_alias() {
         "a changed VISA parcel was written without a prepared transition");
 }
 
+constexpr std::uint64_t explicit_loop_pop = 0x174000000000;
+
+void verify_explicit_loop_stack(sharc::Core &core, sharc::InstructionSet set, std::uint32_t entry) {
+  const auto step = set == sharc::InstructionSet::visa ? 3U : 1U;
+  constexpr auto loop_empty = 1U << 26;
+  constexpr auto saved_end = 0x30123456U;
+  constexpr auto saved_count = 0x87654321U;
+  constexpr auto saved_return = 0x1234U;
+  constexpr auto raw_shift = 8U;
+  constexpr auto empty_raw = std::uint64_t{0xffffffff} << raw_shift;
+  core.reset(entry, set);
+  auto initial = core.registers();
+  initial.loop_address_stack[0] = saved_end;
+  initial.loop_counter_stack[0] = saved_count;
+  initial.pc_stack_pointer = 1;
+  initial.pc_stack[0] = saved_return;
+  core.set_registers(initial);
+  const auto start = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().loop_address_depth == 1 &&
+            core.registers().loop_counter_depth == 1 &&
+            (core.registers().pe[0].stky & loop_empty) == 0,
+        "PUSH LOOP did not expose one synchronized loop stack cell");
+  check(fixture::completed(core.run(2), 2, 2) &&
+            core.registers().pe[0].data[0][0] == (std::uint64_t{saved_end} << raw_shift) &&
+            core.registers().pe[0].data[0][1] == (std::uint64_t{saved_count} << raw_shift),
+        "PUSH LOOP did not preserve the stored address or counter");
+  check(fixture::completed(core.run(3), 3, 3), "POP LOOP and readbacks did not retire");
+  const auto end = core.state();
+  check(end.registers.loop_address_depth == 0 && end.registers.loop_counter_depth == 0 &&
+            end.registers.loop_address_stack == initial.loop_address_stack &&
+            end.registers.loop_counter_stack == initial.loop_counter_stack &&
+            end.registers.pc_stack == initial.pc_stack &&
+            end.registers.pc_stack_pointer == initial.pc_stack_pointer &&
+            (end.registers.pe[0].stky & loop_empty) != 0 &&
+            end.registers.pe[0].data[0][2] == empty_raw &&
+            end.registers.pe[0].data[0][3] == empty_raw,
+        "POP LOOP lost a retained cell, changed PCSTK or exposed the wrong empty readback");
+  core.restore(start);
+  check(fixture::completed(core.run(6), 6, 6) && core.state() == end,
+        "Grouped loop stack effects differed after restoring the original snapshot");
+
+  constexpr unsigned pop_index = 3;
+  core.reset(entry + (step * pop_index), set);
+  const auto before = core.registers();
+  const auto fault = core.run(1);
+  check(fault.has_fault && fault.progress == sharc::Progress{} &&
+            fault.fault.instruction == explicit_loop_pop && core.registers() == before,
+        "An empty explicit pop changed a loop or PC stack cell");
+}
+
+void explicit_loop_stack_forms() {
+  constexpr std::array<std::uint64_t, 7> words{
+      0x178000000000,    // PUSH LOOP.
+      0x767f00000000,    // R0 = LADDR.
+      0x767f80800000,    // R1 = CURLCNTR.
+      explicit_loop_pop, // POP LOOP.
+      0x767f01000000,    // R2 = LADDR.
+      0x767f81800000,    // R3 = CURLCNTR.
+      0,
+  };
+  constexpr auto classic = fixture::code_address;
+  constexpr auto visa = 0x125100U;
+  constexpr auto long_visa_step = 3U;
+  constexpr auto pop_index = 3U;
+  fixture::Program program(words);
+  sharc::CodeSpan parcels;
+  for (const auto word : words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa, parcels.parcels);
+  program.code.variants.front().entries = {
+      classic, classic + pop_index, visa, visa + (pop_index * long_visa_step)};
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    verify_explicit_loop_stack(core, sharc::InstructionSet::isa, classic);
+    verify_explicit_loop_stack(core, sharc::InstructionSet::visa, visa);
+  }
+}
+
+constexpr std::uint64_t push_loop_status = 0x17a000000000;
+constexpr std::uint64_t pop_loop_status_pc_flush = 0x175600000000;
+
+void verify_combined_loop_stack(sharc::Core &core, sharc::InstructionSet set, std::uint32_t entry) {
+  constexpr auto addr_cell = 0x30123456U;
+  constexpr auto count_cell = 9U;
+  constexpr auto return_cell = 0x1234U;
+  constexpr auto astat_x = 1U;
+  constexpr auto astat_y = 2U;
+  const auto width = set == sharc::InstructionSet::visa ? 3U : 1U;
+  core.reset(entry, set);
+  auto registers = core.registers();
+  registers.loop_address_stack[0] = addr_cell;
+  registers.loop_counter_stack[0] = count_cell;
+  registers.pc_stack_pointer = 1;
+  registers.pc_stack[0] = return_cell;
+  registers.pe[0].astat = astat_x;
+  registers.pe[1].astat = astat_y;
+  core.set_registers(registers);
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().loop_address_depth == 1 &&
+            core.registers().loop_counter_depth == 1 && core.registers().status_depth == 1 &&
+            core.registers().pc_stack_pointer == 1 &&
+            core.registers().status_stack[0].astat_x == astat_x &&
+            core.registers().status_stack[0].astat_y == astat_y,
+        "PUSH LOOP and PUSH STS did not publish both sets of stack state together");
+  auto changed = core.registers();
+  changed.pe[0].astat = 0;
+  changed.pe[1].astat = 0;
+  core.set_registers(changed);
+  const auto before_pop = core.save();
+  const auto pop = core.run(1);
+  check(fixture::completed(pop, 1, 2),
+        "The combined pop missed the preceding PUSH STS Decode hold");
+  check(core.instruction_cache().invalidation_pending,
+        "The combined pop did not retire together with FLUSH CACHE");
+  const auto popped = core.state();
+  check(popped.registers.loop_address_depth == 0 && popped.registers.loop_counter_depth == 0 &&
+            popped.registers.status_depth == 0 && popped.registers.pc_stack_pointer == 0 &&
+            popped.registers.loop_address_stack[0] == addr_cell &&
+            popped.registers.loop_counter_stack[0] == count_cell &&
+            popped.registers.pc_stack[0] == return_cell &&
+            popped.registers.pe[0].astat == astat_x && popped.registers.pe[1].astat == astat_y,
+        "The combined pop lost a raw frame or did not restore both status lanes");
+  check(fixture::completed(core.run(2), 2, 3) && core.instruction_cache().known_empty &&
+            !core.instruction_cache().invalidation_pending,
+        "The combined pop did not settle its cache and control effects");
+  const auto settled = core.state();
+  core.restore(before_pop);
+  check(fixture::completed(core.run(3), 3, 5) && core.state() == settled,
+        "Grouped and separately bounded combined stack control diverged");
+
+  core.reset(entry + width, set);
+  auto empty_status = core.registers();
+  empty_status.loop_address_depth = 1;
+  empty_status.loop_counter_depth = 1;
+  empty_status.pc_stack_pointer = 1;
+  core.set_registers(empty_status);
+  const auto refused = core.run(1);
+  check(refused.has_fault && refused.progress == sharc::Progress{} &&
+            core.registers() == empty_status && !core.instruction_cache().invalidation_pending,
+        "An empty status frame let the pop retire a loop, PC or cache effect");
+}
+
+void combined_loop_stack_forms() {
+  constexpr std::array words{push_loop_status,
+                             pop_loop_status_pc_flush,
+                             std::uint64_t{0},
+                             std::uint64_t{0},
+                             std::uint64_t{0}};
+  constexpr auto classic = fixture::code_address;
+  constexpr auto visa = 0x125180U;
+  constexpr auto visa_long = 3U;
+  fixture::Program program(words);
+  sharc::CodeSpan parcels;
+  for (const auto word : words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa, parcels.parcels);
+  program.code.variants.front().entries = {classic, classic + 1, visa, visa + visa_long};
+  for (const auto mode : fixture::numeric_modes) {
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    verify_combined_loop_stack(core, sharc::InstructionSet::isa, classic);
+    verify_combined_loop_stack(core, sharc::InstructionSet::visa, visa);
+  }
+}
+
 void visa_counted_loop_forms() {
   visa_loop_abort();
   ustat_counted_loops();
@@ -8572,6 +8737,11 @@ void owner_boundary_forms() {
   }
 }
 
+void loop_stack_forms() {
+  explicit_loop_stack_forms();
+  combined_loop_stack_forms();
+}
+
 int run_control_suite() {
   return fixture::run_test([] {
     owner_boundary_forms();
@@ -8583,6 +8753,7 @@ int run_control_suite() {
     call_snapshot();
     refused_stack_prefix();
     call_stack_status();
+    loop_stack_forms();
     unsupported_stack_operands();
     stack_interlock();
     stalled_stack_refusal();
@@ -8709,7 +8880,9 @@ int main(int argc, char **argv) {
   return fixture::run_test([&] {
     check(argc == 2, "Expected one loop fixture option or no arguments");
     const std::string_view option(argv[1]);
-    if (option == "--fixed-flag-polls") {
+    if (option == "--explicit-loop-stack") {
+      loop_stack_forms();
+    } else if (option == "--fixed-flag-polls") {
       fixed_flag_polls();
     } else if (option == "--counted-index-updates") {
       counted_turn_index_updates();
