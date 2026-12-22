@@ -8737,9 +8737,78 @@ void owner_boundary_forms() {
   }
 }
 
+void active_loop_stack_pop(sharc::ExecutionMode mode, bool near_fetch) {
+  constexpr auto base = fixture::code_address;
+  constexpr unsigned end_offset = 16;
+  constexpr unsigned early = 2;
+  constexpr unsigned fetch_offset = 12;
+  constexpr std::uint64_t counted_do_three = 0x0c0003000000;
+  constexpr std::uint32_t frame = 0xef000000;
+  constexpr std::uint32_t loop_empty = 1U << 26;
+  constexpr std::uint32_t pc_empty = 1U << 22;
+  constexpr std::uint64_t pop_pc = 0x170400000000;
+  constexpr std::uint32_t marker = 0x345;
+  const auto slot = near_fetch ? fetch_offset : early;
+  std::array<std::uint64_t, end_offset + 3> words{};
+  words[0] = counted_do_three | end_offset;
+  words[slot] = explicit_loop_pop;
+  words[slot + 1] = pop_pc;
+  words[end_offset + 1] = fixture::immediate(2, marker);
+  fixture::Program program(words);
+  const auto image = fixture::compile(program.code, mode);
+  sharc::Core core(program.memory(), mode);
+  core.reset(base);
+  static_cast<void>(core.install(image, fixture::Program::variant_id));
+  check(fixture::completed(core.run(slot), slot, slot) && core.registers().pc == base + slot &&
+            core.registers().loop_address_depth == 1 && core.registers().loop_counter_depth == 1 &&
+            core.registers().pc_stack_pointer == 1 && core.registers().pc_stack[0] == base + 1 &&
+            core.registers().loop_address_stack[0] == (frame | (base + end_offset)),
+        "The declared long loop did not reach its explicit pop with an owned frame");
+  const auto pending = core.save();
+  const auto initial = core.registers();
+  const auto progress = core.state().progress;
+  const auto loop_pop = core.run(1);
+  if (near_fetch) {
+    check(loop_pop.has_fault && loop_pop.fault.address == base + slot &&
+              loop_pop.fault.instruction == explicit_loop_pop &&
+              loop_pop.progress == sharc::Progress{} && core.registers() == initial &&
+              core.state().progress == progress,
+          "A POP LOOP at the Fetch1 sample moved the active stacks");
+    return;
+  }
+  check(fixture::completed(loop_pop, 1, 1) && core.registers().pc == base + early + 1 &&
+            core.registers().loop_address_depth == 0 && core.registers().loop_counter_depth == 0 &&
+            core.registers().pc_stack_pointer == 1 &&
+            core.registers().pc_stack == initial.pc_stack &&
+            core.registers().loop_address_stack == initial.loop_address_stack &&
+            core.registers().loop_counter_stack == initial.loop_counter_stack &&
+            core.registers().lcntr == 3 && (core.registers().pe[0].stky & loop_empty) != 0,
+        "Early POP LOOP changed the pending PC cell, raw loop cells or preload");
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().pc_stack_pointer == 0 &&
+            core.registers().pc_stack == initial.pc_stack &&
+            (core.registers().pe[0].stky & pc_empty) != 0,
+        "The separate POP PCSTK did not retire the former loop entry");
+  const auto final = core.state();
+  core.restore(pending);
+  check(fixture::completed(core.run_until(progress.base_cycles + 2), 2, 2) && core.state() == final,
+        "Grouping the two active loop stack operations changed architectural retirement");
+  constexpr auto remainder = end_offset - early;
+  check(fixture::completed(core.run(remainder), remainder, remainder) &&
+            core.registers().pc == base + end_offset + 2 &&
+            core.registers().pe[0].data[0][2] == (std::uint64_t{marker} << 8) &&
+            core.registers().loop_address_stack == initial.loop_address_stack &&
+            core.registers().loop_counter_stack == initial.loop_counter_stack &&
+            core.registers().pc_stack == initial.pc_stack,
+        "The popped loop redirected execution or rewrote the stored cells at its former endpoint");
+}
+
 void loop_stack_forms() {
   explicit_loop_stack_forms();
   combined_loop_stack_forms();
+  for (const auto mode : fixture::numeric_modes) {
+    active_loop_stack_pop(mode, false);
+    active_loop_stack_pop(mode, true);
+  }
 }
 
 int run_control_suite() {
