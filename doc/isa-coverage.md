@@ -471,6 +471,10 @@ POP LOOP and POP PCSTK before Fetch1 in Classic and full-width VISA. The
 VISA body uses full-width packets. Installed fixtures check both pointer
 changes on the issue clock, preserved raw cells, continuation past the former
 endpoint in the current PC units and precise refusal at Fetch1.
+The combined form can also discard the two nested Classic frames when its
+two untagged PC cells are the only PC stack entries and both retirement
+sites precede Fetch1. The fixture checks the preserved parent frame
+and refusal with an extra PC entry.
 
 Standalone Classic and full-width VISA Type 20a PUSH PCSTK in a settled
 linear stream store the untagged successor address and increase PCSTKP.

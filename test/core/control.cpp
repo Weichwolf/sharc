@@ -8953,7 +8953,9 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode,
         "Grouped replay changed the paired pop or its continuation");
 }
 
-void nested_active_loop_stack_pop(sharc::ExecutionMode mode) {
+enum class LoopPopEncoding : std::uint8_t { separate, combined };
+
+void nested_active_loop_stack_pop(sharc::ExecutionMode mode, LoopPopEncoding encoding) {
   constexpr auto base = fixture::code_address;
   constexpr unsigned outer_end = 28;
   constexpr unsigned inner_end = 14;
@@ -8972,10 +8974,13 @@ void nested_active_loop_stack_pop(sharc::ExecutionMode mode) {
   std::array<std::uint64_t, outer_end + 3> words{};
   words[0] = counted_do_two | outer_end;
   words[inner_setup] = counted_do_three | (inner_end - inner_setup);
-  words[pop_inner] = explicit_loop_pop;
-  words[pop_inner + 1] = pop_pc;
-  words[pop_outer] = explicit_loop_pop;
-  words[pop_outer + 1] = pop_pc;
+  const bool combined = encoding == LoopPopEncoding::combined;
+  const auto loop_effect = combined ? explicit_loop_pop | pop_pc : explicit_loop_pop;
+  const auto following = combined ? 0U : pop_pc;
+  words[pop_inner] = loop_effect;
+  words[pop_inner + 1] = following;
+  words[pop_outer] = loop_effect;
+  words[pop_outer + 1] = following;
   words[outer_end + 1] = fixture::immediate(0, marker);
   fixture::Program program(words);
   const auto image = fixture::compile(program.code, mode);
@@ -8994,9 +8999,10 @@ void nested_active_loop_stack_pop(sharc::ExecutionMode mode) {
             initial.loop_counter_stack[0] == 2 && initial.loop_counter_stack[1] == 3,
         "The nested DO instructions did not publish the expected two frames");
   check(fixture::completed(core.run(1), 1, 1) && core.registers().loop_address_depth == 1 &&
-            core.registers().loop_counter_depth == 1 && core.registers().pc_stack_pointer == 2 &&
+            core.registers().loop_counter_depth == 1 &&
+            core.registers().pc_stack_pointer == (combined ? 1U : 2U) &&
             (core.registers().pe[0].stky & loop_empty) == 0,
-        "The inner POP LOOP did not leave the outer loop and both PC cells");
+        "The inner stack pop changed the parent frame or retired the wrong PC cells");
   check(fixture::completed(core.run(1), 1, 1) && core.registers().pc_stack_pointer == 1 &&
             core.registers().pc == base + pop_outer,
         "The inner POP PCSTK did not leave the parent's PC cell on top");
@@ -9028,8 +9034,8 @@ void nested_active_loop_stack_pop(sharc::ExecutionMode mode) {
   const auto before = core.state();
   const auto refused = core.run(1);
   check(refused.has_fault && refused.fault.address == base + pop_inner &&
-            refused.fault.instruction == explicit_loop_pop &&
-            refused.progress == sharc::Progress{} && core.registers() == before.registers,
+            refused.fault.instruction == loop_effect && refused.progress == sharc::Progress{} &&
+            core.registers() == before.registers,
         "The unqualified third PC entry let the nested loop pop change state");
 }
 
@@ -9043,7 +9049,8 @@ void loop_stack_forms() {
       paired_active_loop_stack_pop(mode, set, false);
       paired_active_loop_stack_pop(mode, set, true);
     }
-    nested_active_loop_stack_pop(mode);
+    nested_active_loop_stack_pop(mode, LoopPopEncoding::separate);
+    nested_active_loop_stack_pop(mode, LoopPopEncoding::combined);
   }
 }
 
