@@ -650,6 +650,12 @@ operations in Classic and full-width VISA. The ADD fixtures exercise
 opposite lane predicates, pre- and postmodification, refusal before ALU
 or index writeback and the saved TIMEN transition. See the Type 3a
 parallel execution rules in Programming Reference 2.4, pp. 9-13 to 9-15.
+Classic and full-width VISA Type 15a and compact VISA Type 15b also load
+MODE2 from direct internal normal-word DM. The fixed immediate displacement
+does not alter the address index. Installed cases check the signed offset,
+both MODE1 SIMD choices, the compact instruction width, external-address
+refusal and exact TIMEN latency and replay. See Programming Reference 2.4,
+pp. 9-56 to 9-58.
 
 Classic and full-width VISA MODE2 writes can set, clear or toggle U64MAE.
 Absolute internal DM loads to MODE2 can also set and clear the monitor.

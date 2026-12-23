@@ -779,6 +779,83 @@ void parallel_indexed_timer_load(sharc::ExecutionMode mode, bool postmodified) {
   }
 }
 
+void immediate_offset_timer_load(sharc::ExecutionMode mode) {
+  using Timer = ParallelTimerTransfer;
+  using Indexed = IndexedTimerTransfer;
+  constexpr std::uint64_t full_load = 0xa274fffffffe; // MODE2 = DM(-2,I1).
+  constexpr std::uint64_t short_load = 0x92083a7e0000;
+  constexpr std::uint64_t short_nop = 0x000100000000;
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr std::uint32_t compact = 0x120410;
+  constexpr std::uint32_t external = 0x200000;
+  constexpr unsigned ram_id = 47;
+  const std::array words{full_load, nop, nop};
+  fixture::Program program(words);
+  sharc::CodeSpan full_parcels;
+  for (const auto word : words) { fixture::append(full_parcels, word); }
+  fixture::add_visa_code(program, visa, full_parcels.parcels);
+  sharc::CodeSpan short_parcels;
+  fixture::append(short_parcels, short_load, fixture::Width::wide_word);
+  fixture::append(short_parcels, short_nop, fixture::Width::short_word);
+  fixture::append(short_parcels, nop);
+  fixture::add_visa_code(program, compact, short_parcels.parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries.insert(variant.entries.end(), {visa, compact});
+  variant.layout.regions.push_back(fixture::normal_region(Indexed::address, 2, ram_id));
+  variant.layout.regions.push_back(fixture::normal_region(external, 1, ram_id));
+  const auto image = fixture::compile(program.code, mode);
+
+  struct Entry {
+    sharc::InstructionSet set;
+    std::uint32_t pc;
+    unsigned width;
+  };
+
+  constexpr auto entries =
+      std::array{Entry{.set = sharc::InstructionSet::isa, .pc = fixture::code_address, .width = 1},
+                 Entry{.set = sharc::InstructionSet::visa, .pc = visa, .width = 3},
+                 Entry{.set = sharc::InstructionSet::visa, .pc = compact, .width = 2}};
+  for (const auto [set, entry, width] : entries) {
+    for (const auto context : {0U, Timer::simd}) {
+      std::array words_in_ram{Timer::timer_enable, Timer::external_cache_disable};
+      sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(words_in_ram))),
+                       mode);
+      static_cast<void>(core.install(image, fixture::Program::variant_id));
+      core.reset(entry, set);
+      auto initial = core.registers();
+      initial.mode1 = context;
+      initial.mode2 = Timer::reserved;
+      initial.tcount = Timer::initial_count;
+      initial.dag[0][Indexed::index].index = Indexed::address + Indexed::displacement;
+      core.set_registers(initial);
+      check(completed(core.run(1), 1, 1) && core.registers().pc == entry + width &&
+                core.registers().mode2 == (Timer::reserved | Timer::timer_enable) &&
+                core.registers().dag[0][Indexed::index] == initial.dag[0][Indexed::index] &&
+                core.registers().tcount == Timer::initial_count,
+            "The immediate-offset MODE2 load read the wrong lane, shifted the index or ran early");
+      const auto pending = core.save();
+      check(completed(core.run(1), 1, 1) && core.registers().tcount == Timer::initial_count &&
+                completed(core.run(1), 1, 1) && core.registers().tcount == Timer::initial_count - 1,
+            "The immediate-offset load changed the two-clock TIMEN transition");
+      const auto started = core.state();
+      core.restore(pending);
+      check(completed(core.run(2), 2, 2) && core.state() == started,
+            "Immediate-offset MODE2 replay lost its clock or architectural state");
+
+      core.reset(entry, set);
+      initial.dag[0][Indexed::index].index = external + Indexed::displacement;
+      core.set_registers(initial);
+      const auto before = core.state();
+      const auto fault = core.run(1);
+      check(
+          fault.has_fault && fault.fault.reason == sharc::FaultReason::unsupported_feature &&
+              fault.fault.address == entry && fault.progress == sharc::Progress{} &&
+              core.registers() == before.registers && core.state().progress == before.progress,
+          "An immediate-offset MODE2 load accepted external backing or committed a partial effect");
+    }
+  }
+}
+
 void idle_interrupts(sharc::ExecutionMode mode) {
   constexpr unsigned period = 29;
   constexpr unsigned first_count = 7;
@@ -965,6 +1042,7 @@ void delayed_timer_interrupt(sharc::ExecutionMode mode) {
 int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
+      immediate_offset_timer_load(mode);
       parallel_indexed_timer_load(mode, false);
       parallel_indexed_timer_load(mode, true);
       programmed_timer(mode);
