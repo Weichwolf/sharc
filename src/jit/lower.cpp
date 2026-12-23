@@ -614,6 +614,15 @@ bool loads_mode_from_memory(const Instruction &op) {
 constexpr std::uint32_t internal_dm_first = 0x80000;
 constexpr std::uint32_t internal_dm_end = 0x100000;
 
+bool supports_lirptl_indexed_compute(const Compute &compute) {
+  const bool logical_shift =
+      compute.kind == ComputeKind::shifter && compute.opcode == shift::logical;
+  const bool product =
+      compute.kind == ComputeKind::multiplier &&
+      (compute.opcode == product_opcode || compute.opcode == float_multiply_opcode);
+  return supports_control_move_compute(compute) || logical_shift || product;
+}
+
 bool loads_lirptl_from_memory(const Instruction &op) {
   const bool full_width = op.bits == full_instruction_bits;
   const bool absolute = op.type == absolute_memory_type && full_width;
@@ -622,7 +631,7 @@ bool loads_lirptl_from_memory(const Instruction &op) {
   const bool immediate = op.type == memory_move_type && (full_width || compact) &&
                          op.compute.kind == ComputeKind::none;
   const bool indexed = op.type == register_offset_memory_type &&
-                       ((full_width && supports_control_move_compute(op.compute)) ||
+                       ((full_width && supports_lirptl_indexed_compute(op.compute)) ||
                         (compact && op.compute.kind == ComputeKind::none));
   if (!absolute && !immediate && !indexed) { return false; }
   const auto move = memory_move(op);
