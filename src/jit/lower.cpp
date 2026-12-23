@@ -773,7 +773,7 @@ std::uint32_t immediate_register_value(const Instruction &op) {
 bool writes_lirptl_value(const Instruction &op) {
   constexpr auto lirptl = std::to_underlying(ControlRegister::lirptl);
   if (op.type == immediate_move_type) { return loaded_register(op) == lirptl; }
-  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  if (op.type != register_move_type || !supports_control_move_compute(op.compute)) { return false; }
   const auto move = register_move(op);
   return !move.swap && move.destination == lirptl && data_register(move.source);
 }
@@ -2884,7 +2884,8 @@ private:
                         llvm::Value *word,
                         bool partial,
                         llvm::Value *stall);
-  void write_mode_or_flags(Values &values, const Instruction &op, llvm::Value *stall, bool partial);
+  void
+  write_parallel_control(Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void write_mode(const Values &values,
                   const Instruction &op,
                   llvm::Value *stall,
@@ -3482,10 +3483,10 @@ llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
   return builder_.CreateOr(loop_free, builder_.CreateAnd(single, owned));
 }
 
-void Lowering::write_mode_or_flags(Values &values,
-                                   const Instruction &op,
-                                   llvm::Value *stall,
-                                   bool partial) {
+void Lowering::write_parallel_control(Values &values,
+                                      const Instruction &op,
+                                      llvm::Value *stall,
+                                      bool partial) {
   const auto before = values;
   auto *selected = op.compute.kind == ComputeKind::none ? nullptr : compute_condition(before, op);
   if (writes_mode2(op)) {
@@ -3494,6 +3495,8 @@ void Lowering::write_mode_or_flags(Values &values,
     auto *pex = selected == nullptr ? nullptr
                                     : builder_.CreateExtractElement(selected, builder_.getInt32(0));
     write_mode(before, op, stall, partial, {.selected = pex});
+  } else if (writes_lirptl_value(op)) {
+    write_lirptl(before, op, stall, partial);
   } else {
     write_flag_value(before, op, scalar_move_word(before, op), partial, stall);
   }
@@ -5008,12 +5011,8 @@ void Lowering::instruction(Values &values,
     stack_control_instruction(values, op, partial, stall);
     return;
   }
-  if (writes_mode(op) || writes_flag_value(op) || writes_mode2(op)) {
-    write_mode_or_flags(values, op, stall, partial);
-    return;
-  }
-  if (writes_lirptl_value(op)) {
-    write_lirptl(values, op, stall, partial);
+  if (writes_mode(op) || writes_flag_value(op) || writes_mode2(op) || writes_lirptl_value(op)) {
+    write_parallel_control(values, op, stall, partial);
     return;
   }
   if (op.type == immediate_move_type) {
