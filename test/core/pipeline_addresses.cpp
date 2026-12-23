@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -2509,6 +2510,7 @@ constexpr std::uint32_t reverse_pm_index = 1U;
 constexpr unsigned indexed_pm_alu_left = 4;
 constexpr unsigned indexed_pm_alu_right = 5;
 constexpr unsigned indexed_pm_alu_destination = 6;
+constexpr std::array indexed_pm_multifunction_registers{1U, 8U, 12U};
 constexpr std::uint64_t indexed_pm_alu_initial = 0x52;
 constexpr std::uint32_t indexed_pm_overflow = 1U << 1;
 constexpr std::uint32_t indexed_pm_carry = 1U << 3;
@@ -2534,6 +2536,8 @@ struct PmParallelOp {
   std::array<std::uint64_t, 2> right{3U, 3U};
   std::array<std::optional<std::uint64_t>, 2> result{};
   std::array<std::optional<std::uint64_t>, 2> left_result{};
+  std::array<std::array<std::uint64_t, 2>, indexed_pm_multifunction_registers.size()>
+      multifunction_operands{};
   std::array<std::uint32_t, 2> flags{};
   std::array<std::uint32_t, 2> sticky{};
   std::array<std::uint32_t, 2> history{indexed_pm_compare_history, indexed_pm_compare_history};
@@ -2697,6 +2701,28 @@ constexpr std::array indexed_pm_dual_alu{
                  .word_scale = 1},
 };
 
+// R6 = R1 * R4 and R4 = R8 + R12 use the same issuing predicates.
+constexpr std::array indexed_pm_multifunction{
+    PmParallelOp{
+        .word = 0x446440,
+        .left = {0x20000000U, 0x40000000U},
+        .result = {0x10000000U, 0xe0000000U},
+        .left_result = {10U, 0xfffffffeU},
+        .multifunction_operands = {{{0x40000000U, 0xc0000000U}, {7U, 3U}, {3U, 0xfffffffbU}}},
+        .flags = {0U, negative | multiplier_negative},
+        .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status},
+    PmParallelOp{.word = 0x586440,
+                 .left = {0x4000000000, 0x4000000000},        // 2, 2.
+                 .result = {0x4040000000, 0xc040000000},      // 3, -3.
+                 .left_result = {0x4070000000, 0xc000000000}, // 3.75, -2.
+                 .multifunction_operands = {{{0x3fc0000000, 0xbfc0000000},
+                                             {0x4010000000, 0xc088000000},
+                                             {0x3fc0000000, 0x4010000000}}},
+                 .flags = {float_alu, float_alu | negative | multiplier_negative},
+                 .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status,
+                 .word_scale = 1},
+};
+
 constexpr std::uint32_t indexed_pm_initial_status(unsigned lane, bool selected) {
   return indexed_pm_compare_history | indexed_pm_old_shift_sign | multiplier_negative |
          (lane == 1 ? indexed_pm_carry : 0U) | (selected ? zero : 0U);
@@ -2762,6 +2788,10 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, const IndexedPmC
     peer.data[0][indexed_pm_alu_left] = input.compute.left[lane] * input.compute.word_scale;
     peer.data[0][indexed_pm_alu_right] = input.compute.right[lane] * input.compute.word_scale;
     peer.data[0][indexed_pm_alu_destination] = input.compute.destination;
+    for (std::size_t operand = 0; operand < indexed_pm_multifunction_registers.size(); ++operand) {
+      peer.data[0][indexed_pm_multifunction_registers[operand]] =
+          input.compute.multifunction_operands[operand][lane] * input.compute.word_scale;
+    }
   }
   core.set_registers(initial);
   ram.fill(untouched_word);
@@ -2838,6 +2868,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
     if (!form.multiply) { append_parallel(indexed_pm_float(form)); }
   }
   for (const auto &compute : indexed_pm_dual_alu) { append_parallel(compute); }
+  for (const auto &compute : indexed_pm_multifunction) { append_parallel(compute); }
   auto indexed_options = options;
   for (const auto &[store, offset, reversed, preindexed, compute] : stores) {
     const auto context = compute.mode | (reversed ? reverse_pm_index : 0U);

@@ -1402,6 +1402,13 @@ bool compact_preindexed_fetch_store(const Instruction &op) {
          !move.force_long && move.addressing == MemoryAddressing::indexed_offset;
 }
 
+bool pipeline_multiply_add(const Compute &compute) {
+  constexpr unsigned rounded_fractional_multiply_and_add = 4;
+  return compute.kind == ComputeKind::multiply_alu &&
+         (compute.opcode == rounded_fractional_multiply_and_add ||
+          compute.opcode == float_multifunction_start);
+}
+
 bool uncached_pipeline_store(const Instruction &op) {
   if (op.instruction_set != InstructionSet::isa ||
       (op.type != absolute_memory_type && op.type != register_offset_memory_type)) {
@@ -1415,7 +1422,7 @@ bool uncached_pipeline_store(const Instruction &op) {
       move.addressing != MemoryAddressing::absolute &&
       (pipeline_fixed_compute(op.compute) || pipeline_float_alu(op.compute) ||
        pipeline_register_shift(op.compute) || multiplier_register_product(op.compute) ||
-       op.compute.kind == ComputeKind::dual_alu);
+       op.compute.kind == ComputeKind::dual_alu || pipeline_multiply_add(op.compute));
   return move.space == MemorySpace::program && move.write && !move.force_long &&
          pipeline_address_register(move.reg) && op.address >= internal_pipeline_first &&
          op.address + loop_fetch_distance < internal_pipeline_end && (absolute || indexed);
