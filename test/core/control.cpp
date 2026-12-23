@@ -8890,48 +8890,70 @@ void active_loop_stack_pop(sharc::ExecutionMode mode, bool near_fetch) {
 
 enum class ActiveLoopBody : std::uint8_t { classic, full_visa, mixed_visa };
 
-void paired_active_loop_stack_pop(sharc::ExecutionMode mode, ActiveLoopBody body, bool at_fetch) {
-  const bool visa = body != ActiveLoopBody::classic;
-  const bool mixed = body == ActiveLoopBody::mixed_visa;
+struct ActiveLoopPopCase {
+  ActiveLoopBody body;
+  bool at_fetch{}, pops_status{}, empty_status{};
+};
+
+constexpr unsigned active_pop_compact_offset = 1;
+
+fixture::Program
+active_pop_program(std::span<const std::uint64_t> words, ActiveLoopBody body, std::uint32_t base) {
+  if (body == ActiveLoopBody::classic) { return fixture::Program(words); }
+  fixture::Program program(std::array{std::uint64_t{0}});
+  sharc::CodeSpan span;
+  constexpr std::uint64_t compact_nop = 0x000100000000;
+  for (unsigned index = 0; index < words.size(); ++index) {
+    if (body == ActiveLoopBody::mixed_visa && index == active_pop_compact_offset) {
+      fixture::append(span, compact_nop, fixture::Width::short_word);
+    } else {
+      fixture::append(span, words[index]);
+    }
+  }
+  add_visa_code(program, base, span.parcels);
+  program.code.variants.front().entries.push_back(base);
+  return program;
+}
+
+void paired_active_loop_stack_pop(sharc::ExecutionMode mode, ActiveLoopPopCase input) {
+  const bool visa = input.body != ActiveLoopBody::classic;
+  const bool mixed = input.body == ActiveLoopBody::mixed_visa;
   const auto instruction_set = visa ? sharc::InstructionSet::visa : sharc::InstructionSet::isa;
   constexpr std::uint32_t visa_entry = 0x120600;
   const auto base = visa ? visa_entry : fixture::code_address;
   const unsigned width = visa ? 3U : 1U;
   constexpr unsigned end_offset = 16;
-  constexpr unsigned compact_offset = 1;
   constexpr unsigned compact_savings = 2;
   const auto packet_offset = [=](unsigned slot) {
-    return (slot * width) - (mixed && slot > compact_offset ? compact_savings : 0U);
+    return (slot * width) - (mixed && slot > active_pop_compact_offset ? compact_savings : 0U);
   };
   constexpr unsigned early_offset = 2;
   constexpr unsigned fetch_offset = 12;
   constexpr std::uint64_t counted_do_three = 0x0c0003000000;
   constexpr std::uint64_t pop_loop_and_pc = 0x174400000000;
+  constexpr std::uint64_t pop_all_frames = 0x175400000000;
+  const auto pop = input.pops_status ? pop_all_frames : pop_loop_and_pc;
   constexpr std::uint32_t both_empty = (1U << 26) | (1U << 22);
   constexpr std::uint32_t marker = 0x456;
-  const auto slot = at_fetch ? fetch_offset : early_offset;
+  const auto slot = input.at_fetch ? fetch_offset : early_offset;
   std::array<std::uint64_t, end_offset + 3> words{};
   words[0] = counted_do_three | std::uint64_t{packet_offset(end_offset)};
-  words[slot] = pop_loop_and_pc;
+  words[slot] = pop;
   words[end_offset + 1] = fixture::immediate(2, marker);
-  auto program = visa ? fixture::Program(std::array{std::uint64_t{0}}) : fixture::Program(words);
-  if (visa) {
-    sharc::CodeSpan span;
-    constexpr std::uint64_t compact_nop = 0x000100000000;
-    for (unsigned index = 0; index < words.size(); ++index) {
-      if (mixed && index == compact_offset) {
-        fixture::append(span, compact_nop, fixture::Width::short_word);
-      } else {
-        fixture::append(span, words[index]);
-      }
-    }
-    add_visa_code(program, base, span.parcels);
-    program.code.variants.front().entries.push_back(base);
-  }
+  auto program = active_pop_program(words, input.body, base);
   const auto image = fixture::compile(program.code, mode);
   sharc::Core core(program.memory(), mode);
   core.reset(base, instruction_set);
   static_cast<void>(core.install(image, fixture::Program::variant_id));
+  constexpr std::uint32_t restored_mode = 1U << 12; // MODE1.IRPTEN with no enabled sources.
+  constexpr std::uint32_t astat_x = 1U;
+  constexpr std::uint32_t astat_y = 8U;
+  if (input.pops_status && !input.empty_status) {
+    auto initial = core.registers();
+    initial.status_depth = 1;
+    initial.status_stack[0] = {.mode1 = restored_mode, .astat_x = astat_x, .astat_y = astat_y};
+    core.set_registers(initial);
+  }
   check(fixture::completed(core.run(slot), slot, slot) &&
             core.registers().loop_address_depth == 1 && core.registers().loop_counter_depth == 1 &&
             core.registers().pc_stack_pointer == 1 && core.registers().pc_stack[0] == base + width,
@@ -8939,11 +8961,11 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode, ActiveLoopBody body
   const auto saved = core.save();
   const auto before = core.state();
   const auto result = core.run(1);
-  if (at_fetch) {
+  if (input.at_fetch || input.empty_status) {
     check(result.has_fault && result.fault.address == base + packet_offset(slot) &&
-              result.fault.instruction == pop_loop_and_pc && result.progress == sharc::Progress{} &&
+              result.fault.instruction == pop && result.progress == sharc::Progress{} &&
               core.registers() == before.registers && core.state().progress == before.progress,
-          "The paired pop at Fetch1 moved one of the active frame pointers");
+          "An unavailable active frame pop changed a stack or retired a clock");
     return;
   }
   const auto &after = core.registers();
@@ -8954,15 +8976,24 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode, ActiveLoopBody body
             after.loop_counter_stack == before.registers.loop_counter_stack &&
             after.pc_stack == before.registers.pc_stack && after.lcntr == 3,
         "The paired pop did not retire both pointers together or changed their saved cells");
+  constexpr auto status_empty = 1U << 24;
+  if (input.pops_status) {
+    check(after.status_depth == 0 && after.status_stack == before.registers.status_stack &&
+              after.mode1 == restored_mode && after.pe[0].astat == astat_x &&
+              after.pe[1].astat == astat_y && (after.pe[0].stky & status_empty) != 0,
+          "The third pop lost the saved MODE1, ASTAT lanes or status cell");
+  }
   constexpr auto remainder = end_offset - early_offset + 1;
-  check(fixture::completed(core.run(remainder), remainder, remainder) &&
+  const auto extra_clock = static_cast<unsigned>(input.pops_status);
+  check(fixture::completed(core.run(remainder), remainder, remainder + extra_clock) &&
             core.registers().pc == base + packet_offset(end_offset + 2) &&
             core.registers().pe[0].data[0][2] == (std::uint64_t{marker} << 8),
         "The former loop still redirected the sequencer after the paired pop");
   const auto through_marker = core.state();
   core.restore(saved);
-  check(fixture::completed(
-            core.run_until(through_marker.progress.base_cycles), remainder + 1, remainder + 1) &&
+  check(fixture::completed(core.run_until(through_marker.progress.base_cycles),
+                           remainder + 1,
+                           remainder + 1 + extra_clock) &&
             core.state() == through_marker,
         "Grouped replay changed the paired pop or its continuation");
 }
@@ -9061,8 +9092,11 @@ void loop_stack_forms() {
     active_loop_stack_pop(mode, true);
     for (const auto body :
          {ActiveLoopBody::classic, ActiveLoopBody::full_visa, ActiveLoopBody::mixed_visa}) {
-      paired_active_loop_stack_pop(mode, body, false);
-      paired_active_loop_stack_pop(mode, body, true);
+      paired_active_loop_stack_pop(mode, {.body = body});
+      paired_active_loop_stack_pop(mode, {.body = body, .at_fetch = true});
+      paired_active_loop_stack_pop(mode, {.body = body, .pops_status = true});
+      paired_active_loop_stack_pop(mode, {.body = body, .at_fetch = true, .pops_status = true});
+      paired_active_loop_stack_pop(mode, {.body = body, .pops_status = true, .empty_status = true});
     }
     nested_active_loop_stack_pop(mode, LoopPopEncoding::separate);
     nested_active_loop_stack_pop(mode, LoopPopEncoding::combined);

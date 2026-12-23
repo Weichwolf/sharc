@@ -475,7 +475,11 @@ refusal at Fetch1.
 The combined form can also discard the two nested Classic frames when its
 two untagged PC cells are the only PC stack entries and both retirement
 sites precede Fetch1. The fixture checks the preserved parent frame
-and refusal with an extra PC entry.
+and refusal with an extra PC entry. A sole live long counted frame can
+also retire with POP STS in the same Classic or full-width VISA packet.
+The installed cases check atomic retirement of all three pointers, both
+restored ASTAT lanes and MODE1, the following Decode hold, and refusal
+before any change on an empty status stack or at the Fetch1 sample.
 
 Standalone Classic and full-width VISA Type 20a PUSH PCSTK in a settled
 linear stream store the untagged successor address and increase PCSTKP.
@@ -514,8 +518,9 @@ stack refuses the packet before either pointer moves or the cache flushes.
 Classic and full-width VISA Type 20a can also pop LOOP and STS in one
 packet when the loop stack contains inactive frames. The status restore
 can change MODE1 with the usual Decode hold while the PC stack stays
-unchanged. Installed fixtures check retained loop and status cells,
-saved mode, optional cache latency and grouped replay.
+unchanged. Adding POP PC restores the prior PC stack pointer while the
+saved MODE1 takes effect with the same Decode hold. Installed fixtures
+check all affected stack cells, optional cache latency and grouped replay.
 
 Classic and full-width VISA Type 20a FLUSH CACHE invalidate the tracked cache
 after one processor clock from internal RAM or two from external memory. The

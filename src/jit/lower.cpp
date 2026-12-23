@@ -640,6 +640,11 @@ constexpr auto pop_status_bit = pop_status_word ^ stack_cache_prefix;
 constexpr auto pop_pc_bit = pop_pc_word ^ stack_cache_prefix;
 constexpr auto push_pc_bit = push_pc_word ^ stack_cache_prefix;
 constexpr auto pop_loop_and_pc_word = pop_loop_word | pop_pc_bit;
+constexpr auto pop_all_frames_word = pop_loop_and_pc_word | pop_status_bit;
+
+bool paired_active_loop_pop(std::uint64_t word) {
+  return word == pop_loop_and_pc_word || word == pop_all_frames_word;
+}
 
 bool explicit_loop_stack_operation(const Instruction &op) {
   if (op.type != stack_cache_type) { return false; }
@@ -3399,10 +3404,12 @@ std::optional<std::uint32_t> Lowering::mode_write_jump_target(const Instruction 
 llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
                                              const Instruction &op,
                                              std::uint32_t write_mask) {
-  if (explicit_loop_stack_operation(op) && pops_status(op) && !pops_pc(op)) {
-    // The explicit loop-stack guard has already checked this pair for
-    // active and buffered loops. Its stack can contain inactive cells.
-    return builder_.getTrue();
+  if (explicit_loop_stack_operation(op) && pops_status(op)) {
+    // The stack guard has already excluded buffered loops. A paired
+    // PC pop can also release a live loop, whose data mode is still held.
+    auto *first_frame = loop_cell(loop_frames_slot, builder_.getInt32(0));
+    auto *frame = builder_.CreateLoad(builder_.getInt32Ty(), first_frame);
+    return builder_.CreateIsNull(frame);
   }
   auto *depth = load(8, loop_address_depth_slot);
   auto *loop_free = builder_.CreateIsNull(depth);
@@ -7801,7 +7808,7 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
                                                             const Instruction &op,
                                                             llvm::Value *depth) {
   const ActiveLoopPop refused{.single = builder_.getFalse(), .nested = builder_.getFalse()};
-  const bool together = op.word == pop_loop_and_pc_word;
+  const bool together = paired_active_loop_pop(op.word);
   const bool visa = op.instruction_set == InstructionSet::visa;
   if (visa ? !together || op.bits != full_instruction_bits
            : !together && op.word != pop_loop_word) {
@@ -7825,7 +7832,7 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
     }
     auto *active = active_loop(values, shape).matches;
     single = builder_.CreateOr(single, active);
-    if (!visa) {
+    if (!visa && op.word != pop_all_frames_word) {
       nested = builder_.CreateOr(
           nested, builder_.CreateAnd(active, nested_loop_pop(values, shape, next_pc(op))));
     }
@@ -7900,7 +7907,7 @@ Lowering::guard_explicit_loop_stack(const Values &values, const Instruction &op,
                     builder_.CreateAnd(synchronized, builder_.CreateAnd(valid_depth, quiet)),
                     partial,
                     NativeExit::unsupported_loop_stack);
-  auto *releases_pc = op.word == pop_loop_and_pc_word
+  auto *releases_pc = paired_active_loop_pop(op.word)
                           ? builder_.CreateOr(active_pop.single, active_pop.nested)
                           : nullptr;
   return {.depth = depth, .releases_pc = releases_pc};
