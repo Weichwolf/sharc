@@ -1833,6 +1833,10 @@ parallel add, subtract, or average under the same qualified fetch conflict.
 The fixtures preserve old multiply inputs when the ALU overwrites one of them
 and verify both results and the independent multiplier and ALU flags.
 Fixed average covers half-way values in rounding and truncation modes.
+Floating multiply also pairs with ABS, MAX and MIN. Both lane operands select
+independent results. The installed cases preserve the separate absolute input
+sign, multiplier sign, PM fetch timing and snapshot replay. See Programming
+Reference 2.4, Table 12-12.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

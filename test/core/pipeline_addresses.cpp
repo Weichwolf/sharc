@@ -2703,7 +2703,28 @@ constexpr std::array indexed_pm_dual_alu{
                  .word_scale = 1},
 };
 
-// Both operations read the old R4 before the ALU writes it.
+constexpr PmParallelOp floating_pm_multiply_alu(std::uint64_t word,
+                                                std::array<std::uint64_t, 2> alu,
+                                                std::array<std::uint32_t, 2> flags) {
+  constexpr std::uint64_t two = 0x4000000000;
+  constexpr std::uint64_t positive_product = 0x4040000000; // 3.
+  constexpr std::uint64_t negative_product = 0xc040000000; // -3.
+  constexpr std::array<std::array<std::uint64_t, 2>, 3> operands{{
+      {0x3fc0000000, 0xbfc0000000}, // 1.5, -1.5.
+      {0x4010000000, 0xc088000000}, // 2.25, -4.25.
+      {0x3fc0000000, 0x4010000000}, // 1.5, 2.25.
+  }};
+  return {.word = word,
+          .left = {two, two},
+          .result = {positive_product, negative_product},
+          .left_result = {alu[0], alu[1]},
+          .multifunction_operands = operands,
+          .flags = {float_alu | flags[0], float_alu | flags[1] | multiplier_negative},
+          .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status,
+          .word_scale = 1};
+}
+
+// The product reads the old R4 even when the ALU overwrites it.
 constexpr std::array indexed_pm_multifunction{
     PmParallelOp{
         .word = 0x446440,
@@ -2738,36 +2759,16 @@ constexpr std::array indexed_pm_multifunction{
         .flags = {0U, negative | multiplier_negative},
         .mode = indexed_pm_truncate,
         .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status},
-    PmParallelOp{.word = 0x586440,
-                 .left = {0x4000000000, 0x4000000000},        // 2, 2.
-                 .result = {0x4040000000, 0xc040000000},      // 3, -3.
-                 .left_result = {0x4070000000, 0xc000000000}, // 3.75, -2.
-                 .multifunction_operands = {{{0x3fc0000000, 0xbfc0000000},
-                                             {0x4010000000, 0xc088000000},
-                                             {0x3fc0000000, 0x4010000000}}},
-                 .flags = {float_alu, float_alu | negative | multiplier_negative},
-                 .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status,
-                 .word_scale = 1},
-    PmParallelOp{.word = 0x596440,
-                 .left = {0x4000000000, 0x4000000000},        // 2, 2.
-                 .result = {0x4040000000, 0xc040000000},      // 3, -3.
-                 .left_result = {0x3f40000000, 0xc0d0000000}, // 0.75, -6.5.
-                 .multifunction_operands = {{{0x3fc0000000, 0xbfc0000000},
-                                             {0x4010000000, 0xc088000000},
-                                             {0x3fc0000000, 0x4010000000}}},
-                 .flags = {float_alu, float_alu | negative | multiplier_negative},
-                 .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status,
-                 .word_scale = 1},
-    PmParallelOp{.word = 0x5c6440,
-                 .left = {0x4000000000, 0x4000000000},        // 2, 2.
-                 .result = {0x4040000000, 0xc040000000},      // 3, -3.
-                 .left_result = {0x3ff0000000, 0xbf80000000}, // 1.875, -1.
-                 .multifunction_operands = {{{0x3fc0000000, 0xbfc0000000},
-                                             {0x4010000000, 0xc088000000},
-                                             {0x3fc0000000, 0x4010000000}}},
-                 .flags = {float_alu, float_alu | negative | multiplier_negative},
-                 .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status,
-                 .word_scale = 1},
+    floating_pm_multiply_alu(
+        0x586440, {0x4070000000, 0xc000000000}, {0, negative}), // ADD 3.75, -2.
+    floating_pm_multiply_alu(
+        0x596440, {0x3f40000000, 0xc0d0000000}, {0, negative}), // SUB 0.75, -6.5.
+    floating_pm_multiply_alu(
+        0x5c6440, {0x3ff0000000, 0xbf80000000}, {0, negative}), // AVG 1.875, -1.
+    floating_pm_multiply_alu(0x5d6440, {0x4010000000, 0x4088000000}, {0, indexed_pm_abs_sign}),
+    floating_pm_multiply_alu(0x5e6440, {0x4010000000, 0x4010000000}, {0, 0}), // MAX 2.25, 2.25.
+    floating_pm_multiply_alu(
+        0x5f6440, {0x3fc0000000, 0xc088000000}, {0, negative}), // MIN 1.5, -4.25.
 };
 
 constexpr std::uint32_t indexed_pm_initial_status(unsigned lane, bool selected) {
