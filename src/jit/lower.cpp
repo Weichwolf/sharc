@@ -624,14 +624,15 @@ bool loads_mode2_from_memory(const Instruction &op) {
   const bool compact =
       op.instruction_set == InstructionSet::visa && op.bits == wide_instruction_bits;
   const bool absolute = op.type == absolute_memory_type && full_width;
-  const bool indexed = op.type == register_offset_memory_type && (full_width || compact);
+  const bool indexed = (op.type == register_offset_memory_type || op.type == memory_move_type) &&
+                       (full_width || compact);
   if (!absolute && !indexed) { return false; }
   const auto move = memory_move(op);
   const bool direct_sram = absolute && move.address_operand >= internal_dm_first &&
                            move.address_operand < internal_dm_end;
-  const bool register_indexed = indexed && supports_mode2_compute(op.compute);
+  const bool indexed_sram = indexed && supports_mode2_compute(op.compute);
   return !move.write && move.reg == mode2_ureg && move.space == MemorySpace::data &&
-         !move.force_long && (direct_sram || register_indexed);
+         !move.force_long && (direct_sram || indexed_sram);
 }
 
 constexpr std::uint64_t stack_cache_prefix = 0x170000000000;
