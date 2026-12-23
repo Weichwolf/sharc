@@ -1842,6 +1842,10 @@ Floating multiply also pairs with ABS, MAX and MIN. Both lane operands select
 independent results. The installed cases preserve the separate absolute input
 sign, multiplier sign, PM fetch timing and snapshot replay. See Programming
 Reference 2.4, Table 12-12.
+Scaled FLOAT and FIX complete the parallel floating multiply and single-ALU
+opcode group for these indexed stores. Installed cases check independent
+positive and negative scales and both FIX rounding modes, with the same
+memory effect, flags, exact clocks and snapshot replay.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
