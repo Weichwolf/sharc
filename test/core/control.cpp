@@ -8892,7 +8892,7 @@ enum class ActiveLoopBody : std::uint8_t { classic, full_visa, mixed_visa };
 
 struct ActiveLoopPopCase {
   ActiveLoopBody body;
-  bool at_fetch{}, pops_status{}, empty_status{};
+  bool at_fetch{}, pops_status{}, empty_status{}, flush{};
 };
 
 constexpr unsigned active_pop_compact_offset = 1;
@@ -8932,7 +8932,9 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode, ActiveLoopPopCase i
   constexpr std::uint64_t counted_do_three = 0x0c0003000000;
   constexpr std::uint64_t pop_loop_and_pc = 0x174400000000;
   constexpr std::uint64_t pop_all_frames = 0x175400000000;
-  const auto pop = input.pops_status ? pop_all_frames : pop_loop_and_pc;
+  constexpr auto flush_cache = std::uint64_t{1} << 33;
+  const auto stack_effects = input.pops_status ? pop_all_frames : pop_loop_and_pc;
+  const auto pop = stack_effects | (input.flush ? flush_cache : 0U);
   constexpr std::uint32_t both_empty = (1U << 26) | (1U << 22);
   constexpr std::uint32_t marker = 0x456;
   const auto slot = input.at_fetch ? fetch_offset : early_offset;
@@ -8964,8 +8966,9 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode, ActiveLoopPopCase i
   if (input.at_fetch || input.empty_status) {
     check(result.has_fault && result.fault.address == base + packet_offset(slot) &&
               result.fault.instruction == pop && result.progress == sharc::Progress{} &&
-              core.registers() == before.registers && core.state().progress == before.progress,
-          "An unavailable active frame pop changed a stack or retired a clock");
+              core.registers() == before.registers && core.state().progress == before.progress &&
+              !core.instruction_cache().invalidation_pending,
+          "An unavailable active frame pop changed a stack, the cache or the clock");
     return;
   }
   const auto &after = core.registers();
@@ -8985,6 +8988,19 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode, ActiveLoopPopCase i
   }
   constexpr auto remainder = end_offset - early_offset + 1;
   const auto extra_clock = static_cast<unsigned>(input.pops_status);
+  check(core.instruction_cache().invalidation_pending == input.flush,
+        "The active paired pop did not publish its qualified cache effect");
+  if (input.flush) {
+    const auto after_pop = core.save();
+    const auto next_clocks = 1U + extra_clock;
+    // The Classic fixture issues below internal SRAM. Both VISA fixtures
+    // issue inside internal SRAM and use its one-CCLK cache deadline.
+    const auto cache_clocks = visa ? 1U : 2U;
+    check(fixture::completed(core.run(1), 1, next_clocks) &&
+              core.instruction_cache().invalidation_pending == (next_clocks < cache_clocks),
+          "The cache effect changed the deadline of the active frame pop");
+    core.restore(after_pop);
+  }
   check(fixture::completed(core.run(remainder), remainder, remainder + extra_clock) &&
             core.registers().pc == base + packet_offset(end_offset + 2) &&
             core.registers().pe[0].data[0][2] == (std::uint64_t{marker} << 8),
@@ -9152,6 +9168,11 @@ void loop_stack_forms() {
       paired_active_loop_stack_pop(mode, {.body = body, .pops_status = true});
       paired_active_loop_stack_pop(mode, {.body = body, .at_fetch = true, .pops_status = true});
       paired_active_loop_stack_pop(mode, {.body = body, .pops_status = true, .empty_status = true});
+      paired_active_loop_stack_pop(mode, {.body = body, .flush = true});
+      paired_active_loop_stack_pop(mode, {.body = body, .at_fetch = true, .flush = true});
+      paired_active_loop_stack_pop(mode, {.body = body, .pops_status = true, .flush = true});
+      paired_active_loop_stack_pop(
+          mode, {.body = body, .pops_status = true, .empty_status = true, .flush = true});
     }
     paired_active_loop_data_mode(mode, ActiveLoopBody::classic);
     paired_active_loop_data_mode(mode, ActiveLoopBody::mixed_visa);

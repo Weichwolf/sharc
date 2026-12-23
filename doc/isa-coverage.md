@@ -471,7 +471,10 @@ POP LOOP and POP PCSTK before Fetch1 in Classic and full-width VISA. The
 VISA loop can contain compact packets before the Fetch1 sample. Installed
 fixtures check the measured parcel boundary, both pointer changes on the issue
 clock, preserved raw cells, continuation past the former endpoint and precise
-refusal at Fetch1.
+refusal at Fetch1. A sole active frame can include FLUSH CACHE in the same
+packet, with or without POP STS. The installed Classic, full VISA and mixed
+VISA fixtures check the cache deadline, the status Decode hold, saved state
+and refusal before any cache or stack effect.
 The combined form can also discard the two nested Classic frames when its
 two untagged PC cells are the only PC stack entries and both retirement
 sites precede Fetch1. The fixture checks the preserved parent frame

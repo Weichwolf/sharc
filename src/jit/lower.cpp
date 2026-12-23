@@ -646,7 +646,8 @@ constexpr auto pop_loop_and_pc_word = pop_loop_word | pop_pc_bit;
 constexpr auto pop_all_frames_word = pop_loop_and_pc_word | pop_status_bit;
 
 bool paired_active_loop_pop(std::uint64_t word) {
-  return word == pop_loop_and_pc_word || word == pop_all_frames_word;
+  const auto stack_effects = word & ~flush_cache_bit;
+  return stack_effects == pop_loop_and_pc_word || stack_effects == pop_all_frames_word;
 }
 
 bool explicit_loop_stack_operation(const Instruction &op) {
@@ -7881,7 +7882,7 @@ Lowering::ActiveLoopPop Lowering::qualified_active_loop_pop(const Values &values
     }
     auto *active = active_loop(values, shape).matches;
     single = builder_.CreateOr(single, active);
-    if (!visa && op.word != pop_all_frames_word) {
+    if (!visa && op.word != pop_all_frames_word && (op.word & flush_cache_bit) == 0) {
       nested = builder_.CreateOr(
           nested, builder_.CreateAnd(active, nested_loop_pop(values, shape, next_pc(op))));
     }
