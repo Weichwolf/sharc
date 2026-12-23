@@ -355,10 +355,11 @@ Classic and full-width VISA Type 15a and compact VISA Type 15b use the same
 guarded load with a signed immediate displacement. Installed cases check the
 unchanged DAG index, rejection of external backing and exact IRQ replay.
 Classic and full-width VISA Type 3a and compact VISA Type 3b also admit
-predicated register-indexed internal DM loads without parallel computation.
-PEx selects the shared write. Either lane can update a postmodified index.
-The installed tests check unequal predicates, rejected callbacks, signed
-modifiers and exact snapshot replay. Other memory forms and programmable
+predicated register-indexed internal DM loads. Type 3a permits a supported
+single fixed or floating ALU operation in parallel with the load. PEx selects
+the shared write. Either lane can update a postmodified index. The installed
+tests check lane predicates, signed modifiers, atomic arithmetic and memory
+refusal, and exact snapshot replay. Other memory forms and programmable
 pointer latency remain open. See
 Programming Reference 2.4, sections 9-53 and 9-56 to 9-58, and Table A-13.
 

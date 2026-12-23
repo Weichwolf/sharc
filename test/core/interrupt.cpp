@@ -1057,6 +1057,18 @@ struct LirptlIndexedTrial {
   bool pex;
   bool pey;
   bool external;
+  bool refuses_value{};
+};
+
+struct LirptlIndexedAlu {
+  static constexpr unsigned left_register = 2;
+  static constexpr unsigned right_register = 3;
+  static constexpr unsigned destination = 4;
+  static constexpr unsigned extension = 8;
+  std::uint64_t opcode;
+  std::array<std::uint32_t, 2> left;
+  std::array<std::uint32_t, 2> right;
+  std::array<std::uint32_t, 2> result;
 };
 
 struct LirptlIndexedMemory {
@@ -1069,10 +1081,29 @@ struct LirptlIndexedMemory {
   static constexpr std::uint32_t device_id = 48;
 };
 
+void check_lirptl_indexed_alu(const sharc::Registers &registers,
+                              const LirptlIndexedAlu &alu,
+                              const std::array<bool, 2> &selected) {
+  constexpr auto equal = 1U;
+  constexpr auto negative = 1U << 2;
+  constexpr auto sign = 1U << 31;
+  for (unsigned lane = 0; lane < selected.size(); ++lane) {
+    const auto active = selected.at(lane);
+    const auto word = active ? alu.result.at(lane) : alu.left.at(lane);
+    const auto status = active && (word & sign) != 0 ? negative : 0U;
+    const auto &pe = registers.pe.at(lane);
+    check(pe.data[0][LirptlIndexedAlu::destination] ==
+                  (std::uint64_t{word} << LirptlIndexedAlu::extension) &&
+              (pe.astat & (negative | equal)) == status,
+          "Indexed LIRPTL packet did not use the old lane predicate for its ALU");
+  }
+}
+
 void check_lirptl_indexed_trial(sharc::Core &core,
                                 LirptlValueEntry entry,
                                 bool postmodify,
-                                LirptlIndexedTrial trial) {
+                                LirptlIndexedTrial trial,
+                                const LirptlIndexedAlu *alu) {
   using Memory = LirptlIndexedMemory;
   constexpr std::uint32_t reserved = 1U << 30;
   constexpr std::uint32_t previous = reserved | (1U << 11) | (1U << 1);
@@ -1084,6 +1115,16 @@ void check_lirptl_indexed_trial(sharc::Core &core,
   initial.lirptl = previous;
   initial.pe[0].astat = trial.pex ? equal : 0U;
   initial.pe[1].astat = trial.pey ? equal : 0U;
+  if (alu != nullptr) {
+    for (unsigned lane = 0; lane < initial.pe.size(); ++lane) {
+      auto &data = initial.pe.at(lane).data[0];
+      data[LirptlIndexedAlu::left_register] = std::uint64_t{alu->left.at(lane)}
+                                              << LirptlIndexedAlu::extension;
+      data[LirptlIndexedAlu::right_register] = std::uint64_t{alu->right.at(lane)}
+                                               << LirptlIndexedAlu::extension;
+      data[LirptlIndexedAlu::destination] = data[LirptlIndexedAlu::left_register];
+    }
+  }
   const auto address = trial.external ? Memory::external : Memory::internal;
   const auto index = address + (postmodify ? 0U : Memory::displacement);
   initial.dag[0][Memory::index].index = index;
@@ -1092,21 +1133,22 @@ void check_lirptl_indexed_trial(sharc::Core &core,
   const auto checkpoint = core.save();
   const auto before = core.state();
   const auto step = core.run(1);
-  if (trial.pex && trial.external) {
+  if (trial.pex && (trial.external || trial.refuses_value)) {
     check(step.has_fault && step.fault.reason == sharc::FaultReason::unsupported_feature &&
               step.fault.address == entry.address && step.progress == sharc::Progress{} &&
               core.state().progress == before.progress && core.registers() == initial,
-          "Selected callback LIRPTL load changed the index or interrupt state before refusing");
+          "Refused LIRPTL load changed arithmetic, index or interrupt state");
     return;
   }
 
   const auto changed = postmodify && (trial.pex || trial.pey);
   const auto after = index - (changed ? Memory::displacement : 0U);
   const auto expected = trial.pex ? reserved | value : previous;
-  check(fixture::completed(step, 1, 1) && core.registers().pc == entry.address + entry.width &&
-            core.registers().lirptl == expected &&
-            core.registers().dag[0][Memory::index].index == after,
+  const auto registers = core.registers();
+  check(fixture::completed(step, 1, 1) && registers.pc == entry.address + entry.width &&
+            registers.lirptl == expected && registers.dag[0][Memory::index].index == after,
         "Predicated LIRPTL load changed the wrong latch bank, address index, or issue boundary");
+  if (alu != nullptr) { check_lirptl_indexed_alu(registers, *alu, {trial.pex, trial.pey}); }
   const auto retired = core.state();
   core.restore(checkpoint);
   check(fixture::completed(core.run_until(retired.progress.base_cycles), 1, 1) &&
@@ -1114,7 +1156,9 @@ void check_lirptl_indexed_trial(sharc::Core &core,
         "Replaying the predicated LIRPTL load changed its latched word or retired cycle");
 }
 
-void lirptl_indexed_dm(sharc::ExecutionMode mode, bool postmodify) {
+void lirptl_indexed_dm(sharc::ExecutionMode mode,
+                       bool postmodify,
+                       const LirptlIndexedAlu *alu = nullptr) {
   using Memory = LirptlIndexedMemory;
   constexpr std::uint32_t visa = 0x120700;
   constexpr std::uint32_t compact = 0x120720;
@@ -1122,18 +1166,22 @@ void lirptl_indexed_dm(sharc::ExecutionMode mode, bool postmodify) {
   constexpr std::uint64_t postindexed = 0x52c03e800000; // IF EQ LIRPTL = DM(I1,M3).
   constexpr std::uint64_t compact_no_compute = 0x3f0000;
   constexpr std::uint64_t nop = 0;
-  const std::array words{postmodify ? postindexed : preindexed, nop, idle};
+  const auto opcode = alu != nullptr ? alu->opcode : 0;
+  const std::array words{(postmodify ? postindexed : preindexed) | opcode, nop, idle};
   fixture::Program program(words);
   sharc::CodeSpan parcels;
   for (const auto word : words) { fixture::append(parcels, word); }
   add_visa_code(program, visa, parcels.parcels);
-  sharc::CodeSpan wide;
-  fixture::append(wide, words.front() | compact_no_compute, fixture::Width::wide_word);
-  fixture::append(wide, nop);
-  fixture::append(wide, idle);
-  add_visa_code(program, compact, wide.parcels);
   auto &variant = program.code.variants.front();
-  variant.entries.insert(variant.entries.end(), {visa, compact});
+  variant.entries.push_back(visa);
+  if (alu == nullptr) {
+    sharc::CodeSpan wide;
+    fixture::append(wide, words.front() | compact_no_compute, fixture::Width::wide_word);
+    fixture::append(wide, nop);
+    fixture::append(wide, idle);
+    add_visa_code(program, compact, wide.parcels);
+    variant.entries.push_back(compact);
+  }
   variant.layout.regions.push_back(fixture::normal_region(Memory::internal, 1, Memory::ram_id));
   variant.layout.regions.push_back({.first = Memory::external,
                                     .count = 1,
@@ -1166,9 +1214,37 @@ void lirptl_indexed_dm(sharc::ExecutionMode mode, bool postmodify) {
                               LirptlIndexedTrial{.pex = false, .pey = true, .external = true},
                               LirptlIndexedTrial{.pex = true, .pey = false, .external = true}};
   for (const auto entry : entries) {
-    for (const auto trial : trials) { check_lirptl_indexed_trial(core, entry, postmodify, trial); }
+    if (alu != nullptr && entry.address == compact) { continue; }
+    for (const auto trial : trials) {
+      check_lirptl_indexed_trial(core, entry, postmodify, trial, alu);
+    }
+    if (alu != nullptr) {
+      ram.front() = p6_active | p6_latch;
+      check_lirptl_indexed_trial(
+          core,
+          entry,
+          postmodify,
+          {.pex = true, .pey = true, .external = false, .refuses_value = true},
+          alu);
+      ram.front() = p6_latch | p6_enable;
+    }
   }
   check(!called, "Removed or refused scalar LIRPTL accesses must not invoke the owner");
+}
+
+void lirptl_indexed_parallel_alu(sharc::ExecutionMode mode) {
+  constexpr LirptlIndexedAlu fixed{.opcode = 0x1423, // R4 = R2 + R3.
+                                   .left = {11, 0xfffffff0},
+                                   .right = {2, 3},
+                                   .result = {13, 0xfffffff3}};
+  constexpr LirptlIndexedAlu floating{.opcode = 0x81423,
+                                      .left = {0x3fc00000, 0xc0000000},
+                                      .right = {0x3f800000, 0xbf800000},
+                                      .result = {0x40200000, 0xc0400000}};
+  for (const bool postmodify : {false, true}) {
+    lirptl_indexed_dm(mode, postmodify, &fixed);
+    lirptl_indexed_dm(mode, postmodify, &floating);
+  }
 }
 
 void lirptl_latch_write(sharc::ExecutionMode mode) {
@@ -2194,6 +2270,7 @@ int main() {
       lirptl_memory_load(mode, true);
       lirptl_indexed_dm(mode, false);
       lirptl_indexed_dm(mode, true);
+      lirptl_indexed_parallel_alu(mode);
       lirptl_latch_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);

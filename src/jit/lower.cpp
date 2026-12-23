@@ -619,14 +619,17 @@ bool loads_lirptl_from_memory(const Instruction &op) {
   const bool absolute = op.type == absolute_memory_type && full_width;
   const bool compact =
       op.instruction_set == InstructionSet::visa && op.bits == wide_instruction_bits;
-  const bool indexed = (op.type == memory_move_type || op.type == register_offset_memory_type) &&
-                       (full_width || compact) && op.compute.kind == ComputeKind::none;
-  if (!absolute && !indexed) { return false; }
+  const bool immediate = op.type == memory_move_type && (full_width || compact) &&
+                         op.compute.kind == ComputeKind::none;
+  const bool indexed = op.type == register_offset_memory_type &&
+                       ((full_width && supports_control_move_compute(op.compute)) ||
+                        (compact && op.compute.kind == ComputeKind::none));
+  if (!absolute && !immediate && !indexed) { return false; }
   const auto move = memory_move(op);
   const bool internal =
       move.address_operand >= internal_dm_first && move.address_operand < internal_dm_end;
   return !move.write && move.reg == lirptl_ureg && move.space == MemorySpace::data &&
-         !move.force_long && (indexed || internal);
+         !move.force_long && (immediate || indexed || internal);
 }
 
 bool loads_mode2_from_memory(const Instruction &op) {
