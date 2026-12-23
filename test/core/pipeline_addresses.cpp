@@ -2703,23 +2703,28 @@ constexpr std::array indexed_pm_dual_alu{
                  .word_scale = 1},
 };
 
+struct FloatingPmAluInputs {
+  std::array<std::uint64_t, 2> left{0x4010000000, 0xc088000000};  // 2.25, -4.25.
+  std::array<std::uint64_t, 2> right{0x3fc0000000, 0x4010000000}; // 1.5, 2.25.
+  std::uint32_t mode{};
+};
+
 constexpr PmParallelOp floating_pm_multiply_alu(std::uint64_t word,
                                                 std::array<std::uint64_t, 2> alu,
-                                                std::array<std::uint32_t, 2> flags) {
+                                                std::array<std::uint32_t, 2> flags,
+                                                FloatingPmAluInputs inputs = {}) {
   constexpr std::uint64_t two = 0x4000000000;
   constexpr std::uint64_t positive_product = 0x4040000000; // 3.
   constexpr std::uint64_t negative_product = 0xc040000000; // -3.
-  constexpr std::array<std::array<std::uint64_t, 2>, 3> operands{{
-      {0x3fc0000000, 0xbfc0000000}, // 1.5, -1.5.
-      {0x4010000000, 0xc088000000}, // 2.25, -4.25.
-      {0x3fc0000000, 0x4010000000}, // 1.5, 2.25.
-  }};
+  constexpr std::array<std::uint64_t, 2> multiplier_operand{0x3fc0000000,
+                                                            0xbfc0000000}; // 1.5, -1.5.
   return {.word = word,
           .left = {two, two},
           .result = {positive_product, negative_product},
           .left_result = {alu[0], alu[1]},
-          .multifunction_operands = operands,
+          .multifunction_operands = {multiplier_operand, inputs.left, inputs.right},
           .flags = {float_alu | flags[0], float_alu | flags[1] | multiplier_negative},
+          .mode = inputs.mode,
           .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status,
           .word_scale = 1};
 }
@@ -2763,6 +2768,21 @@ constexpr std::array indexed_pm_multifunction{
         0x586440, {0x4070000000, 0xc000000000}, {0, negative}), // ADD 3.75, -2.
     floating_pm_multiply_alu(
         0x596440, {0x3f40000000, 0xc0d0000000}, {0, negative}), // SUB 0.75, -6.5.
+    floating_pm_multiply_alu(0x5a6440,
+                             {0x3fc0000000, 0xc120000000}, // FLOAT 3 and -5 BY -1 and +1.
+                             {0, negative},
+                             {.left = {0x300, 0xfffffffb00}, .right = {0xffffffff00, 0x100}}),
+    floating_pm_multiply_alu(
+        0x5b6440,
+        {0xffffffff00, 0x200}, // FIX -1.25 and +1.75, nearest.
+        {negative, 0},
+        {.left = {0xbf20000000, 0x4060000000}, .right = {0x100, 0xffffffff00}}),
+    floating_pm_multiply_alu(0x5b6440,
+                             {0xfffffffe00, 0x100}, // FIX -1.25 and +1.75, TRUNC rounds down.
+                             {negative, 0},
+                             {.left = {0xbf20000000, 0x4060000000},
+                              .right = {0x100, 0xffffffff00},
+                              .mode = indexed_pm_truncate}),
     floating_pm_multiply_alu(
         0x5c6440, {0x3ff0000000, 0xbf80000000}, {0, negative}), // AVG 1.875, -1.
     floating_pm_multiply_alu(0x5d6440, {0x4010000000, 0x4088000000}, {0, indexed_pm_abs_sign}),
