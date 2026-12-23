@@ -613,8 +613,6 @@ bool loads_mode_from_memory(const Instruction &op) {
 constexpr std::uint32_t internal_dm_first = 0x80000;
 constexpr std::uint32_t internal_dm_end = 0x100000;
 
-unsigned branch_condition(const Instruction &op);
-
 bool loads_mode2_from_memory(const Instruction &op) {
   const bool full_width = op.bits == full_instruction_bits;
   const bool compact =
@@ -625,9 +623,7 @@ bool loads_mode2_from_memory(const Instruction &op) {
   const auto move = memory_move(op);
   const bool direct_sram = absolute && move.address_operand >= internal_dm_first &&
                            move.address_operand < internal_dm_end;
-  const bool register_indexed = indexed && op.compute.kind == ComputeKind::none &&
-                                (move.addressing == MemoryAddressing::indexed_offset ||
-                                 branch_condition(op) == true_condition);
+  const bool register_indexed = indexed && op.compute.kind == ComputeKind::none;
   return !move.write && move.reg == mode2_ureg && move.space == MemorySpace::data &&
          !move.force_long && (direct_sram || register_indexed);
 }
