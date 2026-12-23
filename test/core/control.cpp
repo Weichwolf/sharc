@@ -9019,8 +9019,11 @@ void paired_active_loop_data_mode(sharc::ExecutionMode mode, ActiveLoopBody body
   words[2] = pop_all_frames;
   words[4] = fixture::add(2, 0, 1);
   auto program = active_pop_program(words, body, base);
-  const auto image = sharc::Core::compile(
-      program.code, {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{restored_mode}});
+  const auto image = sharc::Core::compile(program.code,
+                                          {.mode = mode,
+                                           .callbacks = {},
+                                           .mode1_context = 0,
+                                           .mode1_contexts = std::vector{restored_mode}});
   sharc::Core core(program.memory(), mode);
   core.reset(base, set);
   auto registers = core.registers();
