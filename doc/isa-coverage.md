@@ -667,10 +667,12 @@ operations in Classic and full-width VISA. The ADD fixtures exercise
 opposite lane predicates, pre- and postmodification, refusal before ALU
 or index writeback and the saved TIMEN transition. See the Type 3a
 parallel execution rules in Programming Reference 2.4, pp. 9-13 to 9-15.
-The same indexed Type 3a loads and Type 5a register transfers can pair an
-FADD with the MODE2 write. The installed Classic and full-width VISA
-fixtures check independently authored positive and negative sums, separate
-SIMD predicates, ALU status, precise refusal and the saved TIMEN effect.
+The same indexed Type 3a loads and Type 5a register transfers can pair the
+single floating ALU operations qualified for MODE1 transfers with a MODE2
+write. Classic and full-width VISA fixtures check addition, subtraction,
+compare history without a register destination, binary scaling and fixed to
+floating conversion. Each fixture checks the lane predicates, arithmetic
+state, precise refusal and the saved TIMEN effect.
 Classic and full-width VISA Type 15a and compact VISA Type 15b also load
 MODE2 from direct internal normal-word DM. The fixed immediate displacement
 does not alter the address index. Installed cases check the signed offset,
