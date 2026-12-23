@@ -1415,7 +1415,8 @@ bool pipeline_multiply_with_alu(const Compute &compute) {
 
 bool uncached_pipeline_store(const Instruction &op) {
   if (op.instruction_set != InstructionSet::isa ||
-      (op.type != absolute_memory_type && op.type != register_offset_memory_type)) {
+      (op.type != absolute_memory_type && op.type != register_offset_memory_type &&
+       op.type != memory_move_type)) {
     return false;
   }
   const auto move = memory_move(op);
@@ -7702,8 +7703,9 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
             offset, builder_.getInt32(internal_pipeline_end - internal_pipeline_first));
       };
       auto *index = values[index_value + move.index];
-      auto *address =
-          effective_address(move, index, values[modifier_value + move.modifier.value()]);
+      auto *delta = move.modifier ? values[modifier_value + *move.modifier]
+                                  : builder_.getInt32(move.address_operand);
+      auto *address = effective_address(move, index, delta);
       qualified = builder_.CreateAnd(qualified, internal(address));
       if (move.addressing == MemoryAddressing::indexed_offset) {
         qualified = builder_.CreateAnd(qualified, internal(index));

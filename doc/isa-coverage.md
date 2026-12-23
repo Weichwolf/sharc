@@ -1798,6 +1798,12 @@ three-parcel fetches described in Programming Reference 2.4, Figure 4-3.
 The fixture checks saved predicates, writeback only for the selected
 postmodified store, exact external and ambiguous-entry refusal, original
 clocks and replay. Other mixed Fetch1, PM and forced-long forms remain open.
+Classic Type 15a normal-word PM stores with a signed immediate offset use
+the same uncached linear sequencer as the indexed register-offset forms.
+Installed fixtures check both pipeline stages, negative and positive offsets,
+both lanes, the unchanged index, exact CCLK timing and replay. The source index
+and effective address must be within internal SRAM. See Programming Reference
+2.4, section 9-56 and the Type 15a fields on page 10-21.
 Classic Type 14a absolute normal-word internal PM stores admit FADDR and
 DADDR with effective MODE2.CADIS in the linear, hazard-free sequencer.
 The missed fetch samples one word earlier and extends the following
