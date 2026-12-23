@@ -770,9 +770,12 @@ std::uint32_t immediate_register_value(const Instruction &op) {
   return static_cast<std::uint32_t>(op.word);
 }
 
-bool writes_lirptl_immediate(const Instruction &op) {
-  return op.type == immediate_move_type &&
-         loaded_register(op) == std::to_underlying(ControlRegister::lirptl);
+bool writes_lirptl_value(const Instruction &op) {
+  constexpr auto lirptl = std::to_underlying(ControlRegister::lirptl);
+  if (op.type == immediate_move_type) { return loaded_register(op) == lirptl; }
+  if (op.type != register_move_type || op.compute.kind != ComputeKind::none) { return false; }
+  const auto move = register_move(op);
+  return !move.swap && move.destination == lirptl && data_register(move.source);
 }
 
 bool writes_mode2_value(const Instruction &op) {
@@ -1350,7 +1353,7 @@ void validate_register_move(const Instruction &instruction, std::string_view ide
                         readable_control_register(move.source) || pipeline_read;
   const bool writable = writable_ureg(move.destination) || writes_mode_value(instruction) ||
                         writes_flag_value(instruction) || writes_interrupt_move(instruction) ||
-                        writes_mode2_value(instruction);
+                        writes_mode2_value(instruction) || writes_lirptl_value(instruction);
   if (!readable || !writable || !supported_compute(instruction.compute)) {
     reject(instruction,
            identity,
@@ -1533,7 +1536,7 @@ void validate_immediate_move(const Instruction &instruction, std::string_view id
       (instruction.word & reserved_immediate_bit) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved ISA immediate-move bit");
   }
-  if (writes_lirptl_immediate(instruction)) {
+  if (writes_lirptl_value(instruction)) {
     constexpr auto writable = lirptl_enable_mask | lirptl_latch_mask;
     if ((immediate_register_value(instruction) & ~writable) != 0) {
       reject(instruction,
@@ -5009,7 +5012,7 @@ void Lowering::instruction(Values &values,
     write_mode_or_flags(values, op, stall, partial);
     return;
   }
-  if (writes_lirptl_immediate(op)) {
+  if (writes_lirptl_value(op)) {
     write_lirptl(values, op, stall, partial);
     return;
   }
@@ -7303,21 +7306,34 @@ void Lowering::write_lirptl(const Values &values,
   auto *quiet = builder_.CreateAnd(builder_.CreateIsNull(requests), settled);
   auto *masked =
       builder_.CreateIsNull(builder_.CreateAnd(load(32, mode_slot), builder_.getInt32(irpten)));
-  const auto immediate = op.type == immediate_move_type;
-  const auto value = immediate_register_value(op);
+  constexpr auto writable = lirptl_enable_mask | lirptl_latch_mask;
+  const bool move = op.type != system_bit_type;
+  const auto mask = static_cast<std::uint32_t>(op.word);
+  auto *value = move ? scalar_move_word(values, op) : builder_.getInt32(mask);
+  auto *selected = scalar_move_condition(values, op);
   auto *allowed = builder_.CreateOr(masked, quiet);
-  if (immediate || (value & lirptl_latch_mask) != 0) {
+  if (move || (mask & lirptl_latch_mask) != 0) {
     // A latch written during service can be cleared by the interrupt controller.
     auto *secondary_service = builder_.CreateAnd(previous, builder_.getInt32(lirptl_pointer_mask));
     allowed = builder_.CreateAnd(
         masked, builder_.CreateIsNull(builder_.CreateOr(primary_service, secondary_service)));
   }
-  instruction_guard(values, op, allowed, partial, NativeExit::unsupported_lirptl_write);
-  constexpr auto writable = lirptl_enable_mask | lirptl_latch_mask;
+  if (move) {
+    auto *outside = builder_.CreateAnd(value, builder_.getInt32(~writable));
+    allowed = builder_.CreateAnd(allowed, builder_.CreateIsNull(outside));
+  }
+  instruction_guard(values,
+                    op,
+                    builder_.CreateOr(builder_.CreateNot(selected), allowed),
+                    partial,
+                    NativeExit::unsupported_lirptl_write);
   auto *updated =
-      immediate ? builder_.CreateOr(builder_.CreateAnd(previous, builder_.getInt32(~writable)),
-                                    builder_.getInt32(value))
-                : change_system_bits(previous, builder_.getInt32(value), system_bit_operation(op));
+      move ? builder_.CreateOr(builder_.CreateAnd(previous, builder_.getInt32(~writable)), value)
+           : change_system_bits(previous, value, system_bit_operation(op));
+  if (selected != builder_.getTrue()) {
+    updated = builder_.CreateSelect(selected, updated, previous);
+    deadline = builder_.CreateSelect(selected, deadline, load(64, lirptl_mask_effect_slot));
+  }
   store(updated, extended_interrupt_slot);
   store(deadline, lirptl_mask_effect_slot);
 }
@@ -11750,8 +11766,7 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
-        writes_mode(op) || writes_lirptl_bits(op) || writes_lirptl_immediate(op) ||
-        writes_mode2(op)) {
+        writes_mode(op) || writes_lirptl_bits(op) || writes_lirptl_value(op) || writes_mode2(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op) || explicit_loop_stack_operation(op) || pushes_pc(op) ||

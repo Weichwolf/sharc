@@ -711,38 +711,46 @@ void lirptl_mask_write(sharc::ExecutionMode mode) {
   }
 }
 
-struct LirptlImmediateEntry {
+struct LirptlValueEntry {
   std::uint32_t address;
   sharc::InstructionSet set;
   unsigned width;
 };
 
-void check_lirptl_immediate(sharc::Core &core, LirptlImmediateEntry entry) {
+void check_lirptl_value(sharc::Core &core, LirptlValueEntry entry, bool from_data) {
   constexpr auto value = p6_enable | p6_latch;
   constexpr std::uint32_t reserved = 1U << 30;
   constexpr std::uint32_t other_interrupt = (1U << 11) | (1U << 1);
+  constexpr unsigned source = 2;
+  constexpr unsigned extension_shift = 8;
+  constexpr std::uint32_t equal = 1;
   core.reset(entry.address, entry.set);
   auto initial = core.registers();
   initial.lirptl = reserved | other_interrupt;
+  if (from_data) {
+    initial.mode1 = simd;
+    initial.pe[0].astat = equal;
+    initial.pe[0].data[0][source] = std::uint64_t{value} << extension_shift;
+  }
   core.set_registers(initial);
   check(fixture::completed(core.run(1), 1, 1) &&
             core.registers().pc == entry.address + entry.width &&
             core.registers().lirptl == (reserved | value) && core.interrupt_latched(p6.source) &&
             !core.interrupt_ready(p6),
-        "LIRPTL immediate failed to replace the latches and masks while preserving reserved bits");
+        "LIRPTL transfer lost the latches, masks or reserved bits");
   const auto pending = core.save();
   check(fixture::completed(core.run(2), 2, 2) && !core.interrupt_ready(p6) &&
             fixture::completed(core.run(1), 1, 2) && core.interrupt_ready(p6),
-        "LIRPTL immediate changed the admission clock of its latched interrupt");
+        "LIRPTL transfer changed the admission clock of its latched interrupt");
   const auto ready = core.state();
   core.restore(pending);
   check(fixture::completed(core.run(3), 3, 4) && core.state() == ready,
-        "Snapshot replay changed the LIRPTL immediate and MODE1 transition");
+        "Snapshot replay changed the LIRPTL transfer and MODE1 transition");
   core.interrupt(p6);
   check(fixture::completed(core.run(1), 1, 4) &&
             core.registers().lirptl == (reserved | p6_enable) &&
             core.state().instruction_set == entry.set,
-        "RTI changed the new mask or the return format after LIRPTL immediate");
+        "RTI changed the new mask or the return format after the LIRPTL transfer");
 
   for (const bool service : {false, true}) {
     core.reset(entry.address, entry.set);
@@ -755,11 +763,43 @@ void check_lirptl_immediate(sharc::Core &core, LirptlImmediateEntry entry) {
     check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
               result.fault.address == entry.address && result.progress == sharc::Progress{} &&
               core.registers() == refused && core.state().progress == before.progress,
-          "A LIRPTL immediate with live interrupt admission changed state");
+          "A LIRPTL transfer with live interrupt admission changed state");
   }
 }
 
-void lirptl_immediate_write(sharc::ExecutionMode mode) {
+void check_lirptl_move_predicate(sharc::Core &core, LirptlValueEntry entry) {
+  constexpr unsigned source = 2;
+  constexpr unsigned extension_shift = 8;
+  constexpr std::uint32_t equal = 1;
+  constexpr std::uint64_t invalid = std::uint64_t{p6_active | p6_latch} << extension_shift;
+  core.reset(entry.address, entry.set);
+  auto initial = core.registers();
+  initial.mode1 = interrupt_enable | simd;
+  initial.lirptl = p6_enable;
+  initial.pe[0].data[0][source] = invalid;
+  initial.pe[1].data[0][source] = invalid;
+  initial.pe[1].astat = equal;
+  core.set_registers(initial);
+  const auto saved = core.save();
+  const auto skip = core.run(1);
+  const auto &skipped = core.state().registers;
+  check(fixture::completed(skip, 1, 1) && skipped.pc == entry.address + entry.width &&
+            skipped.lirptl == initial.lirptl && skipped.mode1 == initial.mode1 &&
+            skipped.pe == initial.pe && !core.interrupt_latched(p6.source),
+        "PEy alone consumed the LIRPTL move or changed interrupt service state");
+
+  core.restore(saved);
+  initial.mode1 = simd;
+  initial.pe[0].astat = equal;
+  core.set_registers(initial);
+  const auto result = core.run(1);
+  check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
+            result.fault.address == entry.address && result.progress == sharc::Progress{} &&
+            core.registers() == initial,
+        "An active LIRPTL register move with pointer bits changed architectural state");
+}
+
+void lirptl_value_write(sharc::ExecutionMode mode, bool from_data) {
   constexpr unsigned reg = 0x7d;
   constexpr auto value = p6_enable | p6_latch;
   constexpr std::uint64_t nop = 0;
@@ -767,15 +807,18 @@ void lirptl_immediate_write(sharc::ExecutionMode mode) {
   constexpr std::uint32_t visa_full = 0x120400;
   constexpr std::uint32_t visa_compact = 0x120500;
   constexpr std::uint64_t compact_immediate = 0x0ffd00000000;
-  constexpr std::array words{fixture::immediate(reg, value), nop, enable, nop, idle};
+  constexpr std::uint64_t conditional_move = 0x70013e800000; // IF EQ LIRPTL = R2.
+  constexpr std::uint64_t compact_move = 0x70013ebf0000;
+  const std::array words{
+      from_data ? conditional_move : fixture::immediate(reg, value), nop, enable, nop, idle};
   fixture::Program program(words);
   program.add_span(p6.vector, std::array{rti});
   for (const auto location : {visa_full, visa_compact}) {
     sharc::CodeSpan parcels;
     if (location == visa_compact) {
-      fixture::append(parcels,
-                      compact_immediate | (std::uint64_t{value} << 16),
-                      fixture::Width::wide_word); // LIRPTL = 0x401.
+      const auto compact =
+          from_data ? compact_move : (compact_immediate | (std::uint64_t{value} << 16));
+      fixture::append(parcels, compact, fixture::Width::wide_word);
     } else {
       fixture::append(parcels, words.front());
     }
@@ -786,14 +829,14 @@ void lirptl_immediate_write(sharc::ExecutionMode mode) {
   program.code.variants.front().interrupt_vectors = {p6};
   const auto image = fixture::compile(program.code, mode);
   constexpr std::array entries{
-      LirptlImmediateEntry{.address = base, .set = sharc::InstructionSet::isa, .width = 1},
-      LirptlImmediateEntry{.address = visa_full, .set = sharc::InstructionSet::visa, .width = 3},
-      LirptlImmediateEntry{
-          .address = visa_compact, .set = sharc::InstructionSet::visa, .width = 2}};
+      LirptlValueEntry{.address = base, .set = sharc::InstructionSet::isa, .width = 1},
+      LirptlValueEntry{.address = visa_full, .set = sharc::InstructionSet::visa, .width = 3},
+      LirptlValueEntry{.address = visa_compact, .set = sharc::InstructionSet::visa, .width = 2}};
   for (const auto entry : entries) {
     sharc::Core core(program.memory(), mode);
     static_cast<void>(core.install(image, fixture::Program::variant_id));
-    check_lirptl_immediate(core, entry);
+    check_lirptl_value(core, entry, from_data);
+    if (from_data) { check_lirptl_move_predicate(core, entry); }
   }
 }
 
@@ -1813,7 +1856,8 @@ int main() {
       irq_control_bits(mode);
       irq_mask_write(mode);
       lirptl_mask_write(mode);
-      lirptl_immediate_write(mode);
+      lirptl_value_write(mode, false);
+      lirptl_value_write(mode, true);
       lirptl_latch_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);
