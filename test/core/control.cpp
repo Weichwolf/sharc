@@ -8998,6 +8998,58 @@ void paired_active_loop_stack_pop(sharc::ExecutionMode mode, ActiveLoopPopCase i
         "Grouped replay changed the paired pop or its continuation");
 }
 
+void paired_active_loop_data_mode(sharc::ExecutionMode mode, ActiveLoopBody body) {
+  constexpr auto alusat = 1U << 13;
+  constexpr auto simd = 1U << 21;
+  constexpr auto restored_mode = alusat | simd;
+  constexpr std::uint64_t positive_limit = 0x7fffffff00;
+  constexpr std::uint64_t negative_limit = 0x8000000000;
+  constexpr std::uint64_t one = 0x100;
+  constexpr std::uint64_t minus_one = 0xffffffff00;
+  const auto visa = body == ActiveLoopBody::mixed_visa;
+  const auto set = visa ? sharc::InstructionSet::visa : sharc::InstructionSet::isa;
+  constexpr std::uint32_t visa_base = 0x120600;
+  const auto base = visa ? visa_base : fixture::code_address;
+  constexpr unsigned end = 16;
+  const auto loop_span = visa ? end * 3 - 2 : end;
+  constexpr std::uint64_t counted_do_three = 0x0c0003000000;
+  constexpr std::uint64_t pop_all_frames = 0x175400000000;
+  std::array<std::uint64_t, end + 2> words{};
+  words[0] = counted_do_three | std::uint64_t{loop_span};
+  words[2] = pop_all_frames;
+  words[4] = fixture::add(2, 0, 1);
+  auto program = active_pop_program(words, body, base);
+  const auto image = sharc::Core::compile(
+      program.code, {.mode = mode, .callbacks = {}, .mode1_contexts = std::vector{restored_mode}});
+  sharc::Core core(program.memory(), mode);
+  core.reset(base, set);
+  auto registers = core.registers();
+  registers.status_depth = 1;
+  registers.status_stack[0].mode1 = restored_mode;
+  registers.pe[0].data[0][0] = positive_limit;
+  registers.pe[0].data[0][1] = one;
+  registers.pe[1].data[0][0] = negative_limit;
+  registers.pe[1].data[0][1] = minus_one;
+  fixture::install(core, image, registers);
+  check(fixture::completed(core.run(2), 2, 2) && core.registers().loop_address_depth == 1 &&
+            core.registers().mode1 == 0,
+        "The counted body did not reach POP STS with its original data mode");
+  const auto before = core.save();
+  check(fixture::completed(core.run(1), 1, 1) && core.registers().mode1 == restored_mode &&
+            core.registers().pc_stack_pointer == 0 && core.registers().status_depth == 0 &&
+            core.registers().loop_address_depth == 0,
+        "The simultaneous PC and loop pop did not restore SIMD and ALUSAT");
+  check(fixture::completed(core.run(2), 2, 3) &&
+            core.registers().pe[0].data[0][2] == positive_limit &&
+            core.registers().pe[1].data[0][2] == negative_limit,
+        "The addition after the Decode hold did not saturate both restored SIMD lanes");
+  const auto after = core.state();
+  core.restore(before);
+  check(fixture::completed(core.run_until(after.progress.base_cycles), 3, 4) &&
+            core.state() == after,
+        "The grouped data-mode restore changed the paired pop or its successor timing");
+}
+
 enum class LoopPopEncoding : std::uint8_t { separate, combined };
 
 void nested_active_loop_stack_pop(sharc::ExecutionMode mode, LoopPopEncoding encoding) {
@@ -9098,6 +9150,8 @@ void loop_stack_forms() {
       paired_active_loop_stack_pop(mode, {.body = body, .at_fetch = true, .pops_status = true});
       paired_active_loop_stack_pop(mode, {.body = body, .pops_status = true, .empty_status = true});
     }
+    paired_active_loop_data_mode(mode, ActiveLoopBody::classic);
+    paired_active_loop_data_mode(mode, ActiveLoopBody::mixed_visa);
     nested_active_loop_stack_pop(mode, LoopPopEncoding::separate);
     nested_active_loop_stack_pop(mode, LoopPopEncoding::combined);
   }
