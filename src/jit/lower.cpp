@@ -616,7 +616,8 @@ constexpr std::uint32_t internal_dm_end = 0x100000;
 bool supports_mode2_compute(const Compute &compute) {
   return compute.kind == ComputeKind::none ||
          (compute.kind == ComputeKind::alu &&
-          std::ranges::contains(fixed_operations, compute.opcode));
+          (std::ranges::contains(fixed_operations, compute.opcode) ||
+           static_cast<FloatingOp>(compute.opcode) == FloatingOp::add));
 }
 
 bool loads_mode2_from_memory(const Instruction &op) {
