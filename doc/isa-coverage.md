@@ -514,8 +514,9 @@ stack refuses the packet before either pointer moves or the cache flushes.
 Classic and full-width VISA Type 20a can also pop LOOP and STS in one
 packet when the loop stack contains inactive frames. The status restore
 can change MODE1 with the usual Decode hold while the PC stack stays
-unchanged. Installed fixtures check retained loop and status cells,
-saved mode, optional cache latency and grouped replay.
+unchanged. Adding POP PC restores the prior PC stack pointer while the
+saved MODE1 takes effect with the same Decode hold. Installed fixtures
+check all affected stack cells, optional cache latency and grouped replay.
 
 Classic and full-width VISA Type 20a FLUSH CACHE invalidate the tracked cache
 after one processor clock from internal RAM or two from external memory. The

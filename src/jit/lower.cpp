@@ -3399,10 +3399,12 @@ std::optional<std::uint32_t> Lowering::mode_write_jump_target(const Instruction 
 llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
                                              const Instruction &op,
                                              std::uint32_t write_mask) {
-  if (explicit_loop_stack_operation(op) && pops_status(op) && !pops_pc(op)) {
-    // The explicit loop-stack guard has already checked this pair for
-    // active and buffered loops. Its stack can contain inactive cells.
-    return builder_.getTrue();
+  if (explicit_loop_stack_operation(op) && pops_status(op)) {
+    // The stack guard has already excluded buffered loops. A paired
+    // PC pop can also release a live loop, whose data mode is still held.
+    auto *first_frame = loop_cell(loop_frames_slot, builder_.getInt32(0));
+    auto *frame = builder_.CreateLoad(builder_.getInt32Ty(), first_frame);
+    return builder_.CreateIsNull(frame);
   }
   auto *depth = load(8, loop_address_depth_slot);
   auto *loop_free = builder_.CreateIsNull(depth);

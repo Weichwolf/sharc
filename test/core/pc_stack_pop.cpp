@@ -24,6 +24,8 @@ constexpr std::uint64_t push_pc_and_status = 0x172800000000;
 constexpr std::uint64_t push_pc_status_flush = 0x172a00000000;
 constexpr std::uint64_t push_all = 0x17a800000000;
 constexpr std::uint64_t push_all_flush = 0x17aa00000000;
+constexpr std::uint64_t pop_all = 0x175400000000;
+constexpr std::uint64_t pop_all_flush = 0x175600000000;
 constexpr std::uint64_t push_pc_loop = 0x178800000000;
 constexpr std::uint64_t pop_pc_loop = 0x174400000000;
 constexpr std::uint64_t push_loop_status = 0x17a000000000;
@@ -103,12 +105,12 @@ fixture::Program program() {
                              nop,
                              push_all,
                              read_pcstk,
-                             nop,
+                             pop_all,
                              nop,
                              pm_load,
                              push_all_flush,
                              read_pcstk,
-                             nop,
+                             pop_all_flush,
                              nop,
                              push_pc_loop,
                              read_pcstk,
@@ -308,16 +310,10 @@ void combined_stack_push(sharc::Core &core, Entry entry, CacheAction cache, Push
             core.registers().pe[0].data[0][0] == (std::uint64_t{next} << 8) &&
             (!flushing || core.instruction_cache().known_empty),
         "PUSH STS must hold Decode once while the follower reads the new PCSTK");
-  if (pushes_loop) {
-    const auto final = core.state();
-    core.restore(snapshot);
-    check(completed(core.run(2), 2, 3) && core.state() == final &&
-              (!flushing || core.instruction_cache().known_empty),
-          "Grouped replay changed the combined loop, PC and status push");
-    return;
-  }
-  check(completed(core.run(1), 1, 1) && completed(core.run(1), 1, 2),
-        "The combined pop lost its single Decode hold");
+  check(completed(core.run(1), 1, 1) &&
+            core.instruction_cache().invalidation_pending == (flushing && pushes_loop) &&
+            completed(core.run(1), 1, 2),
+        "The combined pop lost its cache invalidation or single Decode hold");
   const auto popped = core.registers();
   check(popped.status_depth == 1 && popped.pc_stack_pointer == 1 &&
             popped.status_stack == status_cells && popped.pc_stack == pc_cells &&
