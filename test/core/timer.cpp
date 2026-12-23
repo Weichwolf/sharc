@@ -606,11 +606,31 @@ struct ParallelTimerTransfer {
   static constexpr auto initial_count = 7U;
   static constexpr std::uint64_t one = 1U << 8;
   static constexpr std::uint64_t compute_field = 0x7fffff;
-  // IF EQ MODE2 = R2, R6 = R0 + R1.
-  static constexpr std::uint64_t packet = 0x70013a000000 | (fixture::add(6, 0, 1) & compute_field);
 };
 
-void check_parallel_timer_transfer(sharc::Core &core) {
+struct Mode2Alu {
+  std::uint64_t field;
+  std::array<std::uint64_t, 2> left, right, result;
+  std::array<std::uint32_t, 2> status;
+};
+
+constexpr auto integer_unit = ParallelTimerTransfer::one;
+constexpr std::uint32_t floating_status = 1U << 10;
+constexpr std::uint32_t negative_status = 1U << 2; // ASTAT.AN, PRM Table A-6.
+constexpr std::array mode2_alu_cases{
+    Mode2Alu{.field = fixture::add(6, 0, 1) & ParallelTimerTransfer::compute_field,
+             .left = {2 * integer_unit, 3 * integer_unit},
+             .right = {4 * integer_unit, 5 * integer_unit},
+             .result = {6 * integer_unit, 8 * integer_unit},
+             .status = {0, 0}},
+    Mode2Alu{.field = 0x081601,                      // F6 = F0 + F1.
+             .left = {0x3fc0000000, 0x4060000000},   // 1.5, 3.5.
+             .right = {0xc060000000, 0x4090000000},  // -3.5, 4.5.
+             .result = {0xc000000000, 0x4100000000}, // -2, 8.
+             .status = {floating_status | negative_status, floating_status}},
+};
+
+void check_parallel_timer_transfer(sharc::Core &core, const Mode2Alu &alu, std::uint64_t packet) {
   using Case = ParallelTimerTransfer;
   auto initial = core.registers();
   initial.mode1 = Case::simd;
@@ -619,15 +639,16 @@ void check_parallel_timer_transfer(sharc::Core &core) {
   initial.pe[1].astat = Case::az;
   for (unsigned lane = 0; lane < initial.pe.size(); ++lane) {
     auto &pe = initial.pe[lane];
-    pe.data[0][0] = (2U + lane) * Case::one;
-    pe.data[0][1] = (4U + lane) * Case::one;
+    pe.data[0][0] = alu.left[lane];
+    pe.data[0][1] = alu.right[lane];
     pe.data[0][2] = Case::timer_enable * Case::one;
   }
   core.set_registers(initial);
   check(completed(core.run(1), 1, 1) && core.registers().mode2 == Case::reserved &&
             core.registers().tcount == Case::initial_count && !core.timer_expiry_in() &&
             core.registers().pe[0].data[0][6] == 0 &&
-            core.registers().pe[1].data[0][6] == 8 * Case::one && core.registers().pe[1].astat == 0,
+            core.registers().pe[1].data[0][6] == alu.result[1] &&
+            core.registers().pe[1].astat == alu.status[1],
         "PEy compute changed TIMEN or lost the first selected result");
 
   auto selected = core.registers();
@@ -637,8 +658,10 @@ void check_parallel_timer_transfer(sharc::Core &core) {
   check(completed(core.run(1), 1, 1) &&
             core.registers().mode2 == (Case::reserved | Case::timer_enable) &&
             core.registers().tcount == Case::initial_count &&
-            core.registers().pe[0].data[0][6] == 6 * Case::one &&
-            core.registers().pe[0].astat == 0 && core.registers().pe[1].data[0][6] == 8 * Case::one,
+            core.registers().pe[0].data[0][6] == alu.result[0] &&
+            core.registers().pe[0].astat == alu.status[0] &&
+            core.registers().pe[1].data[0][6] == alu.result[1] &&
+            core.registers().pe[1].astat == alu.status[1],
         "PEx compute or TIMEN moved to a different instruction boundary");
   const auto pending = core.save();
   check(completed(core.run(1), 1, 1) && core.registers().tcount == Case::initial_count &&
@@ -660,14 +683,14 @@ void check_parallel_timer_transfer(sharc::Core &core) {
   const auto stopped = core.state();
   const auto result = core.run(1);
   check(result.has_fault && result.fault.address == stopped.registers.pc &&
-            result.fault.instruction == Case::packet && result.progress == sharc::Progress{} &&
+            result.fault.instruction == packet && result.progress == sharc::Progress{} &&
             core.registers() == stopped.registers && core.state().progress == stopped.progress,
         "An unsupported MODE2 change published a timer or parallel arithmetic effect");
 }
 
-void parallel_timer_transfer(sharc::ExecutionMode mode) {
-  constexpr auto packet = ParallelTimerTransfer::packet;
-  constexpr std::array words{packet, packet, nop, nop, packet};
+void parallel_timer_transfer(sharc::ExecutionMode mode, const Mode2Alu &alu) {
+  const std::uint64_t packet = 0x70013a000000 | alu.field; // IF EQ MODE2 = R2, compute.
+  const std::array words{packet, packet, nop, nop, packet};
   constexpr std::uint32_t visa = 0x120400;
   fixture::Program program(words);
   sharc::CodeSpan parcels;
@@ -680,7 +703,7 @@ void parallel_timer_transfer(sharc::ExecutionMode mode) {
     sharc::Core core(program.memory(), mode);
     (void)core.install(native, fixture::Program::variant_id);
     core.reset(entry, set);
-    check_parallel_timer_transfer(core);
+    check_parallel_timer_transfer(core, alu, packet);
   }
 }
 
@@ -692,7 +715,10 @@ struct IndexedTimerTransfer {
   static constexpr std::uint32_t decrement = 0U - displacement;
 };
 
-void check_parallel_indexed_timer_load(sharc::Core &core, std::uint32_t &word, bool postmodified) {
+void check_parallel_indexed_timer_load(sharc::Core &core,
+                                       std::uint32_t &word,
+                                       bool postmodified,
+                                       const Mode2Alu &alu) {
   using Timer = ParallelTimerTransfer;
   using Indexed = IndexedTimerTransfer;
   auto initial = core.registers();
@@ -706,8 +732,8 @@ void check_parallel_indexed_timer_load(sharc::Core &core, std::uint32_t &word, b
       postmodified ? Indexed::address - Indexed::displacement : dag[Indexed::index].index;
   const auto index_value = [&] { return core.registers().dag[0][Indexed::index].index; };
   for (unsigned lane = 0; lane < initial.pe.size(); ++lane) {
-    initial.pe[lane].data[0][0] = (2U + lane) * Timer::one;
-    initial.pe[lane].data[0][1] = (4U + lane) * Timer::one;
+    initial.pe[lane].data[0][0] = alu.left[lane];
+    initial.pe[lane].data[0][1] = alu.right[lane];
   }
   constexpr unsigned result_register = 6;
   initial.pe[1].astat = Timer::az;
@@ -716,8 +742,8 @@ void check_parallel_indexed_timer_load(sharc::Core &core, std::uint32_t &word, b
   word = Timer::external_cache_disable;
   check(completed(core.run(1), 1, 1) && core.registers().mode2 == Timer::reserved &&
             core.registers().pe[0].data[0][result_register] == 0 &&
-            core.registers().pe[1].data[0][result_register] == 8 * Timer::one &&
-            core.registers().pe[1].astat == 0 && index_value() == next_index,
+            core.registers().pe[1].data[0][result_register] == alu.result[1] &&
+            core.registers().pe[1].astat == alu.status[1] && index_value() == next_index,
         "PEy has a separate compute predicate and cannot load the shared MODE2");
 
   core.restore(before);
@@ -736,10 +762,10 @@ void check_parallel_indexed_timer_load(sharc::Core &core, std::uint32_t &word, b
   check(completed(core.run(1), 1, 1) &&
             core.registers().mode2 == (Timer::reserved | Timer::timer_enable) &&
             core.registers().tcount == Timer::initial_count &&
-            core.registers().pe[0].data[0][result_register] == 6 * Timer::one &&
-            core.registers().pe[0].astat == 0 &&
+            core.registers().pe[0].data[0][result_register] == alu.result[0] &&
+            core.registers().pe[0].astat == alu.status[0] &&
             core.registers().pe[1].data[0][result_register] == 0 && index_value() == next_index,
-        "PEx failed to commit the selected fixed ALU, SRAM and DAG effects together");
+        "PEx failed to commit the selected ALU, SRAM and DAG effects together");
   const auto pending = core.save();
   check(completed(core.run(1), 1, 1) && core.registers().tcount == Timer::initial_count &&
             completed(core.run(1), 1, 1) && core.registers().tcount == Timer::initial_count - 1,
@@ -750,14 +776,14 @@ void check_parallel_indexed_timer_load(sharc::Core &core, std::uint32_t &word, b
         "Saved parallel indexed MODE2 load lost its pending TIMEN transition");
 }
 
-void parallel_indexed_timer_load(sharc::ExecutionMode mode, bool postmodified) {
-  using Timer = ParallelTimerTransfer;
+void parallel_indexed_timer_load(sharc::ExecutionMode mode,
+                                 bool postmodified,
+                                 const Mode2Alu &alu) {
   using Indexed = IndexedTimerTransfer;
-  // IF EQ R6 = R0 + R1, MODE2 = DM(M3,I1) or DM(I1,M3).
+  // IF EQ compute, MODE2 = DM(M3,I1) or DM(I1,M3).
   constexpr std::uint64_t preindexed = 0x42c03a000000;
   constexpr std::uint64_t postindexed = 0x52c03a000000;
-  const auto packet =
-      (postmodified ? postindexed : preindexed) | (fixture::add(6, 0, 1) & Timer::compute_field);
+  const auto packet = (postmodified ? postindexed : preindexed) | alu.field;
   constexpr std::uint32_t visa = 0x120400;
   constexpr unsigned ram_id = 47;
   const std::array words{packet, nop, nop};
@@ -775,7 +801,7 @@ void parallel_indexed_timer_load(sharc::ExecutionMode mode, bool postmodified) {
     sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(ram))), mode);
     static_cast<void>(core.install(image, fixture::Program::variant_id));
     core.reset(entry, set);
-    check_parallel_indexed_timer_load(core, ram.front(), postmodified);
+    check_parallel_indexed_timer_load(core, ram.front(), postmodified, alu);
   }
 }
 
@@ -1043,8 +1069,11 @@ int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
       immediate_offset_timer_load(mode);
-      parallel_indexed_timer_load(mode, false);
-      parallel_indexed_timer_load(mode, true);
+      for (const auto &alu : mode2_alu_cases) {
+        parallel_indexed_timer_load(mode, false, alu);
+        parallel_indexed_timer_load(mode, true, alu);
+        parallel_timer_transfer(mode, alu);
+      }
       programmed_timer(mode);
       timer_mode_transfers(mode);
       timer_mode_internal_dm(mode);
@@ -1056,7 +1085,6 @@ int main() {
       timer_mode_predicated_dm(mode, true);
       timer_mode_callback_refusal(mode);
       compact_cache_timer_modes(mode);
-      parallel_timer_transfer(mode);
       idle_interrupts(mode);
       refuse_delayed_timer_exit(mode);
       delayed_timer_interrupt(mode);
