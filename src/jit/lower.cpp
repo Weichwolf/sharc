@@ -1402,11 +1402,16 @@ bool compact_preindexed_fetch_store(const Instruction &op) {
          !move.force_long && move.addressing == MemoryAddressing::indexed_offset;
 }
 
-bool pipeline_multiply_add(const Compute &compute) {
-  constexpr unsigned rounded_fractional_multiply_and_add = 4;
-  return compute.kind == ComputeKind::multiply_alu &&
-         (compute.opcode == rounded_fractional_multiply_and_add ||
-          compute.opcode == float_multifunction_start);
+bool pipeline_multiply_with_alu(const Compute &compute) {
+  constexpr unsigned fixed_multiply_add = 4;
+  constexpr unsigned fixed_multiply_average = 6;
+  constexpr unsigned float_multiply_subtract = float_multifunction_start + 1;
+  constexpr unsigned float_multiply_average = float_multifunction_start + 4;
+  const auto opcode = compute.opcode;
+  const bool fixed = opcode >= fixed_multiply_add && opcode <= fixed_multiply_average;
+  const bool floating = opcode == float_multifunction_start || opcode == float_multiply_subtract ||
+                        opcode == float_multiply_average;
+  return compute.kind == ComputeKind::multiply_alu && (fixed || floating);
 }
 
 bool uncached_pipeline_store(const Instruction &op) {
@@ -1422,7 +1427,7 @@ bool uncached_pipeline_store(const Instruction &op) {
       move.addressing != MemoryAddressing::absolute &&
       (pipeline_fixed_compute(op.compute) || pipeline_float_alu(op.compute) ||
        pipeline_register_shift(op.compute) || multiplier_register_product(op.compute) ||
-       op.compute.kind == ComputeKind::dual_alu || pipeline_multiply_add(op.compute));
+       op.compute.kind == ComputeKind::dual_alu || pipeline_multiply_with_alu(op.compute));
   return move.space == MemorySpace::program && move.write && !move.force_long &&
          pipeline_address_register(move.reg) && op.address >= internal_pipeline_first &&
          op.address + loop_fetch_distance < internal_pipeline_end && (absolute || indexed);
