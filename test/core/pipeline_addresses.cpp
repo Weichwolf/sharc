@@ -2803,6 +2803,7 @@ struct IndexedPmCase {
   bool reversed{};
   bool preindexed{};
   bool external{};
+  std::optional<std::int32_t> immediate = std::nullopt;
   PmParallelOp compute{};
 };
 
@@ -2841,7 +2842,10 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, const IndexedPmC
   const auto ordinary = input.external ? external_address : dm_base;
   const auto reversed = input.external ? dm_base : reversed_internal;
   const auto postmodified = input.reversed ? reversed : ordinary;
-  const auto address = input.preindexed ? dm_base + stride : postmodified;
+  const auto preindexed = input.preindexed || input.immediate.has_value();
+  const auto preindexed_base =
+      input.immediate ? ordinary - static_cast<std::uint32_t>(*input.immediate) : dm_base + stride;
+  const auto address = preindexed ? preindexed_base : postmodified;
   const auto delta = input.preindexed ? ordinary - address : stride;
   core.reset(indexed_pm_entry);
   auto initial = core.registers();
@@ -2877,7 +2881,7 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, const IndexedPmC
     return;
   }
   const auto selected = input.predicates & (input.lane_mode == simd ? 3U : 1U);
-  const auto advanced = input.preindexed || selected == 0 ? address : address + stride;
+  const auto advanced = preindexed || selected == 0 ? address : address + stride;
   const auto sample = indexed_pm_entry + input.sample_offset;
   check(fixture::completed(effect, 1, 2) && core.registers().dag[0][index].index == advanced &&
             ram[0] == ((selected & 1U) != 0 ? sample : untouched_word) &&
@@ -2900,10 +2904,12 @@ void check_uncached_indexed_pm(sharc::Core &core, DmWords &ram, const IndexedPmC
 void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
                                 bool prepare_only,
                                 bool install_only) {
-  constexpr std::uint64_t read_before = 0x76be80000000;    // R0 = EMUCLK.
-  constexpr std::uint64_t read_after = 0x76be80800000;     // R1 = EMUCLK.
-  constexpr std::uint64_t postmod_fetch = 0x52c1b0000000;  // IF EQ PM(I9,M11) = FADDR.
-  constexpr std::uint64_t postmod_decode = 0x52c1b0800000; // IF EQ PM(I9,M11) = DADDR.
+  constexpr std::uint64_t read_before = 0x76be80000000;      // R0 = EMUCLK.
+  constexpr std::uint64_t read_after = 0x76be80800000;       // R1 = EMUCLK.
+  constexpr std::uint64_t postmod_fetch = 0x52c1b0000000;    // IF EQ PM(I9,M11) = FADDR.
+  constexpr std::uint64_t postmod_decode = 0x52c1b0800000;   // IF EQ PM(I9,M11) = DADDR.
+  constexpr std::uint64_t immediate_fetch = 0xb360fffffffe;  // PM(-2,I9) = FADDR.
+  constexpr std::uint64_t immediate_decode = 0xb36100000002; // PM(2,I9) = DADDR.
   constexpr auto dag_index_low = std::uint64_t{1} << 41;
   constexpr auto postmodify = std::uint64_t{1} << 44;
 
@@ -2912,6 +2918,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
     unsigned offset;
     bool reversed{};
     bool preindexed{};
+    std::optional<std::int32_t> immediate = std::nullopt;
     PmParallelOp compute{};
   };
 
@@ -2920,7 +2927,9 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
       StoreForm{.word = postmod_decode, .offset = 2U},
       StoreForm{.word = postmod_fetch & ~dag_index_low, .offset = 4U, .reversed = true},
       StoreForm{.word = postmod_fetch & ~postmodify, .offset = 4U, .preindexed = true},
-      StoreForm{.word = postmod_decode & ~postmodify, .offset = 2U, .preindexed = true}};
+      StoreForm{.word = postmod_decode & ~postmodify, .offset = 2U, .preindexed = true},
+      StoreForm{.word = immediate_fetch, .offset = 4U, .immediate = -2},
+      StoreForm{.word = immediate_decode, .offset = 2U, .immediate = 2}};
   const auto append_parallel = [&](const PmParallelOp &compute) {
     stores.push_back({.word = postmod_fetch | compute.word, .offset = 4U, .compute = compute});
     stores.push_back({.word = (postmod_decode & ~postmodify) | compute.word,
@@ -2938,7 +2947,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
   for (const auto &compute : indexed_pm_dual_alu) { append_parallel(compute); }
   for (const auto &compute : indexed_pm_multifunction) { append_parallel(compute); }
   auto indexed_options = options;
-  for (const auto &[store, offset, reversed, preindexed, compute] : stores) {
+  for (const auto &[store, offset, reversed, preindexed, immediate, compute] : stores) {
     const auto context = compute.mode | (reversed ? reverse_pm_index : 0U);
     indexed_options.mode1_contexts = std::vector{context | simd};
     const bool test_sisd = compute.status_mask != indexed_pm_alu_status;
@@ -2958,7 +2967,8 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
     static_cast<void>(core.install(image, fixture::Program::variant_id));
     if (install_only) { continue; }
     for (const auto installed_mode : *indexed_options.mode1_contexts) {
-      for (unsigned predicates = 0; predicates < 4; ++predicates) {
+      const unsigned first = immediate.has_value() ? 3 : 0;
+      for (unsigned predicates = first; predicates < 4; ++predicates) {
         check_uncached_indexed_pm(core,
                                   ram,
                                   {.sample_offset = offset,
@@ -2966,6 +2976,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
                                    .lane_mode = installed_mode & simd,
                                    .reversed = reversed,
                                    .preindexed = preindexed,
+                                   .immediate = immediate,
                                    .compute = compute});
       }
     }
@@ -2976,6 +2987,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
                                .reversed = reversed,
                                .preindexed = preindexed,
                                .external = true,
+                               .immediate = immediate,
                                .compute = compute});
   }
 }
