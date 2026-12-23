@@ -3399,6 +3399,11 @@ std::optional<std::uint32_t> Lowering::mode_write_jump_target(const Instruction 
 llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
                                              const Instruction &op,
                                              std::uint32_t write_mask) {
+  if (explicit_loop_stack_operation(op) && pops_status(op) && !pops_pc(op)) {
+    // The explicit loop-stack guard has already checked this pair for
+    // active and buffered loops. Its stack can contain inactive cells.
+    return builder_.getTrue();
+  }
   auto *depth = load(8, loop_address_depth_slot);
   auto *loop_free = builder_.CreateIsNull(depth);
   constexpr auto loop_modes = saturation_mode | simd_mode;
