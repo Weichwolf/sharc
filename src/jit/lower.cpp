@@ -1405,10 +1405,11 @@ bool pipeline_multiply_with_alu(const Compute &compute) {
   constexpr unsigned fixed_multiply_average = 6;
   constexpr unsigned float_multiply_subtract = float_multifunction_start + 1;
   constexpr unsigned float_multiply_average = float_multifunction_start + 4;
+  constexpr unsigned float_multiply_minimum = float_multifunction_start + 7;
   const auto opcode = compute.opcode;
   const bool fixed = opcode >= fixed_multiply_add && opcode <= fixed_multiply_average;
   const bool floating = opcode == float_multifunction_start || opcode == float_multiply_subtract ||
-                        opcode == float_multiply_average;
+                        (opcode >= float_multiply_average && opcode <= float_multiply_minimum);
   return compute.kind == ComputeKind::multiply_alu && (fixed || floating);
 }
 
