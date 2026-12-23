@@ -26,6 +26,10 @@ constexpr std::uint64_t push_all = 0x17a800000000;
 constexpr std::uint64_t push_all_flush = 0x17aa00000000;
 constexpr std::uint64_t push_pc_loop = 0x178800000000;
 constexpr std::uint64_t pop_pc_loop = 0x174400000000;
+constexpr std::uint64_t push_loop_status = 0x17a000000000;
+constexpr std::uint64_t pop_loop_status = 0x175000000000;
+constexpr std::uint64_t push_loop_status_flush = 0x17a200000000;
+constexpr std::uint64_t pop_loop_status_flush = 0x175200000000;
 constexpr std::uint64_t nop = 0;
 constexpr std::uint64_t read_pcstk = 0x767e00000000; // R0 = PCSTK.
 constexpr std::uint32_t internal = 0x88000;
@@ -46,6 +50,8 @@ constexpr unsigned paired_push_flush_offset = 29;
 constexpr unsigned all_push_offset = 34;
 constexpr unsigned all_push_flush_offset = 38;
 constexpr unsigned pc_loop_push_offset = 43;
+constexpr unsigned loop_status_offset = 47;
+constexpr unsigned loop_status_flush_offset = 51;
 constexpr sharc::InterruptRequest irq{.source = 4, .vector = 0x8c010};
 constexpr std::uint32_t enable_interrupts = 1U << 12;
 constexpr std::uint32_t saturating_alu = 1U << 13;
@@ -107,6 +113,16 @@ fixture::Program program() {
                              push_pc_loop,
                              read_pcstk,
                              pop_pc_loop,
+                             nop,
+                             push_loop_status,
+                             read_pcstk,
+                             pop_loop_status,
+                             nop,
+                             pm_load,
+                             push_loop_status_flush,
+                             read_pcstk,
+                             pm_load,
+                             pop_loop_status_flush,
                              nop};
   fixture::Program result(words, internal);
   result.add_span(irq.vector, std::array{pop, nop});
@@ -126,6 +142,8 @@ fixture::Program program() {
                           internal + all_push_offset,
                           internal + all_push_flush_offset,
                           internal + pc_loop_push_offset,
+                          internal + loop_status_offset,
+                          internal + loop_status_flush_offset,
                           external_visa,
                           external_visa + (4 * visa.width),
                           external_visa + (9 * visa.width),
@@ -136,7 +154,9 @@ fixture::Program program() {
                           external_visa + (paired_push_flush_offset * visa.width),
                           external_visa + (all_push_offset * visa.width),
                           external_visa + (all_push_flush_offset * visa.width),
-                          external_visa + (pc_loop_push_offset * visa.width)});
+                          external_visa + (pc_loop_push_offset * visa.width),
+                          external_visa + (loop_status_offset * visa.width),
+                          external_visa + (loop_status_flush_offset * visa.width)});
   variant.layout.regions.push_back({.space = sharc::MemorySpace::program,
                                     .first = cache_cell,
                                     .count = 1,
@@ -379,6 +399,60 @@ void pc_loop_pair(sharc::Core &core, Entry entry) {
         "The combined PC and loop pop did not retire both stacks");
 }
 
+void loop_status_pair(sharc::Core &core, Entry entry, CacheAction cache) {
+  const bool flushing = cache == CacheAction::flush;
+  entry.pc += (flushing ? loop_status_flush_offset : loop_status_offset) * entry.width;
+  auto initial = initialize(core, entry, 1);
+  initial.mode1 = enable_interrupts | saturating_alu;
+  initial.mmask = saturating_alu;
+  initial.pe[0].astat = 1;
+  initial.pe[1].astat = 4;
+  initial.loop_address_stack[0] = internal;
+  initial.loop_counter_stack[0] = 7;
+  core.set_registers(initial);
+  const auto beginning = core.save();
+  const auto fills_cache = [&] {
+    check(completed(core.run(1), 1, 1) && !core.instruction_cache().known_empty,
+          "The loop/status pair fixture did not fill the cache");
+  };
+  if (flushing) { fills_cache(); }
+  check(completed(core.run(1), 1, 1), "PUSH LOOP and STS did not retire together");
+  const auto pushed = core.registers();
+  const sharc::StatusFrame saved{.mode1 = initial.mode1, .astat_x = 1, .astat_y = 4};
+  check(pushed.loop_address_depth == 1 && pushed.loop_counter_depth == 1 &&
+            pushed.status_depth == 1 && pushed.status_stack[0] == saved &&
+            pushed.mode1 == enable_interrupts && pushed.pc_stack == initial.pc_stack &&
+            pushed.pc_stack_pointer == initial.pc_stack_pointer &&
+            core.instruction_cache().invalidation_pending == flushing,
+        "PUSH LOOP and STS changed the PC stack or lost the status and cache effects");
+  check(completed(core.run(1), 1, 2) &&
+            core.registers().pe[0].data[0][0] == (std::uint64_t{initial.pc_stack[0]} << 8) &&
+            (!flushing || core.instruction_cache().known_empty),
+        "The follower lost the Decode hold or the prior PC stack top");
+  if (flushing) { fills_cache(); }
+  check(completed(core.run(1), 1, 1) && core.instruction_cache().invalidation_pending == flushing &&
+            completed(core.run(1), 1, 2) && (!flushing || core.instruction_cache().known_empty),
+        "POP LOOP and STS changed the cache or Decode deadline");
+  const auto final = core.state();
+  const auto &popped = final.registers;
+  check(popped.loop_address_depth == 0 && popped.loop_counter_depth == 0 &&
+            popped.loop_address_stack == initial.loop_address_stack &&
+            popped.loop_counter_stack == initial.loop_counter_stack &&
+            popped.lcntr == initial.lcntr && popped.status_depth == 0 &&
+            popped.status_stack[0] == saved && popped.mode1 == initial.mode1 &&
+            popped.pe[0].astat == initial.pe[0].astat &&
+            popped.pe[1].astat == initial.pe[1].astat &&
+            popped.pc_stack_pointer == initial.pc_stack_pointer &&
+            popped.pc_stack == initial.pc_stack,
+        "POP LOOP and STS lost a saved cell or changed the PC stack");
+  core.restore(beginning);
+  constexpr unsigned pair_and_followers = 4;
+  constexpr unsigned decode_holds = 2;
+  const auto packets = pair_and_followers + (flushing ? 2U : 0U);
+  check(completed(core.run(packets), packets, packets + decode_holds) && core.state() == final,
+        "The loop/status stack pair changed on replay");
+}
+
 enum class PcStackAction : std::uint8_t { pop, push };
 
 void stack_and_flush(sharc::Core &core, Entry entry, PcStackAction action) {
@@ -534,6 +608,7 @@ int main(int argc, char **argv) {
         for (const auto cache : {CacheAction::retain, CacheAction::flush}) {
           combined_stack_push(core, entry, cache, PushScope::pc_status);
           combined_stack_push(core, entry, cache, PushScope::all);
+          loop_status_pair(core, entry, cache);
           exhausted_paired_push(core, entry, false, cache);
           exhausted_paired_push(core, entry, true, cache);
         }
