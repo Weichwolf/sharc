@@ -613,13 +613,6 @@ bool loads_mode_from_memory(const Instruction &op) {
 constexpr std::uint32_t internal_dm_first = 0x80000;
 constexpr std::uint32_t internal_dm_end = 0x100000;
 
-bool supports_mode2_compute(const Compute &compute) {
-  return compute.kind == ComputeKind::none ||
-         (compute.kind == ComputeKind::alu &&
-          (std::ranges::contains(fixed_operations, compute.opcode) ||
-           static_cast<FloatingOp>(compute.opcode) == FloatingOp::add));
-}
-
 bool loads_mode2_from_memory(const Instruction &op) {
   const bool full_width = op.bits == full_instruction_bits;
   const bool compact =
@@ -631,7 +624,7 @@ bool loads_mode2_from_memory(const Instruction &op) {
   const auto move = memory_move(op);
   const bool direct_sram = absolute && move.address_operand >= internal_dm_first &&
                            move.address_operand < internal_dm_end;
-  const bool indexed_sram = indexed && supports_mode2_compute(op.compute);
+  const bool indexed_sram = indexed && supports_control_move_compute(op.compute);
   return !move.write && move.reg == mode2_ureg && move.space == MemorySpace::data &&
          !move.force_long && (direct_sram || indexed_sram);
 }
@@ -781,7 +774,7 @@ bool writes_lirptl_value(const Instruction &op) {
 bool writes_mode2_value(const Instruction &op) {
   if (op.bits != full_instruction_bits && op.bits != wide_instruction_bits) { return false; }
   if (op.type == immediate_move_type) { return loaded_register(op) == mode2_ureg; }
-  if (op.type != register_move_type || !supports_mode2_compute(op.compute)) { return false; }
+  if (op.type != register_move_type || !supports_control_move_compute(op.compute)) { return false; }
   const auto move = register_move(op);
   return !move.swap && move.destination == mode2_ureg && data_register(move.source);
 }

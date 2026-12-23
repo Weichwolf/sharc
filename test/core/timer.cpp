@@ -604,6 +604,8 @@ struct ParallelTimerTransfer {
   static constexpr auto az = 1U;
   static constexpr auto reserved = 0x42000000U;
   static constexpr auto initial_count = 7U;
+  static constexpr unsigned int result_register = 6;
+  static constexpr std::uint64_t result_seed = 0x123456789a;
   static constexpr std::uint64_t one = 1U << 8;
   static constexpr std::uint64_t compute_field = 0x7fffff;
 };
@@ -617,17 +619,41 @@ struct Mode2Alu {
 constexpr auto integer_unit = ParallelTimerTransfer::one;
 constexpr std::uint32_t floating_status = 1U << 10;
 constexpr std::uint32_t negative_status = 1U << 2; // ASTAT.AN, PRM Table A-6.
+constexpr std::uint32_t newest_compare = 1U << 31;
+constexpr auto seed = ParallelTimerTransfer::result_seed;
+constexpr std::array<std::uint64_t, 2> floating_left{0x3fc0000000, 0x4060000000};  // 1.5, 3.5.
+constexpr std::array<std::uint64_t, 2> floating_right{0xc060000000, 0x4090000000}; // -3.5, 4.5.
 constexpr std::array mode2_alu_cases{
     Mode2Alu{.field = fixture::add(6, 0, 1) & ParallelTimerTransfer::compute_field,
              .left = {2 * integer_unit, 3 * integer_unit},
              .right = {4 * integer_unit, 5 * integer_unit},
              .result = {6 * integer_unit, 8 * integer_unit},
              .status = {0, 0}},
-    Mode2Alu{.field = 0x081601,                      // F6 = F0 + F1.
-             .left = {0x3fc0000000, 0x4060000000},   // 1.5, 3.5.
-             .right = {0xc060000000, 0x4090000000},  // -3.5, 4.5.
+    Mode2Alu{.field = 0x081601, // F6 = F0 + F1.
+             .left = floating_left,
+             .right = floating_right,
              .result = {0xc000000000, 0x4100000000}, // -2, 8.
              .status = {floating_status | negative_status, floating_status}},
+    Mode2Alu{.field = 0x082601, // F6 = F0 - F1.
+             .left = floating_left,
+             .right = floating_right,
+             .result = {0x40a0000000, 0xbf80000000}, // 5, -1.
+             .status = {floating_status, floating_status | negative_status}},
+    Mode2Alu{.field = 0x08a001, // COMP(F0,F1).
+             .left = floating_left,
+             .right = floating_right,
+             .result = {seed, seed},
+             .status = {floating_status | newest_compare, floating_status | negative_status}},
+    Mode2Alu{.field = 0x0bd601, // F6 = SCALB F0 BY R1.
+             .left = floating_left,
+             .right = {integer_unit, 0xffffffff00},  // 1, -1.
+             .result = {0x4040000000, 0x3fe0000000}, // 3, 1.75.
+             .status = {floating_status, floating_status}},
+    Mode2Alu{.field = 0x0ca600,                        // F6 = FLOAT R0.
+             .left = {3 * integer_unit, 0xfffffffb00}, // 3, -5.
+             .right = {0, 0},
+             .result = {0x4040000000, 0xc0a0000000}, // 3, -5.
+             .status = {floating_status, floating_status | negative_status}},
 };
 
 void check_parallel_timer_transfer(sharc::Core &core, const Mode2Alu &alu, std::uint64_t packet) {
@@ -642,12 +668,13 @@ void check_parallel_timer_transfer(sharc::Core &core, const Mode2Alu &alu, std::
     pe.data[0][0] = alu.left[lane];
     pe.data[0][1] = alu.right[lane];
     pe.data[0][2] = Case::timer_enable * Case::one;
+    pe.data[0][Case::result_register] = Case::result_seed;
   }
   core.set_registers(initial);
   check(completed(core.run(1), 1, 1) && core.registers().mode2 == Case::reserved &&
             core.registers().tcount == Case::initial_count && !core.timer_expiry_in() &&
-            core.registers().pe[0].data[0][6] == 0 &&
-            core.registers().pe[1].data[0][6] == alu.result[1] &&
+            core.registers().pe[0].data[0][Case::result_register] == Case::result_seed &&
+            core.registers().pe[1].data[0][Case::result_register] == alu.result[1] &&
             core.registers().pe[1].astat == alu.status[1],
         "PEy compute changed TIMEN or lost the first selected result");
 
@@ -658,9 +685,9 @@ void check_parallel_timer_transfer(sharc::Core &core, const Mode2Alu &alu, std::
   check(completed(core.run(1), 1, 1) &&
             core.registers().mode2 == (Case::reserved | Case::timer_enable) &&
             core.registers().tcount == Case::initial_count &&
-            core.registers().pe[0].data[0][6] == alu.result[0] &&
+            core.registers().pe[0].data[0][Case::result_register] == alu.result[0] &&
             core.registers().pe[0].astat == alu.status[0] &&
-            core.registers().pe[1].data[0][6] == alu.result[1] &&
+            core.registers().pe[1].data[0][Case::result_register] == alu.result[1] &&
             core.registers().pe[1].astat == alu.status[1],
         "PEx compute or TIMEN moved to a different instruction boundary");
   const auto pending = core.save();
@@ -734,14 +761,15 @@ void check_parallel_indexed_timer_load(sharc::Core &core,
   for (unsigned lane = 0; lane < initial.pe.size(); ++lane) {
     initial.pe[lane].data[0][0] = alu.left[lane];
     initial.pe[lane].data[0][1] = alu.right[lane];
+    initial.pe[lane].data[0][Timer::result_register] = Timer::result_seed;
   }
-  constexpr unsigned result_register = 6;
+  constexpr auto result_register = Timer::result_register;
   initial.pe[1].astat = Timer::az;
   core.set_registers(initial);
   const auto before = core.save();
   word = Timer::external_cache_disable;
   check(completed(core.run(1), 1, 1) && core.registers().mode2 == Timer::reserved &&
-            core.registers().pe[0].data[0][result_register] == 0 &&
+            core.registers().pe[0].data[0][result_register] == Timer::result_seed &&
             core.registers().pe[1].data[0][result_register] == alu.result[1] &&
             core.registers().pe[1].astat == alu.status[1] && index_value() == next_index,
         "PEy has a separate compute predicate and cannot load the shared MODE2");
@@ -764,7 +792,8 @@ void check_parallel_indexed_timer_load(sharc::Core &core,
             core.registers().tcount == Timer::initial_count &&
             core.registers().pe[0].data[0][result_register] == alu.result[0] &&
             core.registers().pe[0].astat == alu.status[0] &&
-            core.registers().pe[1].data[0][result_register] == 0 && index_value() == next_index,
+            core.registers().pe[1].data[0][result_register] == Timer::result_seed &&
+            index_value() == next_index,
         "PEx failed to commit the selected ALU, SRAM and DAG effects together");
   const auto pending = core.save();
   check(completed(core.run(1), 1, 1) && core.registers().tcount == Timer::initial_count &&
