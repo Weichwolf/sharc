@@ -1392,14 +1392,16 @@ void validate_return(const Instruction &instruction, std::string_view identity) 
 constexpr std::uint32_t internal_pipeline_first = 0x80000;
 constexpr std::uint32_t internal_pipeline_end = 0x100000;
 
-bool compact_preindexed_fetch_store(const Instruction &op) {
+bool compact_fetch_store(const Instruction &op) {
   if (op.instruction_set != InstructionSet::visa || op.bits != wide_instruction_bits ||
       op.type != register_offset_memory_type) {
     return false;
   }
   const auto move = memory_move(op);
   return move.reg == faddr_register && move.space == MemorySpace::data && move.write &&
-         !move.force_long && move.addressing == MemoryAddressing::indexed_offset;
+         !move.force_long &&
+         (move.addressing == MemoryAddressing::indexed_offset ||
+          move.addressing == MemoryAddressing::postmodified);
 }
 
 bool pipeline_multiply_with_alu(const Compute &compute) {
@@ -1434,9 +1436,7 @@ bool uncached_pipeline_store(const Instruction &op) {
 }
 
 bool pipeline_address_store(const Instruction &instruction, const MemoryMove &move) {
-  if (uncached_pipeline_store(instruction) || compact_preindexed_fetch_store(instruction)) {
-    return true;
-  }
+  if (uncached_pipeline_store(instruction) || compact_fetch_store(instruction)) { return true; }
   const bool width = instruction.bits == full_instruction_bits ||
                      (instruction.bits == wide_instruction_bits && move.reg == daddr_register &&
                       instruction.type == register_offset_memory_type);
@@ -7677,7 +7677,7 @@ void Lowering::guard_pipeline_address(const Values &values, const Instruction &o
     selected = builder_.CreateOrReduce(condition(values, op));
   }
   auto *allowed = builder_.CreateNot(builder_.CreateAnd(occupied, selected));
-  if (compact_preindexed_fetch_store(op)) {
+  if (compact_fetch_store(op)) {
     const auto move = memory_move(op);
     auto *index = values[index_value + move.index];
     auto *delta = move.modifier ? values[modifier_value + *move.modifier]
@@ -12641,7 +12641,7 @@ bool project_visa_stream(VisaStream stream, VisaPipelineSamples &samples) {
   }
   auto address = first;
   for (const auto &op : stream | std::views::values) {
-    const bool head_fetch_store = op->address == first && compact_preindexed_fetch_store(*op);
+    const bool head_fetch_store = op->address == first && compact_fetch_store(*op);
     if (op->address != address || op->instruction_set != InstructionSet::visa ||
         !linear_mixed_pipeline_packet(*op) ||
         ((single_memory_transfer(*op) || conditional_memory(*op)) && !head_fetch_store) ||

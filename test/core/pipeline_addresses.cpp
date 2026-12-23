@@ -1485,9 +1485,9 @@ fixture::Program compact_pipeline_move_program(std::uint64_t word, bool complete
   return program;
 }
 
-constexpr std::uint64_t compact_dm_post = 0x52c0b0bf0000; // IF EQ DM(I1,M3) = DADDR.
-constexpr std::uint64_t compact_dm_pre = 0x42c0b0bf0000;  // IF EQ DM(M3,I1) = DADDR.
-constexpr std::uint64_t compact_dm_fetch = 0x52c0b03f0000;
+constexpr std::uint64_t compact_dm_post = 0x52c0b0bf0000;  // IF EQ DM(I1,M3) = DADDR.
+constexpr std::uint64_t compact_dm_pre = 0x42c0b0bf0000;   // IF EQ DM(M3,I1) = DADDR.
+constexpr std::uint64_t compact_dm_fetch = 0x52c0b03f0000; // IF EQ DM(I1,M3) = FADDR.
 constexpr std::uint64_t compact_dm_long = 0x52c0f0bf0000;
 constexpr std::uint64_t compact_pm_decode = 0x52c1b0bf0000;
 
@@ -1529,9 +1529,9 @@ void check_compact_pipeline_store(sharc::Core &core,
 
 constexpr std::uint64_t compact_preindexed_fetch = 0x42c0b03f0000; // IF EQ DM(M3,I1) = FADDR.
 
-fixture::Program compact_fetch_store_program() {
+fixture::Program compact_fetch_store_program(std::uint64_t word) {
   sharc::CodeSpan span;
-  fixture::append(span, compact_preindexed_fetch, fixture::Width::wide_word);
+  fixture::append(span, word, fixture::Width::wide_word);
   fixture::append(span, compact_decode_nop, fixture::Width::short_word);
   fixture::append(span, compact_decode_follower, fixture::Width::wide_word);
   constexpr unsigned padding = 5;
@@ -1545,7 +1545,7 @@ fixture::Program compact_fetch_store_program() {
   return program;
 }
 
-void check_external_compact_fetch(sharc::Core &core, DmWords &ram) {
+void check_external_compact_fetch(sharc::Core &core, DmWords &ram, std::uint64_t word) {
   constexpr std::uint32_t external = 0x200000;
   seed_parallel(core, {.mode = 0, .predicates = 1}, visa_linear_entry, sharc::InstructionSet::visa);
   auto initial_state = core.registers();
@@ -1555,8 +1555,7 @@ void check_external_compact_fetch(sharc::Core &core, DmWords &ram) {
   const auto state = core.state();
   const auto denied = core.run(1);
   check(denied.has_fault && denied.fault.reason == sharc::FaultReason::unsupported_feature &&
-            denied.fault.address == visa_linear_entry &&
-            denied.fault.instruction == compact_preindexed_fetch &&
+            denied.fault.address == visa_linear_entry && denied.fault.instruction == word &&
             core.state().progress == state.progress && core.registers() == state.registers &&
             std::ranges::all_of(ram, [](auto word) { return word == untouched_word; }),
         "An external compact Fetch1 store published an effect before refusal");
@@ -1565,32 +1564,35 @@ void check_external_compact_fetch(sharc::Core &core, DmWords &ram) {
 void verify_compact_fetch_store(const sharc::CompileOptions &options,
                                 bool prepare_only,
                                 bool install_only) {
-  auto program = compact_fetch_store_program();
-  if (prepare_only) {
-    static_cast<void>(sharc::Core::lower(program.code, options));
-    return;
-  }
-  const auto native = sharc::Core::compile(program.code, options);
-  DmWords ram{};
-  sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
-  core.reset(visa_linear_entry, sharc::InstructionSet::visa);
-  static_cast<void>(core.install(native, fixture::Program::variant_id));
-  if (install_only) { return; }
-  // At the third Decode the IAB cannot accept the burst at +12. Fetch1
-  // still holds +9 while the initial two-parcel store is executing.
-  constexpr unsigned fetch = 9;
-  for (const auto mode : {0U, simd}) {
-    for (unsigned predicates = 0; predicates < 4; ++predicates) {
-      check_compact_pipeline_store(
-          core, ram, {.mode = mode, .predicates = predicates}, true, fetch);
+  for (const bool premodified : {false, true}) {
+    const auto word = premodified ? compact_preindexed_fetch : compact_dm_fetch;
+    auto program = compact_fetch_store_program(word);
+    if (prepare_only) {
+      static_cast<void>(sharc::Core::lower(program.code, options));
+      continue;
     }
+    const auto native = sharc::Core::compile(program.code, options);
+    DmWords ram{};
+    sharc::Core core(program.memory(dm_id, std::as_writable_bytes(std::span(ram))), options.mode);
+    core.reset(visa_linear_entry, sharc::InstructionSet::visa);
+    static_cast<void>(core.install(native, fixture::Program::variant_id));
+    if (install_only) { continue; }
+    // At the third Decode the IAB cannot accept the burst at +12. Fetch1
+    // still holds +9 while the initial two-parcel store is executing.
+    constexpr unsigned fetch = 9;
+    for (const auto mode : {0U, simd}) {
+      for (unsigned predicates = 0; predicates < 4; ++predicates) {
+        check_compact_pipeline_store(
+            core, ram, {.mode = mode, .predicates = predicates}, premodified, fetch);
+      }
+    }
+    check_external_compact_fetch(core, ram, word);
+    constexpr unsigned second_packet = 2;
+    program.code.variants.front().entries.push_back(visa_linear_entry + second_packet);
+    const auto fault = fixture::refusal(program.code, "Accepted an ambiguous compact Fetch1 store");
+    check(fault.address == visa_linear_entry && fault.instruction == word,
+          "The ambiguous compact Fetch1 refusal lost its issuing parcel");
   }
-  check_external_compact_fetch(core, ram);
-  constexpr unsigned second_packet = 2;
-  program.code.variants.front().entries.push_back(visa_linear_entry + second_packet);
-  const auto fault = fixture::refusal(program.code, "Accepted an ambiguous compact Fetch1 store");
-  check(fault.address == visa_linear_entry && fault.instruction == compact_preindexed_fetch,
-        "The ambiguous compact Fetch1 refusal lost its issuing parcel");
 }
 
 void verify_compact_pipeline_stores(const sharc::CompileOptions &options,
