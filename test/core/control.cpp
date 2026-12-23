@@ -9011,7 +9011,7 @@ void paired_active_loop_data_mode(sharc::ExecutionMode mode, ActiveLoopBody body
   constexpr std::uint32_t visa_base = 0x120600;
   const auto base = visa ? visa_base : fixture::code_address;
   constexpr unsigned end = 16;
-  const auto loop_span = visa ? end * 3 - 2 : end;
+  const auto loop_span = visa ? (end * 3) - 2 : end;
   constexpr std::uint64_t counted_do_three = 0x0c0003000000;
   constexpr std::uint64_t pop_all_frames = 0x175400000000;
   std::array<std::uint64_t, end + 2> words{};
