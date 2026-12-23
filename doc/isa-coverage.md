@@ -334,8 +334,13 @@ pointers in both banks. A write selecting latch bits requires IRPTEN clear
 and no active interrupt service. A request arriving during the one-clock
 mask effect interval stays latched and waits for recognition. Synthetic
 tests cover readback, exact retirement, snapshot replay, IRQ admission,
-RTI clearing, and refusal during interrupt activity. Other LIRPTL write forms
-and programmable pointer latency remain open.
+RTI clearing, and refusal during interrupt activity. Classic and full-width
+VISA Type 17a and compact VISA Type 17b also replace the interrupt latches
+and masks while IRPTEN is clear and neither interrupt bank has active
+service. Installed fixtures check unrelated latch and mask replacement,
+reserved-bit preservation, admission through MODE1 and RTI, both parcel
+widths and exact replay. Other LIRPTL write forms and programmable pointer
+latency remain open. See Programming Reference 2.4, Table A-13.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode
