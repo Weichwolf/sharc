@@ -645,6 +645,11 @@ and the selected TIMEN enable edge. See Programming Reference 2.4, section
 Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
 16-/32-/48-bit fixture checks the resulting count and the CADIS follower
 constraint in both execution modes.
+Indexed Type 3a internal DM loads to MODE2 also admit fixed single-ALU
+operations in Classic and full-width VISA. The ADD fixtures exercise
+opposite lane predicates, pre- and postmodification, refusal before ALU
+or index writeback and the saved TIMEN transition. See the Type 3a
+parallel execution rules in Programming Reference 2.4, pp. 9-13 to 9-15.
 
 Classic and full-width VISA MODE2 writes can set, clear or toggle U64MAE.
 Absolute internal DM loads to MODE2 can also set and clear the monitor.

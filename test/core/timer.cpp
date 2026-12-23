@@ -684,6 +684,101 @@ void parallel_timer_transfer(sharc::ExecutionMode mode) {
   }
 }
 
+struct IndexedTimerTransfer {
+  static constexpr std::uint32_t address = 0x92000;
+  static constexpr unsigned index = 1;
+  static constexpr unsigned modifier = 3;
+  static constexpr unsigned displacement = 2;
+  static constexpr std::uint32_t decrement = 0U - displacement;
+};
+
+void check_parallel_indexed_timer_load(sharc::Core &core, std::uint32_t &word, bool postmodified) {
+  using Timer = ParallelTimerTransfer;
+  using Indexed = IndexedTimerTransfer;
+  auto initial = core.registers();
+  initial.mode1 = Timer::simd;
+  initial.mode2 = Timer::reserved;
+  initial.tcount = Timer::initial_count;
+  auto &dag = initial.dag[0];
+  dag[Indexed::index].index = Indexed::address + (postmodified ? 0 : Indexed::displacement);
+  dag[Indexed::modifier].modifier = Indexed::decrement;
+  const auto next_index =
+      postmodified ? Indexed::address - Indexed::displacement : dag[Indexed::index].index;
+  const auto index_value = [&] { return core.registers().dag[0][Indexed::index].index; };
+  for (unsigned lane = 0; lane < initial.pe.size(); ++lane) {
+    initial.pe[lane].data[0][0] = (2U + lane) * Timer::one;
+    initial.pe[lane].data[0][1] = (4U + lane) * Timer::one;
+  }
+  constexpr unsigned result_register = 6;
+  initial.pe[1].astat = Timer::az;
+  core.set_registers(initial);
+  const auto before = core.save();
+  word = Timer::external_cache_disable;
+  check(completed(core.run(1), 1, 1) && core.registers().mode2 == Timer::reserved &&
+            core.registers().pe[0].data[0][result_register] == 0 &&
+            core.registers().pe[1].data[0][result_register] == 8 * Timer::one &&
+            core.registers().pe[1].astat == 0 && index_value() == next_index,
+        "PEy has a separate compute predicate and cannot load the shared MODE2");
+
+  core.restore(before);
+  initial.pe[0].astat = Timer::az;
+  initial.pe[1].astat = 0;
+  core.set_registers(initial);
+  const auto rejected = core.save();
+  const auto refusal = core.run(1);
+  check(refusal.has_fault && refusal.fault.reason == sharc::FaultReason::unsupported_feature &&
+            refusal.fault.address == initial.pc && refusal.progress == sharc::Progress{} &&
+            core.registers() == initial && core.state().progress == sharc::Progress{},
+        "An unsupported loaded MODE2 bit must refuse before arithmetic and DAG writeback");
+
+  core.restore(rejected);
+  word = Timer::timer_enable;
+  check(completed(core.run(1), 1, 1) &&
+            core.registers().mode2 == (Timer::reserved | Timer::timer_enable) &&
+            core.registers().tcount == Timer::initial_count &&
+            core.registers().pe[0].data[0][result_register] == 6 * Timer::one &&
+            core.registers().pe[0].astat == 0 &&
+            core.registers().pe[1].data[0][result_register] == 0 && index_value() == next_index,
+        "PEx failed to commit the selected fixed ALU, SRAM and DAG effects together");
+  const auto pending = core.save();
+  check(completed(core.run(1), 1, 1) && core.registers().tcount == Timer::initial_count &&
+            completed(core.run(1), 1, 1) && core.registers().tcount == Timer::initial_count - 1,
+        "Parallel indexed MODE2 load must retain the programmed TIMEN latency");
+  const auto started = core.state();
+  core.restore(pending);
+  check(completed(core.run(2), 2, 2) && core.state() == started,
+        "Saved parallel indexed MODE2 load lost its pending TIMEN transition");
+}
+
+void parallel_indexed_timer_load(sharc::ExecutionMode mode, bool postmodified) {
+  using Timer = ParallelTimerTransfer;
+  using Indexed = IndexedTimerTransfer;
+  // IF EQ R6 = R0 + R1, MODE2 = DM(M3,I1) or DM(I1,M3).
+  constexpr std::uint64_t preindexed = 0x42c03a000000;
+  constexpr std::uint64_t postindexed = 0x52c03a000000;
+  const auto packet =
+      (postmodified ? postindexed : preindexed) | (fixture::add(6, 0, 1) & Timer::compute_field);
+  constexpr std::uint32_t visa = 0x120400;
+  constexpr unsigned ram_id = 47;
+  const std::array words{packet, nop, nop};
+  fixture::Program program(words);
+  sharc::CodeSpan parcels;
+  for (const auto word : words) { fixture::append(parcels, word); }
+  fixture::add_visa_code(program, visa, parcels.parcels);
+  auto &variant = program.code.variants.front();
+  variant.entries.push_back(visa);
+  variant.layout.regions.push_back(fixture::normal_region(Indexed::address, 1, ram_id));
+  const auto image = fixture::compile(program.code, mode);
+  for (const auto set : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
+    const auto entry = set == sharc::InstructionSet::isa ? fixture::code_address : visa;
+    std::array<std::uint32_t, 1> ram{};
+    sharc::Core core(program.memory(ram_id, std::as_writable_bytes(std::span(ram))), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    core.reset(entry, set);
+    check_parallel_indexed_timer_load(core, ram.front(), postmodified);
+  }
+}
+
 void idle_interrupts(sharc::ExecutionMode mode) {
   constexpr unsigned period = 29;
   constexpr unsigned first_count = 7;
@@ -870,6 +965,8 @@ void delayed_timer_interrupt(sharc::ExecutionMode mode) {
 int main() {
   return fixture::run_test([] {
     for (const auto mode : fixture::numeric_modes) {
+      parallel_indexed_timer_load(mode, false);
+      parallel_indexed_timer_load(mode, true);
       programmed_timer(mode);
       timer_mode_transfers(mode);
       timer_mode_internal_dm(mode);
