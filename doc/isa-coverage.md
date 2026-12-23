@@ -347,9 +347,12 @@ replay. Classic and full-width VISA Type 5a also qualify the data-register
 move alongside a single supported fixed or floating ALU operation. The write
 samples the old PEx source. The ALU uses the old operands and conditions in
 both lanes. Installed fixtures check an aliased fixed result, floating results
-and flags, divergent lane predicates, atomic refusal and replay. Memory forms
-and programmable pointer latency remain open. See Programming Reference 2.4,
-Table A-13.
+and flags, divergent lane predicates, atomic refusal and replay. Classic and
+full-width VISA Type 14a admit an absolute normal-word load from backed
+internal DM. The installed cases use a single PEx word in SISD and SIMD, test
+the interrupt sequence and reject unbacked access before any owner callback.
+Other memory forms and programmable pointer latency remain open. See
+Programming Reference 2.4, section 9-53 and Table A-13.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode

@@ -140,6 +140,7 @@ constexpr auto mode_mask_ureg = static_cast<unsigned>(ControlRegister::mmask);
 constexpr auto flags_ureg = static_cast<unsigned>(ControlRegister::flags);
 constexpr auto mode1_ureg = static_cast<unsigned>(ControlRegister::mode1);
 constexpr auto mode2_ureg = static_cast<unsigned>(ControlRegister::mode2);
+constexpr auto lirptl_ureg = static_cast<unsigned>(ControlRegister::lirptl);
 constexpr unsigned ureg_mask = 127, byte_mask = 255;
 constexpr unsigned history_older_mask = 0xff00;
 constexpr unsigned history_loop_setup = 1U << 16;
@@ -613,6 +614,14 @@ bool loads_mode_from_memory(const Instruction &op) {
 constexpr std::uint32_t internal_dm_first = 0x80000;
 constexpr std::uint32_t internal_dm_end = 0x100000;
 
+bool loads_lirptl_from_memory(const Instruction &op) {
+  if (op.type != absolute_memory_type || op.bits != full_instruction_bits) { return false; }
+  const auto move = memory_move(op);
+  return !move.write && move.reg == lirptl_ureg && move.space == MemorySpace::data &&
+         !move.force_long && move.address_operand >= internal_dm_first &&
+         move.address_operand < internal_dm_end;
+}
+
 bool loads_mode2_from_memory(const Instruction &op) {
   const bool full_width = op.bits == full_instruction_bits;
   const bool compact =
@@ -725,7 +734,8 @@ bool dag_memory_read(const MemoryMove &move) {
 
 bool unpaired_control_load(unsigned reg) {
   return direct_control_write_slot(reg).has_value() || reg == mode1_ureg || reg == flags_ureg ||
-         reg == mode2_ureg || interrupt_control_register(reg) || stack_register(reg);
+         reg == mode2_ureg || reg == lirptl_ureg || interrupt_control_register(reg) ||
+         stack_register(reg);
 }
 
 bool selects_packed_view(const MemoryMove &move) {
@@ -733,7 +743,8 @@ bool selects_packed_view(const MemoryMove &move) {
 }
 
 bool supported_memory_view(const MemoryMove &move, MemoryView view) {
-  if (pipeline_address_register(move.reg) || (!move.write && move.reg == mode2_ureg)) {
+  if (pipeline_address_register(move.reg) ||
+      (!move.write && (move.reg == mode2_ureg || move.reg == lirptl_ureg))) {
     return view == MemoryView::normal_word;
   }
   if (view == MemoryView::packed_48) { return selects_packed_view(move); }
@@ -764,11 +775,10 @@ std::uint32_t immediate_register_value(const Instruction &op) {
 }
 
 bool writes_lirptl_value(const Instruction &op) {
-  constexpr auto lirptl = std::to_underlying(ControlRegister::lirptl);
-  if (op.type == immediate_move_type) { return loaded_register(op) == lirptl; }
+  if (op.type == immediate_move_type) { return loaded_register(op) == lirptl_ureg; }
   if (op.type != register_move_type || !supports_control_move_compute(op.compute)) { return false; }
   const auto move = register_move(op);
-  return !move.swap && move.destination == lirptl && data_register(move.source);
+  return !move.swap && move.destination == lirptl_ureg && data_register(move.source);
 }
 
 bool writes_mode2_value(const Instruction &op) {
@@ -1458,6 +1468,12 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
            identity,
            FaultReason::unsupported_instruction,
            "MODE2 load requires a qualified internal DM form");
+  }
+  if (move.reg == lirptl_ureg && !move.write && !loads_lirptl_from_memory(instruction)) {
+    reject(instruction,
+           identity,
+           FaultReason::unsupported_instruction,
+           "LIRPTL load requires a qualified internal absolute DM form");
   }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,
@@ -2410,6 +2426,10 @@ private:
                    bool partial,
                    llvm::Value *stall,
                    HardwareTurnPlan plan = {});
+  void guard_control_memory_source(const Values &values,
+                                   const Instruction &op,
+                                   const MemoryOperands &operands,
+                                   bool partial);
   void memory_instruction(Values &values,
                           const Instruction &op,
                           bool partial,
@@ -2953,7 +2973,11 @@ private:
                                llvm::Value *stall,
                                ControlWriteInput input = {});
   void write_mode_mask(const Values &values, ControlWriteInput input, llvm::Value *stall);
-  void write_lirptl(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
+  void write_lirptl(const Values &values,
+                    const Instruction &op,
+                    llvm::Value *stall,
+                    bool partial,
+                    llvm::Value *memory_word = nullptr);
   void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
   void
   register_instruction(Values &values, const Instruction &op, const Values &before, bool partial);
@@ -5294,6 +5318,26 @@ void Lowering::data_transfer(Values &values,
   }
 }
 
+void Lowering::guard_control_memory_source(const Values &values,
+                                           const Instruction &op,
+                                           const MemoryOperands &operands,
+                                           bool partial) {
+  const bool lirptl_load = loads_lirptl_from_memory(op);
+  if (!lirptl_load && !loads_mode2_from_memory(op)) { return; }
+  // The loaded bits can make the control write refuse the packet.
+  // Only backing SRAM can supply them without a prior owner effect.
+  const auto &source = operands.words[0];
+  auto *internal = builder_.CreateAnd(
+      builder_.CreateICmpUGE(source.address, builder_.getInt32(internal_dm_first)),
+      builder_.CreateICmpULT(source.address, builder_.getInt32(internal_dm_end)));
+  auto *backed = builder_.CreateAnd(internal, builder_.CreateIsNotNull(source.host));
+  // The suppressed lane has no resolved address binding.
+  auto *allowed = builder_.CreateSelect(operands.first_enabled, backed, builder_.getTrue());
+  const auto fault =
+      lirptl_load ? NativeExit::unsupported_lirptl_write : NativeExit::unsupported_mode2_write;
+  instruction_guard(values, op, allowed, partial, fault);
+}
+
 void Lowering::memory_instruction(Values &values,
                                   const Instruction &op,
                                   bool partial,
@@ -5318,18 +5362,8 @@ void Lowering::memory_instruction(Values &values,
     }
   }
   const bool mode2_load = loads_mode2_from_memory(op);
-  if (mode2_load) {
-    // The loaded bits can make the control write refuse the packet.
-    // Only backing SRAM can supply them without a prior owner effect.
-    const auto &source = operands.words[0];
-    auto *internal = builder_.CreateAnd(
-        builder_.CreateICmpUGE(source.address, builder_.getInt32(internal_dm_first)),
-        builder_.CreateICmpULT(source.address, builder_.getInt32(internal_dm_end)));
-    auto *backed = builder_.CreateAnd(internal, builder_.CreateIsNotNull(source.host));
-    // The suppressed lane has no resolved address binding.
-    auto *allowed = builder_.CreateSelect(operands.first_enabled, backed, builder_.getTrue());
-    instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode2_write);
-  }
+  const bool lirptl_load = loads_lirptl_from_memory(op);
+  guard_control_memory_source(values, op, operands, partial);
   auto *uses_owner = uses_callback(operands);
   guard_owner_io(values, op, uses_owner, partial);
   route_stores(values, op, move, operands, uses_owner, partial);
@@ -5338,7 +5372,7 @@ void Lowering::memory_instruction(Values &values,
   const bool mode_load = loads_mode_from_memory(op);
   const bool flag_load = loads_flags_from_memory(op);
   const bool interrupt_load = loads_interrupt_control_from_memory(op);
-  const bool timed_load = mode_load || mode2_load || flag_load || interrupt_load;
+  const bool timed_load = mode_load || mode2_load || flag_load || interrupt_load || lirptl_load;
   if (timed_load) {
     auto *raw = primary_memory_raw(move, operands, read);
     auto *word = builder_.CreateTrunc(
@@ -5359,6 +5393,7 @@ void Lowering::memory_instruction(Values &values,
                     builder_.CreateSelect(operands.first_enabled, word, load(32, mode2_slot)));
         break;
       case flags_ureg: write_flag_value(values, op, word, partial, stall); break;
+      case lirptl_ureg: write_lirptl(values, op, stall, partial, word); break;
       default:
         write_interrupt_control(
             values,
@@ -7279,7 +7314,8 @@ void Lowering::write_mode_mask(const Values &values, ControlWriteInput input, ll
 void Lowering::write_lirptl(const Values &values,
                             const Instruction &op,
                             llvm::Value *stall,
-                            bool partial) {
+                            bool partial,
+                            llvm::Value *memory_word) {
   constexpr std::uint32_t irpten = 1U << 12;
   auto *previous = load(32, extended_interrupt_slot);
   auto *deadline = control_effect_deadline(values, stall);
@@ -7301,7 +7337,8 @@ void Lowering::write_lirptl(const Values &values,
   constexpr auto writable = lirptl_enable_mask | lirptl_latch_mask;
   const bool move = op.type != system_bit_type;
   const auto mask = static_cast<std::uint32_t>(op.word);
-  auto *value = move ? scalar_move_word(values, op) : builder_.getInt32(mask);
+  auto *value = memory_word;
+  if (value == nullptr) { value = move ? scalar_move_word(values, op) : builder_.getInt32(mask); }
   auto *selected = scalar_move_condition(values, op);
   auto *allowed = builder_.CreateOr(masked, quiet);
   if (move || (mask & lirptl_latch_mask) != 0) {
@@ -11758,7 +11795,8 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
-        writes_mode(op) || writes_lirptl_bits(op) || writes_lirptl_value(op) || writes_mode2(op)) {
+        writes_mode(op) || writes_lirptl_bits(op) || writes_lirptl_value(op) ||
+        loads_lirptl_from_memory(op) || writes_mode2(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op) || explicit_loop_stack_operation(op) || pushes_pc(op) ||
