@@ -770,6 +770,11 @@ std::uint32_t immediate_register_value(const Instruction &op) {
   return static_cast<std::uint32_t>(op.word);
 }
 
+bool writes_lirptl_immediate(const Instruction &op) {
+  return op.type == immediate_move_type &&
+         loaded_register(op) == std::to_underlying(ControlRegister::lirptl);
+}
+
 bool writes_mode2_value(const Instruction &op) {
   if (op.bits != full_instruction_bits && op.bits != wide_instruction_bits) { return false; }
   if (op.type == immediate_move_type) { return loaded_register(op) == mode2_ureg; }
@@ -1527,6 +1532,16 @@ void validate_immediate_move(const Instruction &instruction, std::string_view id
   if (instruction.bits == full_instruction_bits &&
       (instruction.word & reserved_immediate_bit) != 0) {
     reject(instruction, identity, FaultReason::invalid_encoding, "reserved ISA immediate-move bit");
+  }
+  if (writes_lirptl_immediate(instruction)) {
+    constexpr auto writable = lirptl_enable_mask | lirptl_latch_mask;
+    if ((immediate_register_value(instruction) & ~writable) != 0) {
+      reject(instruction,
+             identity,
+             FaultReason::unsupported_instruction,
+             "LIRPTL immediate can write only its interrupt latches and masks");
+    }
+    return;
   }
   const auto reg = loaded_register(instruction);
   if (writable_ureg(reg) || interrupt_control_register(reg) || writes_mode_value(instruction) ||
@@ -2941,8 +2956,7 @@ private:
                                llvm::Value *stall,
                                ControlWriteInput input = {});
   void write_mode_mask(const Values &values, ControlWriteInput input, llvm::Value *stall);
-  void
-  write_lirptl_bits(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
+  void write_lirptl(const Values &values, const Instruction &op, llvm::Value *stall, bool partial);
   void write_lane_status(Values &values, unsigned reg, llvm::Value *words, llvm::Value *selected);
   void
   register_instruction(Values &values, const Instruction &op, const Values &before, bool partial);
@@ -4938,7 +4952,7 @@ void Lowering::system_instruction(Values &values,
       compute_instruction(values, before, op.compute, compute_condition(before, op));
     }
   } else if (writes_lirptl_bits(op)) {
-    write_lirptl_bits(values, op, stall, partial);
+    write_lirptl(values, op, stall, partial);
   } else {
     system_bit_instruction(values, op);
   }
@@ -4993,6 +5007,10 @@ void Lowering::instruction(Values &values,
   }
   if (writes_mode(op) || writes_flag_value(op) || writes_mode2(op)) {
     write_mode_or_flags(values, op, stall, partial);
+    return;
+  }
+  if (writes_lirptl_immediate(op)) {
+    write_lirptl(values, op, stall, partial);
     return;
   }
   if (op.type == immediate_move_type) {
@@ -7263,10 +7281,10 @@ void Lowering::write_mode_mask(const Values &values, ControlWriteInput input, ll
   publish(32, mode_mask_slot, input.word);
 }
 
-void Lowering::write_lirptl_bits(const Values &values,
-                                 const Instruction &op,
-                                 llvm::Value *stall,
-                                 bool partial) {
+void Lowering::write_lirptl(const Values &values,
+                            const Instruction &op,
+                            llvm::Value *stall,
+                            bool partial) {
   constexpr std::uint32_t irpten = 1U << 12;
   auto *previous = load(32, extended_interrupt_slot);
   auto *deadline = control_effect_deadline(values, stall);
@@ -7285,17 +7303,22 @@ void Lowering::write_lirptl_bits(const Values &values,
   auto *quiet = builder_.CreateAnd(builder_.CreateIsNull(requests), settled);
   auto *masked =
       builder_.CreateIsNull(builder_.CreateAnd(load(32, mode_slot), builder_.getInt32(irpten)));
-  const auto mask = static_cast<std::uint32_t>(op.word);
+  const auto immediate = op.type == immediate_move_type;
+  const auto value = immediate_register_value(op);
   auto *allowed = builder_.CreateOr(masked, quiet);
-  if ((mask & lirptl_latch_mask) != 0) {
+  if (immediate || (value & lirptl_latch_mask) != 0) {
     // A latch written during service can be cleared by the interrupt controller.
     auto *secondary_service = builder_.CreateAnd(previous, builder_.getInt32(lirptl_pointer_mask));
     allowed = builder_.CreateAnd(
         masked, builder_.CreateIsNull(builder_.CreateOr(primary_service, secondary_service)));
   }
   instruction_guard(values, op, allowed, partial, NativeExit::unsupported_lirptl_write);
-  store(change_system_bits(previous, builder_.getInt32(mask), system_bit_operation(op)),
-        extended_interrupt_slot);
+  constexpr auto writable = lirptl_enable_mask | lirptl_latch_mask;
+  auto *updated =
+      immediate ? builder_.CreateOr(builder_.CreateAnd(previous, builder_.getInt32(~writable)),
+                                    builder_.getInt32(value))
+                : change_system_bits(previous, builder_.getInt32(value), system_bit_operation(op));
+  store(updated, extended_interrupt_slot);
   store(deadline, lirptl_mask_effect_slot);
 }
 
@@ -11727,7 +11750,8 @@ void Lowering::build_instruction_nodes() {
     const auto &op = instructions_[i];
     addresses_.emplace(op.address, i);
     if (writes_flag_bits(op) || writes_flag_value(op) || loads_flags_from_memory(op) ||
-        writes_mode(op) || writes_lirptl_bits(op) || writes_mode2(op)) {
+        writes_mode(op) || writes_lirptl_bits(op) || writes_lirptl_immediate(op) ||
+        writes_mode2(op)) {
       timed_control_writes_.insert(op.address);
     }
     if (flush_cache(op) || explicit_loop_stack_operation(op) || pushes_pc(op) ||
