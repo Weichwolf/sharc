@@ -617,9 +617,10 @@ constexpr std::uint32_t internal_dm_end = 0x100000;
 bool loads_lirptl_from_memory(const Instruction &op) {
   const bool full_width = op.bits == full_instruction_bits;
   const bool absolute = op.type == absolute_memory_type && full_width;
-  const bool indexed =
-      op.type == memory_move_type && (full_width || (op.instruction_set == InstructionSet::visa &&
-                                                     op.bits == wide_instruction_bits));
+  const bool compact =
+      op.instruction_set == InstructionSet::visa && op.bits == wide_instruction_bits;
+  const bool indexed = (op.type == memory_move_type || op.type == register_offset_memory_type) &&
+                       (full_width || compact) && op.compute.kind == ComputeKind::none;
   if (!absolute && !indexed) { return false; }
   const auto move = memory_move(op);
   const bool internal =
