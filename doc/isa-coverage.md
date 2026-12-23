@@ -356,12 +356,14 @@ guarded load with a signed immediate displacement. Installed cases check the
 unchanged DAG index, rejection of external backing and exact IRQ replay.
 Classic and full-width VISA Type 3a and compact VISA Type 3b also admit
 predicated register-indexed internal DM loads. Type 3a permits a supported
-single fixed or floating ALU operation, register-count LSHIFT, unsigned
-integer product (UUI), or floating product in parallel with the load.
-PEx selects the shared write. Either lane can update a postmodified index.
-The installed tests check lane predicates, signed modifiers, atomic
-arithmetic and memory refusal, and exact snapshot replay. Other memory
-forms and programmable pointer latency remain open. See
+single fixed or floating ALU operation, register-count LSHIFT, ASHIFT,
+ROT, OR LSHIFT or OR ASHIFT, unsigned integer product (UUI), or floating
+product in parallel with the load. PEx selects the shared write. Either
+lane can update a postmodified index. The installed tests check lane
+predicates, signed modifiers, shift direction, sign fill, rotation and
+the old OR destination, atomic arithmetic and memory refusal, and exact
+snapshot replay. Other memory forms and programmable pointer latency
+remain open. See
 Programming Reference 2.4, sections 9-53 and 9-56 to 9-58, and Table A-13.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM

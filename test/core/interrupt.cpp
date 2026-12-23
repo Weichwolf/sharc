@@ -1269,6 +1269,39 @@ void lirptl_indexed_parallel_compute(sharc::ExecutionMode mode) {
   }
 }
 
+void lirptl_indexed_register_shifts(sharc::ExecutionMode mode) {
+  constexpr LirptlIndexedCompute arithmetic{.opcode = 0x204423, // R4 = ASHIFT R2 BY R3.
+                                            .left = {0x80000000, 0x40000000},
+                                            .right = {0xfffffffe, 2},
+                                            .result = {0xe0000000, 0},
+                                            .status_mask = 0x3801,
+                                            .status = {0x1, 0x1801}};
+  constexpr LirptlIndexedCompute rotation{.opcode = 0x208423, // R4 = ROT R2 BY R3.
+                                          .left = {0x80000001, 0x80000000},
+                                          .right = {1, 0xffffffff},
+                                          .result = {3, 0x40000000},
+                                          .status_mask = 0x3801,
+                                          .status = {0x1, 0x1}};
+  constexpr LirptlIndexedCompute logical_or{.opcode = 0x220423, // R4 = R4 OR LSHIFT R2 BY R3.
+                                            .left = {0x40000000, 0x80000001},
+                                            .right = {2, 0xfffffffe},
+                                            .result = {0x40000000, 0xa0000001},
+                                            .status_mask = 0x3801,
+                                            .status = {0x801, 0x1}};
+  constexpr LirptlIndexedCompute arithmetic_or{.opcode = 0x224423,
+                                               .left = {0x80000001, 0x40000000},
+                                               .right = {0xfffffffe, 2},
+                                               .result = {0xe0000001, 0x40000000},
+                                               .status_mask = 0x3801,
+                                               .status = {0x1, 0x801}};
+  for (const bool postmodify : {false, true}) {
+    lirptl_indexed_dm(mode, postmodify, &arithmetic);
+    lirptl_indexed_dm(mode, postmodify, &rotation);
+    lirptl_indexed_dm(mode, postmodify, &logical_or);
+    lirptl_indexed_dm(mode, postmodify, &arithmetic_or);
+  }
+}
+
 void lirptl_latch_write(sharc::ExecutionMode mode) {
   constexpr std::uint64_t set = 0x140d00000000 | p6_enable | p6_latch;
   constexpr std::uint64_t clear = 0x142d00000000 | p6_latch;
@@ -2293,6 +2326,7 @@ int main() {
       lirptl_indexed_dm(mode, false);
       lirptl_indexed_dm(mode, true);
       lirptl_indexed_parallel_compute(mode);
+      lirptl_indexed_register_shifts(mode);
       lirptl_latch_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);
