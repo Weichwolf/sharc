@@ -1404,7 +1404,8 @@ bool uncached_pipeline_store(const Instruction &op) {
   const bool indexed =
       move.addressing != MemoryAddressing::absolute &&
       (pipeline_fixed_compute(op.compute) || pipeline_float_alu(op.compute) ||
-       pipeline_register_shift(op.compute) || multiplier_register_product(op.compute));
+       pipeline_register_shift(op.compute) || multiplier_register_product(op.compute) ||
+       op.compute.kind == ComputeKind::dual_alu);
   return move.space == MemorySpace::program && move.write && !move.force_long &&
          pipeline_address_register(move.reg) && op.address >= internal_pipeline_first &&
          op.address + loop_fetch_distance < internal_pipeline_end && (absolute || indexed);

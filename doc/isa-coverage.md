@@ -1812,6 +1812,9 @@ conflict. The installed cases check raw sums, differences, averages, absolute
 arithmetic, signed selection and sign transfer. They preserve independent
 multiplier and shifter state and check both saved lane predicates, guest
 clocks, external-address refusal and replay.
+Fixed and floating simultaneous add and subtract also pair with these stores.
+The installed cases check signed overflow, the union of both ALU results'
+flags, and the sum's use of the old operand when the difference overwrites it.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),

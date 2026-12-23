@@ -2466,6 +2466,7 @@ struct PmParallelOp {
   std::array<std::uint64_t, 2> left{3U, 4U};
   std::array<std::uint64_t, 2> right{3U, 3U};
   std::array<std::optional<std::uint64_t>, 2> result{};
+  std::array<std::optional<std::uint64_t>, 2> left_result{};
   std::array<std::uint32_t, 2> flags{};
   std::array<std::uint32_t, 2> sticky{};
   std::array<std::uint32_t, 2> history{indexed_pm_compare_history, indexed_pm_compare_history};
@@ -2608,6 +2609,27 @@ PmParallelOp indexed_pm_float(const FloatingParallel &form) {
           .word_scale = 1};
 }
 
+// The difference overwrites R4/F4 while the sum still uses its old value.
+constexpr std::array indexed_pm_dual_alu{
+    PmParallelOp{
+        .word = 0x074645,
+        .left = {3, signed_maximum},
+        .right = {3, 1},
+        .result = {6, signed_minimum},
+        .left_result = {0, signed_maximum - 1},
+        .flags = {zero | indexed_pm_carry, negative | indexed_pm_overflow | indexed_pm_carry},
+        .sticky = {0U, indexed_pm_sticky},
+        .status_mask = indexed_pm_alu_flags},
+    PmParallelOp{.word = 0x0f4645,
+                 .left = float_left_add,
+                 .right = {float_right, float_right},
+                 .result = {0x4070000000, 0xc000000000},      // 3.75, -2.
+                 .left_result = {0xbf40000000, 0xc0d0000000}, // -0.75, -6.5.
+                 .flags = {float_alu | negative, float_alu | negative},
+                 .status_mask = indexed_pm_alu_flags,
+                 .word_scale = 1},
+};
+
 constexpr std::uint32_t indexed_pm_initial_status(unsigned lane, bool selected) {
   return indexed_pm_compare_history | indexed_pm_old_shift_sign | multiplier_negative |
          (lane == 1 ? indexed_pm_carry : 0U) | (selected ? zero : 0U);
@@ -2631,6 +2653,9 @@ void check_indexed_pm_compute(const sharc::Registers &registers, const IndexedPm
     const auto result = input.compute.result[lane];
     const auto expected =
         computes && result ? *result * input.compute.word_scale : input.compute.destination;
+    const auto left_result = input.compute.left_result[lane];
+    const auto expected_left = (computes && left_result ? *left_result : input.compute.left[lane]) *
+                               input.compute.word_scale;
     const auto initial_status = indexed_pm_initial_status(lane, selected);
     const auto status_mask = input.compute.status_mask;
     const auto updated = input.compute.history[lane] | input.compute.flags[lane];
@@ -2638,7 +2663,8 @@ void check_indexed_pm_compute(const sharc::Registers &registers, const IndexedPm
         computes ? (initial_status & ~status_mask) | (updated & status_mask) : initial_status;
     const auto sticky = computes ? input.compute.sticky[lane] : 0U;
     const auto &peer = registers.pe[lane];
-    check(peer.data[0][indexed_pm_alu_destination] == expected && peer.astat == status &&
+    check(peer.data[0][indexed_pm_alu_destination] == expected &&
+              peer.data[0][indexed_pm_alu_left] == expected_left && peer.astat == status &&
               (peer.stky & (indexed_pm_sticky | indexed_pm_multiplier_sticky)) == sticky,
           "The PM address-stage conflict changed the parallel compute or its preserved flags");
   }
@@ -2744,6 +2770,7 @@ void verify_uncached_indexed_pm(const sharc::CompileOptions &options,
   for (const auto &form : floating_cases) {
     if (!form.multiply) { append_parallel(indexed_pm_float(form)); }
   }
+  for (const auto &compute : indexed_pm_dual_alu) { append_parallel(compute); }
   auto indexed_options = options;
   for (const auto &[store, offset, reversed, preindexed, compute] : stores) {
     const auto context = compute.mode | (reversed ? reverse_pm_index : 0U);
