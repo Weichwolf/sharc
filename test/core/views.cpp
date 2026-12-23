@@ -4,6 +4,7 @@
 #include "../support/signal_handler.hpp"
 #include "../support/signals.h"
 #include "../support/word_space.hpp"
+#include "../support/words.hpp"
 
 #include <array>
 #include <cstddef>
