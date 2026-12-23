@@ -480,6 +480,10 @@ also retire with POP STS in the same Classic or full-width VISA packet.
 The installed cases check atomic retirement of all three pointers, both
 restored ASTAT lanes and MODE1, the following Decode hold, and refusal
 before any change on an empty status stack or at the Fetch1 sample.
+The sole live frame pop can also restore MODE1 SIMD and ALUSAT when its
+successor admits the pending MODE1 change. Classic and mixed-width VISA
+fixtures check that both lanes saturate after the Decode hold and that a
+snapshot replays the same clocks and results.
 
 Standalone Classic and full-width VISA Type 20a PUSH PCSTK in a settled
 linear stream store the untagged successor address and increase PCSTKP.

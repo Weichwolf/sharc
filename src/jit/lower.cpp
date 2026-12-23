@@ -2860,8 +2860,10 @@ private:
                   llvm::Value *stall,
                   bool partial,
                   ControlWriteInput input = {});
-  llvm::Value *
-  mode_write_loop_ready(const Values &values, const Instruction &op, std::uint32_t write_mask);
+  llvm::Value *mode_write_loop_ready(const Values &values,
+                                     const Instruction &op,
+                                     std::uint32_t write_mask,
+                                     llvm::Value *changed);
   std::optional<std::uint32_t> mode_write_jump_target(const Instruction &op) const;
   void finish_mode_write(Values values, std::uint32_t next, bool partial);
   llvm::Value *updated_mode(const Values &values,
@@ -3419,13 +3421,18 @@ std::optional<std::uint32_t> Lowering::mode_write_jump_target(const Instruction 
 
 llvm::Value *Lowering::mode_write_loop_ready(const Values &values,
                                              const Instruction &op,
-                                             std::uint32_t write_mask) {
+                                             std::uint32_t write_mask,
+                                             llvm::Value *changed) {
   if (explicit_loop_stack_operation(op) && pops_status(op)) {
-    // The stack guard has already excluded buffered loops. A paired
-    // PC pop can also release a live loop, whose data mode is still held.
+    // The stack guard excludes buffered loops and qualifies a sole live frame
+    // before Fetch1 for a simultaneous PC and loop pop.
     auto *first_frame = loop_cell(loop_frames_slot, builder_.getInt32(0));
     auto *frame = builder_.CreateLoad(builder_.getInt32Ty(), first_frame);
-    return builder_.CreateIsNull(frame);
+    auto *inactive = builder_.CreateIsNull(frame);
+    if (op.word != pop_all_frames_word) { return inactive; }
+    constexpr auto loop_modes = saturation_mode | simd_mode;
+    auto *other_change = builder_.CreateAnd(changed, builder_.getInt32(~loop_modes));
+    return builder_.CreateOr(inactive, builder_.CreateIsNull(other_change));
   }
   auto *depth = load(8, loop_address_depth_slot);
   auto *loop_free = builder_.CreateIsNull(depth);
@@ -3509,7 +3516,7 @@ void Lowering::write_mode(const Values &values,
       auto *expected = builder_.getInt64(before_second_delay_slot | *target);
       qualified = builder_.CreateOr(qualified, builder_.CreateICmpEQ(position, expected));
     }
-    auto *loop_ready = mode_write_loop_ready(values, op, write_mask);
+    auto *loop_ready = mode_write_loop_ready(values, op, write_mask, changed);
     auto *allowed = builder_.CreateOr(builder_.CreateIsNull(changed),
                                       builder_.CreateAnd(loop_ready, qualified));
     instruction_guard(values, op, allowed, partial, NativeExit::unsupported_mode_write);
