@@ -400,9 +400,11 @@ void timer_mode_postmodified_dm(sharc::ExecutionMode mode) {
   }
 }
 
-void timer_mode_predicated_dm(sharc::ExecutionMode mode) {
-  constexpr std::uint64_t load = 0x42c03a000000; // IF EQ MODE2 = DM(M3,I1).
-  constexpr std::uint64_t compact_load = load | 0x3f0000;
+void timer_mode_predicated_dm(sharc::ExecutionMode mode, bool postmodified) {
+  constexpr std::uint64_t preindexed_load = 0x42c03a000000;   // IF EQ MODE2 = DM(M3,I1).
+  constexpr std::uint64_t postmodified_load = 0x52c03a000000; // IF EQ MODE2 = DM(I1,M3).
+  const auto load = postmodified ? postmodified_load : preindexed_load;
+  const auto compact_load = load | 0x3f0000;
   constexpr std::uint64_t compact_nop = 0x000100000000;
   constexpr std::uint32_t dm = 0x92000;
   constexpr std::uint32_t external = 0x200000;
@@ -414,6 +416,8 @@ void timer_mode_predicated_dm(sharc::ExecutionMode mode) {
   constexpr unsigned modifier = 3;
   constexpr unsigned displacement = 2;
   constexpr std::uint32_t decrement = 0xfffffffe;
+  const auto address_offset = postmodified ? 0U : displacement;
+  const auto index_change = postmodified ? displacement : 0U;
   constexpr auto simd = 1U << 21;
   constexpr auto equal = 1U;
   constexpr auto timer_enable = 1U << 5;
@@ -456,32 +460,41 @@ void timer_mode_predicated_dm(sharc::ExecutionMode mode) {
     core.reset(entry, set);
     auto initial = core.registers();
     initial.mode1 = simd;
-    initial.pe[1].astat = equal;
     initial.tcount = count;
-    initial.dag[0][index].index = external + displacement;
+    initial.dag[0][index].index = external + address_offset;
     initial.dag[0][modifier].modifier = decrement;
     core.set_registers(initial);
     check(completed(core.run(3), 3, 3) && core.registers().mode2 == initial.mode2 &&
-              core.registers().tcount == count && !called,
-          "A PEy-only predicate read the external source or changed MODE2");
+              core.registers().tcount == count &&
+              core.registers().dag[0][index] == initial.dag[0][index] && !called,
+          "A false predicate read the external source, modified the index, or changed MODE2");
+    core.reset(entry, set);
+    initial.pe[1].astat = equal;
+    core.set_registers(initial);
+    check(completed(core.run(3), 3, 3) && core.registers().mode2 == initial.mode2 &&
+              core.registers().tcount == count &&
+              core.registers().dag[0][index].index == external + address_offset - index_change &&
+              !called,
+          "A PEy-only predicate did not preserve the scalar load and postmodification rules");
     core.reset(entry, set);
     initial.pe[0].astat = equal;
     initial.pe[1].astat = 0;
     core.set_registers(initial);
     const auto before = core.state();
     const auto refused = core.run(1);
-    check(refused.has_fault && refused.fault.address == entry &&
-              refused.progress == sharc::Progress{} && core.registers() == before.registers &&
-              core.state().progress == before.progress && !called,
+    check(refused.has_fault && refused.fault.reason == sharc::FaultReason::unsupported_feature &&
+              refused.fault.address == entry && refused.progress == sharc::Progress{} &&
+              core.registers() == before.registers && core.state().progress == before.progress &&
+              !called,
           "The selected external MODE2 load invoked a callback or changed state");
     core.reset(entry, set);
-    initial.dag[0][index].index = dm + displacement;
+    initial.dag[0][index].index = dm + address_offset;
     core.set_registers(initial);
     check(completed(core.run(3), 3, 3) &&
               core.registers().mode2 == (initial.mode2 | timer_enable) &&
               core.registers().tcount == count - 1 &&
-              core.registers().dag[0][index] == initial.dag[0][index] && !called,
-          "The selected internal MODE2 load missed the TIMEN edge or changed the preindex");
+              core.registers().dag[0][index].index == dm + address_offset - index_change && !called,
+          "The selected internal MODE2 load missed the TIMEN edge or the addressing rule");
   }
 }
 
@@ -864,7 +877,8 @@ int main() {
       cache_mode_internal_dm(mode, Mode2Address::preindexed);
       cache_mode_internal_dm(mode, Mode2Address::compact_preindexed);
       timer_mode_postmodified_dm(mode);
-      timer_mode_predicated_dm(mode);
+      timer_mode_predicated_dm(mode, false);
+      timer_mode_predicated_dm(mode, true);
       timer_mode_callback_refusal(mode);
       compact_cache_timer_modes(mode);
       parallel_timer_transfer(mode);

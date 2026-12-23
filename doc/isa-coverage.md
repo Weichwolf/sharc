@@ -636,10 +636,12 @@ address and apply the DAG update at retirement. Installed fixtures check a
 negative modifier, the TIMEN enable deadline and snapshot replay. A loaded
 external-cache control bit refuses the instruction before the DAG update.
 Other MODE2 memory effects remain open.
-Predicated preindexed MODE2 loads select the shared register through PEx.
-The installed fixtures check both unequal SIMD lane predicates, an
-unselected external source, precise callback refusal, the unchanged DAG
-index, and the selected TIMEN enable edge.
+Predicated preindexed and postmodified MODE2 loads select the shared register
+through PEx. Either SIMD predicate can update a postmodified index. The
+installed fixtures check both unequal lane predicates and both false, an
+unselected external source, precise callback refusal, the exact DAG update,
+and the selected TIMEN enable edge. See Programming Reference 2.4, section
+4-103 and the Type 3a and 3b instruction definitions.
 Compact VISA Types 17b and 5b use the same PEx selection and timing. A mixed
 16-/32-/48-bit fixture checks the resulting count and the CADIS follower
 constraint in both execution modes.
