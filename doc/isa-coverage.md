@@ -351,8 +351,11 @@ and flags, divergent lane predicates, atomic refusal and replay. Classic and
 full-width VISA Type 14a admit an absolute normal-word load from backed
 internal DM. The installed cases use a single PEx word in SISD and SIMD, test
 the interrupt sequence and reject unbacked access before any owner callback.
+Classic and full-width VISA Type 15a and compact VISA Type 15b use the same
+guarded load with a signed immediate displacement. Installed cases check the
+unchanged DAG index, rejection of external backing and exact IRQ replay.
 Other memory forms and programmable pointer latency remain open. See
-Programming Reference 2.4, section 9-53 and Table A-13.
+Programming Reference 2.4, sections 9-53 and 9-56 to 9-58, and Table A-13.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode

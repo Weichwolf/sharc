@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <sharc/core.hpp>
 #include <sharc/memory.hpp>
 #include <span>
@@ -716,6 +717,7 @@ struct LirptlValueEntry {
   std::uint32_t address;
   sharc::InstructionSet set;
   unsigned width;
+  std::optional<std::uint32_t> i1 = std::nullopt;
 };
 
 void check_lirptl_value(sharc::Core &core,
@@ -731,6 +733,7 @@ void check_lirptl_value(sharc::Core &core,
   core.reset(entry.address, entry.set);
   auto initial = core.registers();
   initial.lirptl = reserved | other_interrupt;
+  if (entry.i1) { initial.dag[0][1].index = *entry.i1; }
   if (from_data || simd_memory) { initial.mode1 = simd; }
   if (from_data) {
     initial.pe[0].astat = equal;
@@ -742,6 +745,7 @@ void check_lirptl_value(sharc::Core &core,
             core.registers().lirptl == (reserved | value) && core.interrupt_latched(p6.source) &&
             !core.interrupt_ready(p6),
         "LIRPTL transfer lost the latches, masks or reserved bits");
+  check(core.registers().dag == initial.dag, "LIRPTL transfer modified the address registers");
   const auto pending = core.save();
   check(fixture::completed(core.run(2), 2, 2) && !core.interrupt_ready(p6) &&
             fixture::completed(core.run(1), 1, 2) && core.interrupt_ready(p6),
@@ -960,11 +964,10 @@ void lirptl_parallel_alu(sharc::ExecutionMode mode) {
   }
 }
 
-void check_lirptl_unbacked_dm(fixture::Program &program,
-                              const sharc::NativeImage &image,
-                              sharc::ExecutionMode mode,
-                              LirptlValueEntry entry) {
-  auto memory = program.memory();
+void check_lirptl_refused_dm(sharc::Memory memory,
+                             const sharc::NativeImage &image,
+                             sharc::ExecutionMode mode,
+                             LirptlValueEntry entry) {
   bool called = false;
   memory.io = {.owner = &called,
                .read = [](void *owner,
@@ -979,23 +982,34 @@ void check_lirptl_unbacked_dm(fixture::Program &program,
   sharc::Core core(memory, mode);
   static_cast<void>(core.install(image, fixture::Program::variant_id));
   core.reset(entry.address, entry.set);
+  if (entry.i1) {
+    auto registers = core.registers();
+    registers.dag[0][1].index = *entry.i1;
+    core.set_registers(registers);
+  }
   const auto before = core.state();
   const auto result = core.run(1);
   check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
             result.fault.address == entry.address && result.progress == sharc::Progress{} &&
             core.registers() == before.registers && core.state().progress == before.progress &&
             !called,
-        "Unbacked LIRPTL load did not refuse before an owner callback or register effect");
+        "Unbacked or external LIRPTL load reached an owner callback or changed registers");
 }
 
-void lirptl_absolute_dm(sharc::ExecutionMode mode) {
+void lirptl_memory_load(sharc::ExecutionMode mode, bool indexed) {
   constexpr std::uint32_t address = 0x92000;
+  constexpr std::uint32_t external = 0x200000;
   constexpr std::uint32_t backing = 47;
   constexpr std::uint32_t visa = 0x120700;
+  constexpr std::uint32_t compact = 0x120720;
+  constexpr std::uint32_t displacement = 2;
   constexpr std::uint64_t absolute = 0x107d00000000 | address;
+  constexpr std::uint64_t offset = 0xa27dfffffffe; // LIRPTL = DM(-2,I1).
+  constexpr std::uint64_t compact_offset = 0x92083efe0000;
   constexpr std::uint64_t enable = 0x140200000000 | interrupt_enable;
   constexpr std::uint64_t nop = 0;
-  const std::array words{absolute, nop, enable, nop, idle};
+  const std::array words{indexed ? offset : absolute, nop, enable, nop, idle};
+  const auto i1 = indexed ? std::optional{address + displacement} : std::nullopt;
   fixture::Program program(words);
   program.add_span(p6.vector, std::array{rti});
   sharc::CodeSpan parcels;
@@ -1004,21 +1018,38 @@ void lirptl_absolute_dm(sharc::ExecutionMode mode) {
   auto &variant = program.code.variants.front();
   variant.entries.push_back(visa);
   variant.interrupt_vectors = {p6};
-  variant.layout.regions.push_back(fixture::normal_region(address, 1, backing));
+  variant.layout.regions.push_back(fixture::normal_region(address, 2, backing));
+  if (indexed) {
+    sharc::CodeSpan short_load;
+    fixture::append(short_load, compact_offset, fixture::Width::wide_word);
+    for (const auto word : {nop, enable, nop, idle}) { fixture::append(short_load, word); }
+    add_visa_code(program, compact, short_load.parcels);
+    variant.entries.push_back(compact);
+    variant.layout.regions.push_back(fixture::normal_region(external, 1, backing));
+  }
   const auto image = fixture::compile(program.code, mode);
-  variant.layout.regions.back().initialized = false;
+  for (auto &region : variant.layout.regions) {
+    if (region.storage_id == backing) { region.initialized = false; }
+  }
   const auto callback_image = fixture::compile(program.code, mode);
-  constexpr std::array entries{
-      LirptlValueEntry{.address = base, .set = sharc::InstructionSet::isa, .width = 1},
-      LirptlValueEntry{.address = visa, .set = sharc::InstructionSet::visa, .width = 3}};
-  for (const auto entry : entries) {
-    std::array ram{p6_latch | p6_enable};
-    sharc::Core core(program.memory(backing, std::as_writable_bytes(std::span(ram))), mode);
+  const std::array entries{
+      LirptlValueEntry{.address = base, .set = sharc::InstructionSet::isa, .width = 1, .i1 = i1},
+      LirptlValueEntry{.address = visa, .set = sharc::InstructionSet::visa, .width = 3, .i1 = i1},
+      LirptlValueEntry{
+          .address = compact, .set = sharc::InstructionSet::visa, .width = 2, .i1 = i1}};
+  for (auto entry : std::span(entries).first(indexed ? entries.size() : entries.size() - 1)) {
+    std::array ram{p6_latch | p6_enable, p6_active};
+    const auto backed = program.memory(backing, std::as_writable_bytes(std::span(ram)));
+    sharc::Core core(backed, mode);
     static_cast<void>(core.install(image, fixture::Program::variant_id));
     for (const bool simd_mode : {false, true}) {
       check_lirptl_value(core, entry, false, simd_mode);
     }
-    check_lirptl_unbacked_dm(program, callback_image, mode, entry);
+    check_lirptl_refused_dm(program.memory(), callback_image, mode, entry);
+    if (indexed) {
+      entry.i1 = external + displacement;
+      check_lirptl_refused_dm(backed, image, mode, entry);
+    }
   }
 }
 
@@ -2041,7 +2072,8 @@ int main() {
       lirptl_value_write(mode, false);
       lirptl_value_write(mode, true);
       lirptl_parallel_alu(mode);
-      lirptl_absolute_dm(mode);
+      lirptl_memory_load(mode, false);
+      lirptl_memory_load(mode, true);
       lirptl_latch_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);

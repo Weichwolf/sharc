@@ -615,11 +615,17 @@ constexpr std::uint32_t internal_dm_first = 0x80000;
 constexpr std::uint32_t internal_dm_end = 0x100000;
 
 bool loads_lirptl_from_memory(const Instruction &op) {
-  if (op.type != absolute_memory_type || op.bits != full_instruction_bits) { return false; }
+  const bool full_width = op.bits == full_instruction_bits;
+  const bool absolute = op.type == absolute_memory_type && full_width;
+  const bool indexed =
+      op.type == memory_move_type && (full_width || (op.instruction_set == InstructionSet::visa &&
+                                                     op.bits == wide_instruction_bits));
+  if (!absolute && !indexed) { return false; }
   const auto move = memory_move(op);
+  const bool internal =
+      move.address_operand >= internal_dm_first && move.address_operand < internal_dm_end;
   return !move.write && move.reg == lirptl_ureg && move.space == MemorySpace::data &&
-         !move.force_long && move.address_operand >= internal_dm_first &&
-         move.address_operand < internal_dm_end;
+         !move.force_long && (indexed || internal);
 }
 
 bool loads_mode2_from_memory(const Instruction &op) {
@@ -1473,7 +1479,7 @@ void validate_memory_register(const Instruction &instruction, std::string_view i
     reject(instruction,
            identity,
            FaultReason::unsupported_instruction,
-           "LIRPTL load requires a qualified internal absolute DM form");
+           "LIRPTL load requires a qualified internal DM form");
   }
   if (move.reg == mode1_ureg && !move.write && !loads_mode_from_memory(instruction)) {
     reject(instruction,
