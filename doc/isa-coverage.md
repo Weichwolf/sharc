@@ -1788,7 +1788,10 @@ together. Installed fixtures cover signed and unsigned comparison, carry
 and borrow, average rounding, saturation, absolute value and selection.
 They check raw results, ASTAT, sticky overflow, the SRAM word and the
 fetch stall for all SIMD lane predicates, and refusal before either
-effect when the effective address is external.
+effect when the effective address is external. The indexed forms also pair
+with register-count LSHIFT, ASHIFT, ROT and both OR shifts. The installed PM
+fixtures check signed counts, wrap and sign fill, the old destination for OR,
+and the independent ALU and shifter status across the fetch conflict.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
