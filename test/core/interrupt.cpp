@@ -840,6 +840,122 @@ void lirptl_value_write(sharc::ExecutionMode mode, bool from_data) {
   }
 }
 
+struct LirptlParallelAlu {
+  std::uint64_t word;
+  unsigned destination;
+  std::array<std::uint32_t, 2> initial;
+  std::array<std::uint32_t, 2> computed;
+};
+
+void check_lirptl_parallel_alu(sharc::Core &core,
+                               LirptlValueEntry entry,
+                               const LirptlParallelAlu &packet,
+                               std::array<bool, 2> selected) {
+  constexpr auto latch_and_mask = p6_latch | p6_enable;
+  constexpr unsigned extension_shift = 8;
+  constexpr std::uint32_t equal = 1;
+  constexpr unsigned latches = 2;
+  constexpr unsigned addend = 3;
+  constexpr std::uint32_t negative = 1U << 2;
+  constexpr std::uint32_t sign = 1U << 31;
+  core.reset(entry.address, entry.set);
+  auto initial = core.registers();
+  initial.mode1 = simd;
+  initial.lirptl = p6_enable;
+  for (unsigned lane = 0; lane < selected.size(); ++lane) {
+    auto &pe = initial.pe.at(lane);
+    pe.astat = selected.at(lane) ? equal : 0;
+    pe.data[0][latches] = std::uint64_t{latch_and_mask} << extension_shift;
+    pe.data[0][addend] = std::uint64_t{lane + 1} << extension_shift;
+    pe.data[0][0] = std::uint64_t{packet.initial.at(lane)} << extension_shift;
+    pe.data[0][packet.destination] = packet.destination == latches ? pe.data[0][latches] : 0;
+  }
+  core.set_registers(initial);
+  const auto saved = core.save();
+  const auto result = core.run(1);
+  const auto final = core.state();
+  check(fixture::completed(result, 1, 1) && final.registers.pc == entry.address + entry.width &&
+            final.registers.lirptl == (selected.front() ? latch_and_mask : p6_enable),
+        "The parallel write did not use the old PEx predicate and LIRPTL source");
+  for (unsigned lane = 0; lane < selected.size(); ++lane) {
+    const auto prior = initial.pe.at(lane).data[0][packet.destination];
+    const auto expected = std::uint64_t{packet.computed.at(lane)} << extension_shift;
+    const auto status = selected.at(lane) && (packet.computed.at(lane) & sign) != 0 ? negative : 0U;
+    check(final.registers.pe.at(lane).data[0][packet.destination] ==
+                  (selected.at(lane) ? expected : prior) &&
+              (final.registers.pe.at(lane).astat & (equal | negative)) == status,
+          "The parallel ALU did not obey its issuing lane's condition or expected flags");
+  }
+  core.restore(saved);
+  check(fixture::completed(core.run(1), 1, 1) && core.state() == final,
+        "Parallel LIRPTL and arithmetic diverged after restoring the issue boundary");
+}
+
+void refuse_lirptl_parallel_alu(sharc::Core &core, LirptlValueEntry entry) {
+  constexpr unsigned extension_shift = 8;
+  constexpr unsigned source = 2;
+  core.reset(entry.address, entry.set);
+  auto initial = core.registers();
+  initial.mode1 = simd;
+  initial.lirptl = p6_enable;
+  constexpr unsigned addend = 3;
+  constexpr std::uint32_t equal = 1;
+  constexpr std::uint32_t positive_one = 0x3f800000;
+  for (auto &pe : initial.pe) {
+    pe.astat = equal;
+    pe.data[0][source] = std::uint64_t{p6_active | p6_latch} << extension_shift;
+    pe.data[0][addend] = std::uint64_t{1} << extension_shift;
+    pe.data[0][0] = std::uint64_t{positive_one} << extension_shift;
+  }
+  core.set_registers(initial);
+  const auto result = core.run(1);
+  check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
+            result.fault.address == entry.address && result.progress == sharc::Progress{} &&
+            core.registers() == initial,
+        "A refused parallel LIRPTL write retired an arithmetic or interrupt effect");
+}
+
+void lirptl_parallel_alu(sharc::ExecutionMode mode) {
+  constexpr std::uint32_t visa = 0x120600;
+  constexpr std::uint32_t visa_stride = 0x20;
+  constexpr auto latch_and_mask = p6_latch | p6_enable;
+  constexpr std::uint64_t fixed_add = 0x70013e801223; // IF EQ R2 = R2 + R3, LIRPTL = R2.
+  constexpr std::uint64_t float_add = 0x70013e881600; // IF EQ F6 = F0 + F0, LIRPTL = R2.
+  constexpr std::array cases{
+      LirptlParallelAlu{.word = fixed_add,
+                        .destination = 2,
+                        .initial = {},
+                        .computed = {latch_and_mask + 1, latch_and_mask + 2}},
+      LirptlParallelAlu{.word = float_add,
+                        .destination = 6,
+                        .initial = {0x3fc00000, 0xbf800000},
+                        .computed = {0x40400000, 0xc0000000}}};
+  for (unsigned index = 0; index < cases.size(); ++index) {
+    const auto &packet = cases.at(index);
+    const auto short_pc = visa + (index * visa_stride);
+    fixture::Program program(std::array{packet.word, std::uint64_t{0}});
+    sharc::CodeSpan parcels;
+    fixture::append(parcels, packet.word);
+    fixture::append(parcels, 0);
+    add_visa_code(program, short_pc, parcels.parcels);
+    program.code.variants.front().entries.push_back(short_pc);
+    const auto image = fixture::compile(program.code, mode);
+    sharc::Core core(program.memory(), mode);
+    static_cast<void>(core.install(image, fixture::Program::variant_id));
+    const std::array entries{
+        LirptlValueEntry{.address = base, .set = sharc::InstructionSet::isa, .width = 1},
+        LirptlValueEntry{.address = short_pc, .set = sharc::InstructionSet::visa, .width = 3}};
+    for (const auto entry : entries) {
+      constexpr std::array selection{std::array{false, false},
+                                     std::array{false, true},
+                                     std::array{true, false},
+                                     std::array{true, true}};
+      for (const auto lanes : selection) { check_lirptl_parallel_alu(core, entry, packet, lanes); }
+      refuse_lirptl_parallel_alu(core, entry);
+    }
+  }
+}
+
 void lirptl_latch_write(sharc::ExecutionMode mode) {
   constexpr std::uint64_t set = 0x140d00000000 | p6_enable | p6_latch;
   constexpr std::uint64_t clear = 0x142d00000000 | p6_latch;
@@ -1858,6 +1974,7 @@ int main() {
       lirptl_mask_write(mode);
       lirptl_value_write(mode, false);
       lirptl_value_write(mode, true);
+      lirptl_parallel_alu(mode);
       lirptl_latch_write(mode);
       irq_latch_write(mode);
       irq_deadlines(mode);

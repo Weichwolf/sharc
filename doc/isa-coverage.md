@@ -343,8 +343,13 @@ widths and exact replay. Classic and full-width VISA Type 5a and compact VISA
 Type 5b admit predicated data-register moves to the same fields. PEx selects
 the shared write. The installed cases check PEy-only selection, precise refusal
 of pointer bits and live service, the effective interrupt clock and RTI after
-replay. Memory forms and programmable pointer latency remain open. See
-Programming Reference 2.4, Table A-13.
+replay. Classic and full-width VISA Type 5a also qualify the data-register
+move alongside a single supported fixed or floating ALU operation. The write
+samples the old PEx source. The ALU uses the old operands and conditions in
+both lanes. Installed fixtures check an aliased fixed result, floating results
+and flags, divergent lane predicates, atomic refusal and replay. Memory forms
+and programmable pointer latency remain open. See Programming Reference 2.4,
+Table A-13.
 
 `Core::lower` emits unoptimized LLVM bitcode. The standalone compiler uses LLVM
 O3 and eagerly resolves every export before installation; `run` does not decode
