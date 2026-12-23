@@ -2701,7 +2701,7 @@ constexpr std::array indexed_pm_dual_alu{
                  .word_scale = 1},
 };
 
-// R6 = R1 * R4 and R4 = R8 + R12 use the same issuing predicates.
+// Both operations read the old R4 before the ALU writes it.
 constexpr std::array indexed_pm_multifunction{
     PmParallelOp{
         .word = 0x446440,
@@ -2711,10 +2711,55 @@ constexpr std::array indexed_pm_multifunction{
         .multifunction_operands = {{{0x40000000U, 0xc0000000U}, {7U, 3U}, {3U, 0xfffffffbU}}},
         .flags = {0U, negative | multiplier_negative},
         .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status},
+    PmParallelOp{
+        .word = 0x456440, // R4 = R8 - R12.
+        .left = {0x20000000U, 0x40000000U},
+        .result = {0x10000000U, 0xe0000000U},
+        .left_result = {4U, 8U},
+        .multifunction_operands = {{{0x40000000U, 0xc0000000U}, {7U, 3U}, {3U, 0xfffffffbU}}},
+        .flags = {indexed_pm_carry, multiplier_negative},
+        .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status},
+    PmParallelOp{
+        .word = 0x466440, // R4 = AVG(R8,R12), half-way results round to even.
+        .left = {0x20000000U, 0x40000000U},
+        .result = {0x10000000U, 0xe0000000U},
+        .left_result = {6U, 0xfffffffeU},
+        .multifunction_operands = {{{0x40000000U, 0xc0000000U}, {7U, 3U}, {4U, 0xfffffffaU}}},
+        .flags = {0U, negative | multiplier_negative},
+        .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status},
+    PmParallelOp{
+        .word = 0x466440, // TRUNC selects 5 and -1 from the same sums.
+        .left = {0x20000000U, 0x40000000U},
+        .result = {0x10000000U, 0xe0000000U},
+        .left_result = {5U, 0xffffffffU},
+        .multifunction_operands = {{{0x40000000U, 0xc0000000U}, {7U, 3U}, {4U, 0xfffffffaU}}},
+        .flags = {0U, negative | multiplier_negative},
+        .mode = indexed_pm_truncate,
+        .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status},
     PmParallelOp{.word = 0x586440,
                  .left = {0x4000000000, 0x4000000000},        // 2, 2.
                  .result = {0x4040000000, 0xc040000000},      // 3, -3.
                  .left_result = {0x4070000000, 0xc000000000}, // 3.75, -2.
+                 .multifunction_operands = {{{0x3fc0000000, 0xbfc0000000},
+                                             {0x4010000000, 0xc088000000},
+                                             {0x3fc0000000, 0x4010000000}}},
+                 .flags = {float_alu, float_alu | negative | multiplier_negative},
+                 .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status,
+                 .word_scale = 1},
+    PmParallelOp{.word = 0x596440,
+                 .left = {0x4000000000, 0x4000000000},        // 2, 2.
+                 .result = {0x4040000000, 0xc040000000},      // 3, -3.
+                 .left_result = {0x3f40000000, 0xc0d0000000}, // 0.75, -6.5.
+                 .multifunction_operands = {{{0x3fc0000000, 0xbfc0000000},
+                                             {0x4010000000, 0xc088000000},
+                                             {0x3fc0000000, 0x4010000000}}},
+                 .flags = {float_alu, float_alu | negative | multiplier_negative},
+                 .status_mask = indexed_pm_alu_flags | indexed_pm_multiplier_status,
+                 .word_scale = 1},
+    PmParallelOp{.word = 0x5c6440,
+                 .left = {0x4000000000, 0x4000000000},        // 2, 2.
+                 .result = {0x4040000000, 0xc040000000},      // 3, -3.
+                 .left_result = {0x3ff0000000, 0xbf80000000}, // 1.875, -1.
                  .multifunction_operands = {{{0x3fc0000000, 0xbfc0000000},
                                              {0x4010000000, 0xc088000000},
                                              {0x3fc0000000, 0x4010000000}}},

@@ -1826,10 +1826,11 @@ clocks, external-address refusal and replay.
 Fixed and floating simultaneous add and subtract also pair with these stores.
 The installed cases check signed overflow, the union of both ALU results'
 flags, and the sum's use of the old operand when the difference overwrites it.
-Rounded signed fractional multiply with parallel integer add, and floating
-multiply with parallel floating add, use the same qualified fetch conflict.
-The fixtures preserve old multiply inputs when the add overwrites one of them
+Rounded signed fractional multiply and floating multiply can pair with
+parallel add, subtract, or average under the same qualified fetch conflict.
+The fixtures preserve old multiply inputs when the ALU overwrites one of them
 and verify both results and the independent multiplier and ALU flags.
+Fixed average covers half-way values in rounding and truncation modes.
 Other system-register writes and unresolved event semantics remain open. See
 [the simulator probes](numeric-reference.md#control-register-read-operands)
 and the observations on [loop preload](numeric-reference.md#loop-preload-writes),
