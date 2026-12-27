@@ -124,8 +124,11 @@ if(BUILD_TESTING)
     "-Dllvm_config=${LLVM_DIR}" "-Dcompiler=${CMAKE_CXX_COMPILER}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/test/core/install.cmake")
   if((CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE) AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-      set_source_files_properties(test/support/signals.c PROPERTIES COMPILE_DEFINITIONS _GNU_SOURCE)
+    if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$") OR
+       (APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64"))
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_source_files_properties(test/support/signals.c PROPERTIES COMPILE_DEFINITIONS _GNU_SOURCE)
+      endif()
       foreach(suite IN ITEMS hostfault views)
         add_executable(sharc_${suite}_test test/core/${suite}.cpp test/support/signals.c)
         target_link_libraries(sharc_${suite}_test PRIVATE sharc::core Threads::Threads ${llvm_libraries})

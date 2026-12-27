@@ -26,12 +26,14 @@
 #include <llvm/ExecutionEngine/Orc/EPCDebugObjectRegistrar.h>
 #include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/ExecutionEngine/Orc/Layer.h>
 #include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/Shared/ExecutorAddress.h>
 #include <llvm/ExecutionEngine/Orc/Shared/MemoryFlags.h>
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/ExecutionEngine/RuntimeDyld.h>
+#include <llvm/ExecutionEngine/SectionMemoryManager.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
@@ -211,13 +213,28 @@ struct LinkedMap {
     lines(object, &addresses);
   }
 
+  // On Mach-O LLVM 19 emits object-relative line rows with no section index.
+  // Check the entire interval before applying the executable section's slide.
+  void mach_site(const llvm::object::ObjectFile &object,
+                 const llvm::LoadedObjectInfo &addresses,
+                 NativeSymbols::Site site) {
+    for (const auto &section : object.sections()) {
+      if (!section.isText() || site.address < section.getAddress()) { continue; }
+      const auto offset = site.address - section.getAddress();
+      if (offset >= section.getSize() || site.size > section.getSize() - offset) { continue; }
+      site.address = addresses.getSectionLoadAddress(section) + offset;
+      sites.push_back(site);
+      return;
+    }
+  }
+
   void lines(const llvm::object::ObjectFile &object, const llvm::LoadedObjectInfo *addresses) {
     const auto diagnostic = [&](llvm::Error failure) {
       error += llvm::toString(std::move(failure));
     };
     auto debug = llvm::DWARFContext::create(object,
                                             llvm::DWARFContext::ProcessDebugRelocations::Process,
-                                            addresses,
+                                            object.isMachO() ? nullptr : addresses,
                                             "",
                                             diagnostic,
                                             diagnostic);
@@ -240,10 +257,15 @@ struct LinkedMap {
         llvm::StringRef name(filename);
         std::uint64_t variant{};
         if (!name.consume_front("sharc-variant-") || name.getAsInteger(10, variant)) { continue; }
-        sites.push_back({.address = row.Address.Address,
-                         .size = next.Address.Address - row.Address.Address,
-                         .variant = variant,
-                         .guest_pc = row.Line - 1});
+        const NativeSymbols::Site site{.address = row.Address.Address,
+                                       .size = next.Address.Address - row.Address.Address,
+                                       .variant = variant,
+                                       .guest_pc = row.Line - 1};
+        if (object.isMachO() && addresses != nullptr) {
+          mach_site(object, *addresses, site);
+        } else {
+          sites.push_back(site);
+        }
       }
     }
   }
@@ -477,7 +499,19 @@ CompiledSymbols compile_image(const PreparedImage &image) {
   auto machine = target->createTargetMachine();
   if (!machine) { compiler_error(image, machine.takeError()); }
   auto linked = std::make_shared<LinkedMap>();
-  auto created = llvm::orc::LLJITBuilder().setJITTargetMachineBuilder(std::move(*target)).create();
+  llvm::orc::LLJITBuilder builder;
+  // The LLVM 19 JITLink debug registrar does not provide Mach-O line tables.
+  // Direct needs the original object together with its runtime section addresses.
+  if (target->getTargetTriple().isOSBinFormatMachO() &&
+      image.options.memory_mode == CompileOptions::MemoryMode::direct) {
+    builder.setObjectLinkingLayerCreator(
+        [](llvm::orc::ExecutionSession &session,
+           const llvm::Triple &) -> llvm::Expected<std::unique_ptr<llvm::orc::ObjectLayer>> {
+          return std::make_unique<llvm::orc::RTDyldObjectLinkingLayer>(
+              session, [] { return std::make_unique<llvm::SectionMemoryManager>(); });
+        });
+  }
+  auto created = builder.setJITTargetMachineBuilder(std::move(*target)).create();
   if (!created) { compiler_error(image, created.takeError()); }
   auto jit = std::shared_ptr<llvm::orc::LLJIT>(std::move(*created));
   auto &layer = jit->getObjLinkingLayer();

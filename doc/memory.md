@@ -210,7 +210,7 @@ Values stay in SSA across known control flow; memory accesses do not split
 ordinary blocks for budget accounting. A consumer can lend a complete
 normal-word space: `first = 0`, `count = 2^32`, stride four and a 16 GiB virtual
 reservation. Its address proof is constant true, so the generated access needs
-only base plus the word address scaled by four. The Linux core fixture lends
+only base plus the word address scaled by four. The host-fault fixture lends
 such a lazily committed reservation and checks SISD/SIMD wrapping from the last
 word to word zero in both numerical modes.
 
@@ -268,10 +268,15 @@ defined; register backing can be partially materialized and is not an
 architectural snapshot. Progress reports completed owner returns, excluding any
 prefix inside the interrupted native call. Further runs return the latched fault;
 mutation, saving and restoring that instance are rejected. Use Exact for precise
-resumable faults. The Linux x86-64 fixture exercises actual protected-page and
-truncated-file faults, mask restoration, handler chaining, nested owners and
-independent owner threads. macOS ARM64 fault escape remains unqualified.
-Protected-page peripheral emulation remains open. A declared callback region
+resumable faults.
+
+The Linux x86-64 and macOS ARM64 fixtures exercise actual protected-page
+and truncated-file faults, mask restoration, handler chaining, nested owners
+and independent owner threads. The macOS test uses the PC and the data abort
+syndrome's write bit from the interrupted thread context. Both protected
+and past-end mappings deliver SIGBUS in the tested Darwin environment.
+The consumer owns the signal handlers on both hosts. Protected-page
+peripheral emulation remains open. A declared callback region
 uses the checked path in either prepared memory mode.
 
 Classic type 19 immediate MODIFY/BITREV updates I in SSA, selecting source and
@@ -388,10 +393,10 @@ The installed-image ISA fixtures compare full registers and padded RAM under bot
 numerical identities, all sixteen index registers, both DAG banks, all data-bank
 selections, SISD/SIMD, broadcast and every instruction/cycle prefix. Core fixtures
 cover complete fault prefixes, rebinding, code aliases, invalid layouts/storage
-and missing implicit SIMD storage. A Linux x86-64 fixture also lends distinct
-read-only read and writable write aliases, verifies store/load visibility,
+and missing implicit SIMD storage. Both hosts also test distinct
+read and write aliases, store/load visibility,
 PM/DM selection, wrapping, optional tails, geometry validation, rebinding and
-snapshot replay. It checks actual protected-write faults in Direct and precise
+snapshot replay. They check actual protected-write faults in Direct and precise
 checked denials in Exact under both numerical identities.
 Cached consumer-bound IR and the installed
 two-header SDK also execute memory accesses. K4/K5 check both numerical and memory

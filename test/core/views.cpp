@@ -18,7 +18,11 @@
 #include <string>
 #include <string_view>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <sys/_types/_off_t.h>
+#else
 #include <sys/types.h>
+#endif
 
 namespace {
 using fixture::check;
@@ -49,7 +53,7 @@ public:
                static_cast<int>(access),
                MAP_SHARED | MAP_FIXED,
                backing.descriptor(),
-               static_cast<off_t>(file_page * page_bytes_)) == target,
+               static_cast<off_t>(file_page) * static_cast<off_t>(page_bytes_)) == target,
           "could not alias view page");
   }
 
@@ -89,7 +93,7 @@ struct Aliases {
     for (const auto *window : {&read, &write}) {
       const auto access = window == &read ? Access::read : Access::write;
       window->map(backing, ram_page, access, 0);
-      for (const auto offset : {std::size_t{0}, top_page, view_bytes}) {
+      for (const auto offset : {std::uint64_t{0}, top_page, view_bytes}) {
         window->map(backing, offset, access, 1);
       }
     }
