@@ -15,6 +15,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -26,6 +27,7 @@
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
@@ -45,6 +47,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1942,10 +1945,22 @@ void restore_counted_ring(Values &values,
   }
 }
 
+using PacketBindings = std::array<llvm::Value *, 2>;
+
 struct HardwareTurnPlan {
   bool cache_admitted{};
   bool linear_dag{};
   const MemoryRead *program_read{};
+};
+
+// A packet issued on a partial grant can still use the normal-word plan.
+// Resolve its changing addresses immediately before issue.
+struct WordPages {
+  std::uint32_t first{};
+  std::uint64_t count{};
+  unsigned shift{};
+  bool complete{};
+  llvm::GlobalVariable *table{};
 };
 
 struct MemoryWord {
@@ -1964,6 +1979,10 @@ struct ControlWriteInput {
   llvm::Value *word{};
   llvm::Value *selected{};
   llvm::Value *address{};
+};
+
+struct MemoryIssue {
+  llvm::Value *selected{}, *direct{};
 };
 
 struct MemoryOperands {
@@ -2266,7 +2285,8 @@ private:
   }
 
   llvm::Value *pointer(llvm::Value *slot) {
-    auto *address = builder_.CreateGEP(builder_.getPtrTy(), function_->getArg(0), slot);
+    auto *owner = builder_.GetInsertBlock()->getParent();
+    auto *address = builder_.CreateGEP(builder_.getPtrTy(), owner->getArg(0), slot);
     return builder_.CreateLoad(builder_.getPtrTy(), address);
   }
 
@@ -2384,10 +2404,14 @@ private:
   }
 
   void exit(const Values &values, llvm::Value *pc, NativeExit reason) {
+    exit(values, pc, builder_.getInt64(static_cast<std::uint64_t>(reason)));
+  }
+
+  void exit(const Values &values, llvm::Value *pc, llvm::Value *reason) {
     auto *predecessor = builder_.GetInsertBlock();
     exit_.incoming(values, predecessor);
     exit_pc_->addIncoming(pc, predecessor);
-    exit_reason_->addIncoming(builder_.getInt64(static_cast<std::uint64_t>(reason)), predecessor);
+    exit_reason_->addIncoming(reason, predecessor);
     builder_.CreateBr(exit_.block);
   }
 
@@ -2451,7 +2475,9 @@ private:
                           const Instruction &op,
                           bool partial,
                           llvm::Value *stall,
-                          const MemoryRead *program_read);
+                          const MemoryRead *program_read,
+                          llvm::Value *direct);
+  bool normal_packet(const Instruction &op);
   void data_transfer(Values &values,
                      const Instruction &op,
                      bool partial,
@@ -2460,7 +2486,8 @@ private:
   void parallel_memory_instruction(Values &values,
                                    const Instruction &op,
                                    bool partial,
-                                   HardwareTurnPlan plan);
+                                   HardwareTurnPlan plan,
+                                   const PacketBindings &direct);
   void modify_instruction(Values &values, const Instruction &op, bool linear);
   void dag_modify(
       Values &values, IndexModify modify, llvm::Value *delta, bool circular, llvm::Value *selected);
@@ -2483,21 +2510,58 @@ private:
                       llvm::Value *callback);
   std::optional<NativeExit>
   memory_region_failure(const MemoryMove &move, llvm::Value *callback, std::size_t region) const;
+
   void memory_failure(const Values &values,
                       const Instruction &op,
                       const MemoryMove &move,
                       llvm::Value *address,
-                      NativeExit reason);
+                      NativeExit reason) {
+    memory_failure(values, op, builder_.getInt64(static_cast<unsigned>(reason)), move, address);
+  }
+
+  void memory_failure(const Values &values,
+                      const Instruction &op,
+                      llvm::Value *reason,
+                      const MemoryMove &move,
+                      llvm::Value *address);
+  WordPages word_pages(const MemoryMove &move);
+
+  const WordPages &page_map(const MemoryMove &move) {
+    auto &map = word_maps_[static_cast<std::size_t>(move.space)][move.write ? 1U : 0U];
+    if (!map) { map = word_pages(move); }
+    return *map;
+  }
+
+  llvm::Value *normal_binding(const MemoryMove &move, llvm::Value *guest, llvm::BasicBlock *slow);
+
+  bool mixed_banks() const {
+    // Small layouts still fold well inline, especially with a constant address.
+    constexpr std::size_t shared_walk_threshold = 10;
+    return memory_mode_ == CompileOptions::MemoryMode::exact && variant_.layout.ordinary_regions &&
+           variant_.layout.regions.size() >= shared_walk_threshold;
+  }
+
+  void walk_regions(const MemoryMove &move,
+                    MemoryWord &word,
+                    llvm::Value *callback,
+                    llvm::function_ref<void(NativeExit)> on_failure);
+  llvm::Function *memory_lookup(const MemoryMove &move, bool expected, bool callback);
+  llvm::Value *transfer_address(const Values &values, const MemoryMove &move);
+  void return_binding(llvm::Function *lookup,
+                      llvm::Value *host,
+                      llvm::Value *view,
+                      NativeExit error = NativeExit::bound);
   MemoryOperands memory_operands(const Values &values,
                                  const Instruction &op,
                                  const MemoryMove &move,
                                  bool partial,
-                                 llvm::Value *selected = nullptr);
+                                 MemoryIssue issue = {});
   void select_memory_callback(const MemoryMove &move, MemoryOperands &operands);
   void planned_memory_operands(const Instruction &op,
                                const MemoryMove &move,
                                bool simd_pair,
-                               MemoryOperands &operands);
+                               MemoryOperands &operands,
+                               llvm::Value *direct);
   llvm::Value *packed_view_at(const MemoryMove &move, llvm::Value *address);
   llvm::Value *memory_view(const MemoryMove &move, llvm::Value *address);
   llvm::Value *wide_memory_view(const MemoryMove &move, llvm::Value *view);
@@ -3139,6 +3203,9 @@ private:
   std::vector<Node> admission_, fast_entry_, fast_, partial_;
   std::map<std::pair<std::uint32_t, MemorySpace>, MemoryPlan> memory_plan_;
   llvm::Value *memory_admitted_{};
+  using LookupKey = std::tuple<MemorySpace, bool, bool, bool, bool>;
+  std::map<LookupKey, llvm::Function *> memory_lookups_;
+  std::array<std::array<std::optional<WordPages>, 2>, 2> word_maps_;
   llvm::Value *clock_sample_{};
   llvm::Value *pc_stack_write_{};
   llvm::Value *loop_count_written_{};
@@ -5073,9 +5140,9 @@ void Lowering::instruction(Values &values,
 
 void Lowering::memory_failure(const Values &values,
                               const Instruction &op,
+                              llvm::Value *reason,
                               const MemoryMove &move,
-                              llvm::Value *address,
-                              NativeExit reason) {
+                              llvm::Value *address) {
   for (const auto [slot, value] :
        {std::pair{memory_address, builder_.CreateZExt(address, builder_.getInt64Ty())},
         std::pair{memory_space,
@@ -5217,13 +5284,177 @@ std::optional<NativeExit> Lowering::memory_region_failure(const MemoryMove &move
   return std::nullopt;
 }
 
+// A resolver is private to its unit. It has no access to the current packet or registers.
+// Keep callback issue, fault context and the precise exit in the caller.
+void Lowering::return_binding(llvm::Function *lookup,
+                              llvm::Value *host,
+                              llvm::Value *view,
+                              NativeExit error) {
+  llvm::Value *result = llvm::PoisonValue::get(lookup->getReturnType());
+  result = builder_.CreateInsertValue(result, host, 0);
+  result = builder_.CreateInsertValue(result, view, 1);
+  builder_.CreateRet(
+      builder_.CreateInsertValue(result, builder_.getInt8(static_cast<std::uint8_t>(error)), 2));
+}
+
+llvm::Function *Lowering::memory_lookup(const MemoryMove &move, bool expected, bool callback) {
+  // PX has a separate width rule and never shares a resolver. For the other
+  // registers the short view distinguishes normal-only from all data widths.
+  const LookupKey key{move.space,
+                      move.write,
+                      supported_memory_view(move, MemoryView::short_word),
+                      expected,
+                      callback};
+  auto *&lookup = memory_lookups_[key];
+  if (lookup != nullptr) { return lookup; }
+  auto *pointer = builder_.getPtrTy();
+  auto *tag = builder_.getInt8Ty();
+  auto *type = llvm::FunctionType::get(llvm::StructType::get(pointer, tag, tag),
+                                       {pointer, builder_.getInt32Ty(), tag, pointer},
+                                       false);
+  lookup =
+      llvm::Function::Create(type, llvm::GlobalValue::InternalLinkage, "memory.lookup", module_);
+  lookup->addFnAttr(llvm::Attribute::NoInline);
+  lookup->addFnAttr(llvm::Attribute::NoUnwind);
+  lookup->addFnAttr(llvm::Attribute::WillReturn);
+  lookup->setOnlyReadsMemory();
+  const llvm::IRBuilderBase::InsertPointGuard save(builder_);
+  builder_.SetCurrentDebugLocation({});
+  builder_.SetInsertPoint(llvm::BasicBlock::Create(module_.getContext(), "entry", lookup));
+  MemoryWord resolved{.address = lookup->getArg(1), .view = expected ? lookup->getArg(2) : nullptr};
+  walk_regions(move, resolved, callback ? lookup->getArg(3) : nullptr, [&](NativeExit error) {
+    return_binding(
+        lookup, llvm::ConstantPointerNull::get(builder_.getPtrTy()), builder_.getInt8(0), error);
+  });
+  return_binding(lookup, resolved.host, resolved.view);
+  return lookup;
+}
+
+// A table entry contains the index of a binding and the guest origin of its
+// layout. Leave pages crossing a bank, permission or view change to the walk.
+WordPages Lowering::word_pages(const MemoryMove &move) {
+  const auto &regions = variant_.layout.regions;
+  const auto usable = [&](std::size_t i) {
+    const auto &layout = regions[i];
+    return layout.space == move.space && layout.count != 0 &&
+           layout.view == MemoryView::normal_word && layout.byte_stride == sizeof(std::uint32_t) &&
+           native_backing(layout, move.write) &&
+           (move.write ? layout.writable && !aliases_code(variant_, i) : layout.readable);
+  };
+  constexpr auto space_size = std::uint64_t{1} << 32;
+  std::uint64_t first = space_size;
+  std::uint64_t end{};
+  for (std::size_t i = 0; i < regions.size(); ++i) {
+    if (!usable(i)) { continue; }
+    first = std::min(first, std::uint64_t{regions[i].first});
+    end = std::max(end, regions[i].first + regions[i].count);
+  }
+  if (end <= first || register_pointer_count + 2 * regions.size() >= space_size) { return {}; }
+  constexpr unsigned page_limit = 256;
+  // Reserve a slot for the possible unaligned first page.
+  const auto shift = static_cast<unsigned>(std::bit_width((end - first - 1) / (page_limit - 1)));
+  const auto width = std::uint64_t{1} << shift;
+  first &= ~(width - 1);
+  std::vector<std::uint64_t> slots((end - first + width - 1) >> shift);
+  for (std::size_t i = 0; i < regions.size(); ++i) {
+    if (!usable(i)) { continue; }
+    const auto &layout = regions[i];
+    const auto slot = register_pointer_count + i + (move.write ? regions.size() : 0);
+    const auto start = (layout.first - first + width - 1) >> shift;
+    for (auto j = start; j < slots.size() &&
+                         std::min(first + ((j + 1) * width), end) <= layout.first + layout.count;
+         ++j) {
+      slots[j] = (std::uint64_t{slot} * space_size) + layout.first;
+    }
+  }
+  if (std::ranges::none_of(slots, [](auto v) { return v != 0; })) { return {}; }
+  auto *data =
+      llvm::ConstantDataArray::get(module_.getContext(), llvm::ArrayRef<std::uint64_t>(slots));
+  auto *table = new llvm::GlobalVariable(
+      module_, data->getType(), true, llvm::GlobalValue::PrivateLinkage, data, "word.pages");
+  table->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+  return {.first = static_cast<std::uint32_t>(first),
+          .count = end - first,
+          .shift = shift,
+          .complete = std::ranges::find(slots, 0) == slots.end(),
+          .table = table};
+}
+
+llvm::Value *
+Lowering::normal_binding(const MemoryMove &move, llvm::Value *guest, llvm::BasicBlock *slow) {
+  const auto &map = page_map(move);
+  const auto guard = [&](llvm::Value *condition) {
+    auto *next = llvm::BasicBlock::Create(module_.getContext(), "word.backing", function_);
+    builder_.CreateCondBr(
+        condition,
+        next,
+        slow,
+        llvm::MDBuilder(module_.getContext()).createBranchWeights(common_weight, 1));
+    builder_.SetInsertPoint(next);
+  };
+  auto *offset = builder_.CreateSub(guest, builder_.getInt32(map.first));
+  auto *index = builder_.CreateZExt(offset, builder_.getInt64Ty());
+  const bool pair = simd_memory_pair(move, context_) || move.force_long;
+  auto *matches = builder_.CreateICmpULT(index, builder_.getInt64(map.count - (pair ? 1 : 0)));
+  if (pair) {
+    auto *mask = builder_.getInt64((std::uint64_t{1} << map.shift) - 1);
+    matches =
+        builder_.CreateAnd(matches, builder_.CreateICmpNE(builder_.CreateAnd(index, mask), mask));
+  }
+  guard(matches);
+  auto *page = builder_.CreateLShr(index, map.shift);
+  auto *address =
+      builder_.CreateGEP(map.table->getValueType(), map.table, {builder_.getInt64(0), page});
+  auto *entry = builder_.CreateLoad(builder_.getInt64Ty(), address);
+  if (!map.complete) { guard(builder_.CreateIsNotNull(entry)); }
+  auto *base = pointer(builder_.CreateLShr(entry, 32));
+  auto *origin = builder_.CreateTrunc(entry, builder_.getInt32Ty());
+  auto *displacement = builder_.CreateSub(guest, origin);
+  return builder_.CreateGEP(
+      builder_.getInt32Ty(), base, builder_.CreateZExt(displacement, builder_.getInt64Ty()));
+}
+
 void Lowering::resolve_memory(const Values &values,
                               const Instruction &op,
                               const MemoryMove &move,
                               MemoryWord &word,
                               llvm::Value *callback) {
+  if (llvm::isa<llvm::Constant>(word.address) || move.reg == px_register || !mixed_banks()) {
+    walk_regions(move, word, callback, [&](NativeExit error) {
+      memory_failure(values, op, move, word.address, error);
+    });
+    return;
+  }
+  auto *lookup = memory_lookup(move, word.view != nullptr, callback != nullptr);
+  auto *result = builder_.CreateCall(
+      lookup,
+      {function_->getArg(unit_pointers),
+       word.address,
+       word.view != nullptr ? word.view : builder_.getInt8(0),
+       callback != nullptr ? callback : llvm::ConstantPointerNull::get(builder_.getPtrTy())});
+  word.host = builder_.CreateExtractValue(result, 0);
+  if (word.view == nullptr) { word.view = builder_.CreateExtractValue(result, 1); }
+  auto *reason = builder_.CreateExtractValue(result, 2);
+  auto *valid = llvm::BasicBlock::Create(module_.getContext(), "memory.bound", function_);
+  auto *failed = llvm::BasicBlock::Create(module_.getContext(), "cold.memory.failure", function_);
+  builder_.CreateCondBr(
+      builder_.CreateIsNull(reason),
+      valid,
+      failed,
+      llvm::MDBuilder(module_.getContext()).createBranchWeights(common_weight, 1));
+  builder_.SetInsertPoint(failed);
+  memory_failure(
+      values, op, builder_.CreateZExt(reason, builder_.getInt64Ty()), move, word.address);
+  builder_.SetInsertPoint(valid);
+}
+
+void Lowering::walk_regions(const MemoryMove &move,
+                            MemoryWord &word,
+                            llvm::Value *callback,
+                            llvm::function_ref<void(NativeExit)> on_failure) {
+  auto *owner = builder_.GetInsertBlock()->getParent();
   auto *address = word.address;
-  auto *done = llvm::BasicBlock::Create(module_.getContext(), "memory.address", function_);
+  auto *done = llvm::BasicBlock::Create(module_.getContext(), "memory.address", owner);
   llvm::IRBuilder<> join(done);
   auto *hosts = join.CreatePHI(builder_.getPtrTy(), 2);
   auto *views = join.CreatePHI(builder_.getInt8Ty(), 2);
@@ -5236,11 +5467,9 @@ void Lowering::resolve_memory(const Values &values,
   // state. Check permissions per region before joining equivalent paths.
   std::map<NativeExit, llvm::BasicBlock *> failures;
   std::map<MemoryView, llvm::BasicBlock *> callbacks;
-  const auto block_for = [this](auto &blocks, auto key, const char *name) {
+  const auto block_for = [this, owner](auto &blocks, auto key, const char *name) {
     auto *&block = blocks[key];
-    if (block == nullptr) {
-      block = llvm::BasicBlock::Create(module_.getContext(), name, function_);
-    }
+    if (block == nullptr) { block = llvm::BasicBlock::Create(module_.getContext(), name, owner); }
     return block;
   };
   const auto failure = [&](NativeExit reason) {
@@ -5248,7 +5477,7 @@ void Lowering::resolve_memory(const Values &values,
   };
   const auto check_view = [&](MemoryView view) {
     if (word.view == nullptr) { return; }
-    auto *matched = llvm::BasicBlock::Create(module_.getContext(), "memory.view", function_);
+    auto *matched = llvm::BasicBlock::Create(module_.getContext(), "memory.view", owner);
     builder_.CreateCondBr(builder_.CreateICmpEQ(word.view, view_tag(view)),
                           matched,
                           failure(NativeExit::access_fault));
@@ -5262,7 +5491,7 @@ void Lowering::resolve_memory(const Values &values,
         (packed_layout && !selects_packed_view(move))) {
       continue;
     }
-    auto *next = llvm::BasicBlock::Create(module_.getContext(), "memory.next", function_);
+    auto *next = llvm::BasicBlock::Create(module_.getContext(), "memory.next", owner);
     auto *index = builder_.CreateSub(address, builder_.getInt32(layout.first));
     auto *inside = layout.count == (std::uint64_t{1} << 32)
                        ? static_cast<llvm::Value *>(builder_.getTrue())
@@ -5274,7 +5503,7 @@ void Lowering::resolve_memory(const Values &values,
     if (const auto reason = memory_region_failure(move, callback, i)) {
       builder_.CreateCondBr(inside, failure(*reason), next);
     } else if (native_backing(layout, move.write)) {
-      auto *hit = llvm::BasicBlock::Create(module_.getContext(), "memory.region", function_);
+      auto *hit = llvm::BasicBlock::Create(module_.getContext(), "memory.region", owner);
       builder_.CreateCondBr(inside, hit, next);
       builder_.SetInsertPoint(hit);
       check_view(layout.view);
@@ -5301,12 +5530,22 @@ void Lowering::resolve_memory(const Values &values,
   }
   for (const auto &[reason, block] : failures) {
     builder_.SetInsertPoint(block);
-    memory_failure(values, op, move, address, reason);
+    on_failure(reason);
   }
   builder_.SetInsertPoint(done);
   word.host = resolved_phi(hosts);
   auto *view = resolved_phi(views);
   if (word.view == nullptr) { word.view = view; }
+}
+
+bool Lowering::normal_packet(const Instruction &op) {
+  if (!mixed_banks()) { return false; }
+  return std::ranges::all_of(memory_moves(op), [this](const MemoryMove &move) {
+    if (move.reg >= 16 || move.addressing == MemoryAddressing::absolute) { return false; }
+    const auto &map = page_map(move);
+    return map.table != nullptr &&
+           (map.shift != 0 || !(move.force_long || simd_memory_pair(move, context_)));
+  });
 }
 
 void Lowering::data_transfer(Values &values,
@@ -5322,11 +5561,44 @@ void Lowering::data_transfer(Values &values,
                       partial,
                       NativeExit::invalid_cache_follower);
   }
-  if (op.type == parallel_memory_type) {
-    parallel_memory_instruction(values, op, partial, plan);
+  const auto issue = [&](Values &state, const PacketBindings &bindings) {
+    if (op.type == parallel_memory_type) {
+      parallel_memory_instruction(state, op, partial, plan, bindings);
+    } else {
+      memory_instruction(state, op, partial, stall, plan.program_read, bindings[0]);
+      state[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
+    }
+  };
+  // Validate both buses, including any potential implicit lanes, before
+  // allowing the first access. A miss, even for a masked lane, takes the
+  // same checked path as an ordinary mixed packet, with no effects yet.
+  if (partial && normal_packet(op)) {
+    auto *fallback =
+        llvm::BasicBlock::Create(module_.getContext(), "cold.memory.resolve", function_);
+    auto *joined = llvm::BasicBlock::Create(module_.getContext(), "memory.join", function_);
+    PacketBindings bindings{};
+    std::size_t binding{};
+    for (const auto &move : memory_moves(op)) {
+      bindings[binding++] = normal_binding(move, transfer_address(values, move), fallback);
+    }
+    auto fast = values;
+    issue(fast, bindings);
+    auto *hit = builder_.GetInsertBlock();
+    builder_.CreateBr(joined);
+    builder_.SetInsertPoint(fallback);
+    issue(values, {});
+    auto *miss = builder_.GetInsertBlock();
+    builder_.CreateBr(joined);
+    builder_.SetInsertPoint(joined);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+      if (fast[i] == values[i]) { continue; }
+      auto *phi = builder_.CreatePHI(fast[i]->getType(), 2);
+      phi->addIncoming(fast[i], hit);
+      phi->addIncoming(values[i], miss);
+      values[i] = phi;
+    }
   } else {
-    memory_instruction(values, op, partial, stall, plan.program_read);
-    values[hazard_value] = builder_.getIntN(hazard_bits, condition_hazard(op));
+    issue(values, {});
   }
   if (program) { observe_program_cache_access(); }
   if (uncached_pipeline_store(op)) {
@@ -5359,10 +5631,12 @@ void Lowering::memory_instruction(Values &values,
                                   const Instruction &op,
                                   bool partial,
                                   llvm::Value *stall,
-                                  const MemoryRead *program_read) {
+                                  const MemoryRead *program_read,
+                                  llvm::Value *direct) {
   const auto move = memory_move(op);
   auto *selected = conditional_memory(op) ? compute_condition(values, op) : nullptr;
-  auto operands = memory_operands(values, op, move, partial, selected);
+  auto operands =
+      memory_operands(values, op, move, partial, {.selected = selected, .direct = direct});
   if (!move.write && move.reg == pcstk_register && move.addressing != MemoryAddressing::absolute) {
     auto *wide = wide_memory_view(move, operands.words[0].view);
     if (wide != builder_.getFalse()) {
@@ -5440,10 +5714,11 @@ void Lowering::memory_instruction(Values &values,
 void Lowering::parallel_memory_instruction(Values &values,
                                            const Instruction &op,
                                            bool partial,
-                                           HardwareTurnPlan plan) {
+                                           HardwareTurnPlan plan,
+                                           const PacketBindings &direct) {
   const auto [data, program] = memory_moves(op).transfers;
-  auto data_operands = memory_operands(values, op, data, partial);
-  auto program_operands = memory_operands(values, op, program, partial);
+  auto data_operands = memory_operands(values, op, data, partial, {.direct = direct[0]});
+  auto program_operands = memory_operands(values, op, program, partial, {.direct = direct[1]});
   auto *uses_owner =
       builder_.CreateOr(uses_callback(data_operands), uses_callback(program_operands));
   guard_owner_io(values, op, uses_owner, partial);
@@ -5510,14 +5785,19 @@ void Lowering::select_memory_callback(const MemoryMove &move, MemoryOperands &op
   }
 }
 
+llvm::Value *Lowering::transfer_address(const Values &values, const MemoryMove &move) {
+  auto *delta = move.modifier ? values[modifier_value + *move.modifier]
+                              : builder_.getInt32(move.address_operand);
+  return effective_address(move, values[index_value + move.index], delta);
+}
+
 MemoryOperands Lowering::memory_operands(const Values &values,
                                          const Instruction &op,
                                          const MemoryMove &move,
                                          bool partial,
-                                         llvm::Value *selected) {
-  auto *delta = move.modifier ? values[modifier_value + *move.modifier]
-                              : builder_.getInt32(move.address_operand);
-  auto *address = effective_address(move, values[index_value + move.index], delta);
+                                         MemoryIssue issue) {
+  const auto [selected, direct] = issue;
+  auto *address = transfer_address(values, move);
   MemoryOperands operands;
   operands.words[0].address = address;
   operands.broadcast = (context_ & broadcast_mode(move)) != 0;
@@ -5538,8 +5818,8 @@ MemoryOperands Lowering::memory_operands(const Values &values,
                                ? builder_.CreateOr(operands.selected[0], operands.selected[1])
                                : operands.selected[0];
   const bool simd_pair = simd_memory_pair(move, context_);
-  if (!partial) {
-    planned_memory_operands(op, move, simd_pair, operands);
+  if (!partial || direct != nullptr) {
+    planned_memory_operands(op, move, simd_pair, operands, direct);
     return operands;
   }
   select_memory_callback(move, operands);
@@ -5574,10 +5854,18 @@ MemoryOperands Lowering::memory_operands(const Values &values,
 void Lowering::planned_memory_operands(const Instruction &op,
                                        const MemoryMove &move,
                                        bool simd_pair,
-                                       MemoryOperands &operands) {
-  const auto &plan = memory_plan_.at({op.address, move.space});
+                                       MemoryOperands &operands,
+                                       llvm::Value *direct) {
+  const auto pointer_at = [&](llvm::Value *address, unsigned offset) {
+    if (!direct) {
+      return planned_pointer(memory_plan_.at({op.address, move.space}), address, offset);
+    }
+    return offset == 0
+               ? direct
+               : builder_.CreateGEP(builder_.getInt32Ty(), direct, builder_.getInt64(offset));
+  };
   auto &first = operands.words[0];
-  first.host = planned_pointer(plan, first.address, 0);
+  first.host = pointer_at(first.address, 0);
   first.view = view_tag(MemoryView::normal_word);
   if (move.write && move.force_long) {
     operands.first_enabled = builder_.CreateOr(operands.first_enabled, operands.selected[1]);
@@ -5585,7 +5873,7 @@ void Lowering::planned_memory_operands(const Instruction &op,
   memory_pair(move, simd_pair, operands);
   if (operands.paired != builder_.getFalse()) {
     auto &second = operands.words[1];
-    second.host = planned_pointer(plan, second.address, 1);
+    second.host = pointer_at(second.address, 1);
   }
 }
 

@@ -48,6 +48,28 @@ completed odd-address normal-word pair sets STKYx.U64MA and IRPTL.IICDI when
 MODE2.U64MAE is set. See `numeric-reference.md` for the unaligned placement
 and short-word differences observed in CCES.
 
+## Partial grants across banks
+
+With ordinary regions and Exact memory, a partial grant can still resolve
+the whole packet before its first effect. For layouts of at least ten
+regions the lowerer shares the indirect region walk within a unit. It
+returns a binding, view and failure reason. The caller retains the current
+PC, clock, fault context and callback order. PX and constant addresses keep
+their inline checks.
+
+For indexed data-register transfers a bounded table per bus and direction
+covers up to 256 pages. An entry contains the index of an installation
+slot and the region's guest origin. Only contiguous 32-bit words with
+the requested permission qualify. Stores through the owner and stores
+that may alias prepared instructions always take the checked path.
+
+Every potentially selected cell must fit the same page as its explicit
+operand. Both buses must qualify before a parallel packet can use the
+bindings. Otherwise the original resolver sees the whole packet, including
+the lane masks. This also covers holes, unaligned bank edges, split pairs
+and permission changes. Both routes use the same transfer, compute, DAG
+and writeback code. No operand value or host pointer enters the table.
+
 ## Address and lane behavior
 
 Type 15 takes its address from I plus the instruction's 32-bit displacement.
