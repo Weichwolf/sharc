@@ -55,16 +55,18 @@ struct Provider {
 
   void loaded(const llvm::object::ObjectFile &object,
               const llvm::RuntimeDyld::LoadedObjectInfo &loaded) {
-    auto debug = llvm::DWARFContext::create(
-        object, llvm::DWARFContext::ProcessDebugRelocations::Process, &loaded);
+    auto debug = llvm::DWARFContext::create(object,
+                                            llvm::DWARFContext::ProcessDebugRelocations::Process,
+                                            object.isMachO() ? nullptr : &loaded);
     for (const auto &section : object.sections()) {
       if (!section.isText() || section.getSize() == 0) { continue; }
       const auto address = loaded.getSectionLoadAddress(section);
       ranges.push_back({.address = address, .size = section.getSize()});
+      const auto line_base = object.isMachO() ? section.getAddress() : address;
       // Independent provider: query every native byte instead of parsing row intervals.
       for (std::uint64_t offset = 0; offset < section.getSize(); ++offset) {
         const auto line = debug->getLineInfoForAddress(
-            {.Address = address + offset, .SectionIndex = section.getIndex()});
+            {.Address = line_base + offset, .SectionIndex = section.getIndex()});
         llvm::StringRef file(line.FileName);
         std::uint64_t variant{};
         if (line.Line == 0 || !file.consume_front("sharc-variant-") ||

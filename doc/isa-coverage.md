@@ -17,7 +17,7 @@ is claimed.
 | Address generation and memory | Both DAGs, modulo/reverse addressing, PM/DM and physical view aliases | Partial: absolute and indexed transfers, physical DAG banks and long-word pairs, circular and bit-reverse addressing, and DAG load dependencies |
 | Sequencer and control | Delayed flow, DO/loop endpoints, LR, stacks, reset and interrupts | Partial: classic direct/indirect transfers, hardware DO and admitted reentry, reset, declared maskable vectors, admitted RTI and IDLE, full and compact RFRAME |
 | Chip-profile boundaries | ADSP-21489 memory/vector parameters and explicit I/O ownership | Partial: declared layouts, vectors, I/O and Core Timer register effects. Timer-expired pin routing and unresolved exceptions remain open |
-| JIT coherence and hosts | Self-modifying aliases, natural loops, precise exits, x86-64 and ARM64 | Partial: cached IR, native loops, precise exits and declared code-write handoffs on Linux x86-64. macOS ARM64 remains untested |
+| JIT coherence and hosts | Self-modifying aliases, natural loops, precise exits, x86-64 and ARM64 | Partial: cached IR, native loops, precise exits and declared code-write handoffs on Linux x86-64. macOS ARM64 has targeted native, fault and complete-view coverage |
 
 ## S1 preparation evidence (complete milestone)
 
@@ -379,29 +379,31 @@ line tables. Guest locations use file `sharc-variant-<id>` and line `PC + 1`;
 compiler-generated locations use line zero. Independent consumer linking tests
 cover PC zero, the highest classic PC, full 32-bit variant IDs and malformed
 maps, and compare native text with debug information stripped before O3.
-The standalone compiler retains LLVM's default linker; JITLink supplies its
-allocated executable sections and relocated debug objects, with RTDyld load
-notifications supported separately. Fault attribution does not select a different
-native code model.
+JITLink supplies allocated executable sections and relocated debug objects
+where supported. For Mach-O Direct, the standalone compiler selects RTDyld
+to obtain both the original line table and the loaded section addresses.
+Each interval must fit entirely in a text section before relocation. The
+independent provider queries each object byte and records the runtime PC.
+Exact and other object formats retain the default linker.
 Exact/Direct preparation has separate artifact identities. Direct initialized
 complete normal-word views use ordered volatile word accesses with host
-protection. Real Linux x86-64 SIGSEGV/SIGBUS tests cover PM/DM reads/writes,
+protection. Linux x86-64 and macOS ARM64 signal tests cover PM/DM reads/writes,
 SIMD second-word faults, dead loads, overwritten stores, top-to-zero wrapping,
 native unit transitions, consumer-bound artifacts, mask restoration, chaining,
 nested owners and independent threads in both numerical modes. A claimed fault
 is terminal: diagnostics and completed-owner progress are defined, register
 backing is not a snapshot. Exact checked faults remain precise and resumable.
-Other views, peripheral fault emulation and macOS ARM64 escape qualification
-remain open; this is not complete memory or v9 profile execution coverage.
+Other views and peripheral fault emulation remain open. These checks cover
+a subset of memory behavior in the v9 execution profile.
 
 Contract v10 `Memory::complete` read/write views with optional mirrored tails
 are implemented for packed initialized normal-word layouts. Construction and
 installation validate geometry; the consumer declares backing and tail aliases.
-Linux x86-64 installed-image tests cover distinct read/write aliases in PM/DM,
+Linux x86-64 and macOS ARM64 tests cover distinct read/write aliases in PM/DM,
 store/load visibility, paired wrapping, rebinding and snapshot replay, Exact
 checked denials and actual Direct write-view faults in both numerical modes.
 Both memory modes use volatile word operations to preserve physical aliases.
-Other formats and macOS ARM64 remain unqualified.
+Other formats remain unqualified.
 Ordinary initialized views may keep native reads and route writes through the
 synchronous owner callback. Installed fixtures cover visibility of callback
 writes to subsequent native loads, the write issue clock, and a refused write

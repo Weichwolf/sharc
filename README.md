@@ -32,7 +32,10 @@ find src test -type f \( -name '*.c' -o -name '*.cpp' \) \
 Requirements: C++23, LLVM 19.1, CMake 3.25 and Ninja; Python 3 for tests.
 The tests work offline
 without local reference manuals. An installed CMake consumer is checked by CTest.
-Linux x86-64 is tested; macOS ARM64 is untested.
+Linux x86-64 has the broader regression results. On macOS ARM64 the
+installed-image checks include native linking, protection faults and complete
+memory views. To repeat the fault checks on either host, run
+`nice -n 10 ctest --test-dir build/release -j1 -R '^(faultmap|hostfault|views)$' --output-on-failure`.
 
 ## Numerical modes
 

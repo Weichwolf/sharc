@@ -110,7 +110,11 @@ void qualify() {
   std::array<Result, std::size_t{workers} * rounds> parallel;
   std::barrier gate(workers);
   std::array<std::exception_ptr, workers> failures;
-  std::vector<std::jthread> pool;
+  std::vector<std::thread> pool;
+  pool.reserve(workers);
+  const auto join = [&pool] {
+    for (auto &worker : pool) { worker.join(); }
+  };
   try {
     for (unsigned worker = 0; worker < workers; ++worker) {
       pool.emplace_back([&, worker] {
@@ -127,9 +131,10 @@ void qualify() {
     }
   } catch (...) {
     for (auto missing = pool.size(); missing < workers; ++missing) { gate.arrive_and_drop(); }
+    join();
     throw;
   }
-  pool.clear(); // Join before examining each worker's private result slot.
+  join();
   for (const auto &failure : failures) {
     if (failure) { std::rethrow_exception(failure); }
   }

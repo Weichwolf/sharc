@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -71,6 +72,26 @@ public:
 
 private:
   int fd_;
+};
+#elif defined(__APPLE__)
+class Backing {
+public:
+  explicit Backing(std::size_t size) : file_(std::tmpfile()) {
+    if (file_ == nullptr || ftruncate(descriptor(), static_cast<off_t>(size)) != 0) {
+      if (file_ != nullptr) { (void)std::fclose(file_); }
+      throw std::runtime_error("could not create word-space backing");
+    }
+  }
+
+  ~Backing() { (void)std::fclose(file_); }
+
+  Backing(const Backing &) = delete;
+  Backing &operator=(const Backing &) = delete;
+
+  [[nodiscard]] int descriptor() const { return fileno(file_); }
+
+private:
+  std::FILE *file_;
 };
 #endif
 

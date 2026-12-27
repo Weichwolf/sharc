@@ -180,6 +180,12 @@ void terminal_access(sharc::ExecutionMode mode, Case item) {
   const auto snapshot = core.save();
   const auto before = core.state();
   const auto result = core.run(item.prefix && !item.split ? 2 : 1);
+#if defined(__APPLE__)
+  // Darwin delivers SIGBUS for both protected mappings and a truncated backing.
+  constexpr bool expect_bus = true;
+#else
+  const bool expect_bus = item.bus;
+#endif
   const auto fault_word = address + (item.paired ? 1U : 0U);
   check(result.has_fault && result.execution == sharc::ExecutionState::faulted &&
             result.fault.reason == sharc::FaultReason::access_fault &&
@@ -192,7 +198,7 @@ void terminal_access(sharc::ExecutionMode mode, Case item) {
             result.fault.detail.contains("space " +
                                          std::to_string(static_cast<unsigned>(item.space))) &&
             result.progress == sharc::Progress{} && core.state().progress == before.progress &&
-            (sharc_test_last_was_bus() != 0) == item.bus,
+            (sharc_test_last_was_bus() != 0) == expect_bus,
         "terminal access lost native fault attribution or completed owner progress: " +
             result.fault.detail);
   check_mask();
