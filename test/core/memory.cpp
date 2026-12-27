@@ -662,6 +662,114 @@ struct Peripheral {
   }
 };
 
+// The low pair is an owner window. Other pairs map the same two physical
+// words in alternating order. Every cell has its own permission check.
+void mixed_banks(Program &program) {
+  auto &layout = program.code.code.variants.front().layout;
+  layout.ordinary_regions = true;
+  layout.regions.back().initialized = false;
+  constexpr unsigned cells = 16;
+  for (unsigned cell = 0; cell < cells; ++cell) {
+    auto region = fixture::normal_region(ram_address + 2 + cell, 1, ram_id);
+    region.byte_offset = ((cell ^ (cell >> 1)) & 1U) * sizeof(std::uint32_t);
+    region.writable = cell != cells - 1;
+    layout.regions.push_back(region);
+  }
+}
+
+void finite_addressing(sharc::ExecutionMode mode) {
+  constexpr std::uint64_t load_r1 = 0xa00100000000;
+  constexpr std::uint64_t modify = 0x160000000001;
+  constexpr std::uint64_t first = 0x4433221100;
+  constexpr std::uint64_t second = 0x8877665500;
+  const std::array words{load_r0, store_r0 | 2, modify, std::uint64_t{}, std::uint64_t{}, load_r1};
+  Program program(words);
+  mixed_banks(program);
+  const auto image = sharc::Core::compile(
+      program.code.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
+  constexpr std::uint32_t owner_value = 0x78563412;
+  constexpr auto denied_address = ram_address + 17;
+  Peripheral device{.words = {owner_value, 0}, .fault_on = 1};
+  auto memory = program.memory();
+  memory.io = device.binding();
+  sharc::Core core(memory, mode);
+  device.core = &core;
+  auto registers = initial();
+  registers.dag[0][0].index += 2;
+  registers.mode1 = simd_bit;
+  fixture::install(core, image, registers);
+  const auto start = core.save();
+  check(fixture::completed(core.run_until_before_io(1), 1, 1) &&
+            core.registers().pe[0].data[0][0] == first &&
+            core.registers().pe[1].data[0][0] == second && program.ram == initial_ram,
+        "SIMD load across two finite banks lost a lane or crossed the cycle deadline");
+  auto swapped = initial_ram;
+  std::ranges::rotate(swapped, swapped.begin() + 4);
+  check(fixture::completed(core.run_until_before_io(6), 5, 5) && program.ram == swapped &&
+            core.registers().dag[0][0].index == ram_address + 3 &&
+            core.registers().pe[0].data[0][1] == first &&
+            core.registers().pe[1].data[0][1] == first && device.calls == 0,
+        "A changing address missed an alias, crossed an I/O cut or duplicated an owner read");
+
+  // The second cell of the store is read-only. The first must stay untouched.
+  program.ram = initial_ram;
+  registers.dag[0][0].index = ram_address + 14;
+  fixture::install(core, image, registers);
+  auto denied = core.run(2);
+  check(denied.has_fault && denied.fault.reason == sharc::FaultReason::access_fault &&
+            denied.fault.address == registers.pc + 1 &&
+            denied.fault.detail.contains(std::to_string(denied_address)) &&
+            denied.progress == sharc::Progress{.instructions = 1, .base_cycles = 1} &&
+            program.ram == initial_ram && device.calls == 0,
+        "An invalid second cell committed a store or reported the wrong fault");
+
+  core.restore(start);
+  fixture::install(core, image, initial());
+  auto pending = core.save();
+  const auto cut = core.run_until_before_io(6);
+  check(cut.before_owner_io && cut.progress == sharc::Progress{} && device.calls == 0,
+        "A mixed owner window was read before admission");
+  auto refused = core.run(1);
+  check(refused.has_fault && refused.fault.reason == sharc::FaultReason::access_fault &&
+            refused.progress == sharc::Progress{} && device.calls == 1,
+        "A refused mixed read retired its instruction");
+  core.restore(pending);
+  constexpr sharc::IoInstruction issue{
+      .base_cycle = 0, .pc = fixture::code_address, .variant = fixture::Program::variant_id};
+  check(fixture::completed(core.run(1), 1, 1) && device.calls == 2 &&
+            device.instructions[0] == issue && device.instructions[1] == issue &&
+            core.registers().pe[0].data[0][0] == (std::uint64_t{owner_value} << word_shift),
+        "Mixed bank retry changed the issue, duplicated I/O or lost the owner value");
+}
+
+void masked_bank_store(sharc::ExecutionMode mode) {
+  // Only the implicit lane is selected. Its peer would access the owner window.
+  constexpr std::uint64_t eq_store = 0x52c082001612;
+  Program program(std::array{eq_store});
+  mixed_banks(program);
+  const auto image = sharc::Core::compile(
+      program.code.code, {.mode = mode, .callbacks = {}, .owner_io_boundaries = true});
+  auto memory = program.memory();
+  Peripheral device{};
+  memory.io = device.binding();
+  sharc::Core core(memory, mode);
+  device.core = &core;
+  auto registers = initial();
+  registers.mode1 = simd_bit;
+  registers.pe[1].astat = 1;
+  constexpr std::uint64_t payload = 0x12345678ab;
+  registers.pe[1].data[0][4] = payload;
+  registers.dag[0][1].index = ram_address + 1;
+  registers.dag[0][3].modifier = 2;
+  fixture::install(core, image, registers);
+  auto after = initial_ram;
+  fixture::put_word(after.data(), static_cast<std::uint32_t>(payload >> word_shift));
+  const auto result = core.run_until_before_io(1);
+  check(fixture::completed(result, 1, 1) && !result.before_owner_io && device.calls == 0 &&
+            program.ram == after && core.registers().dag[0][1].index == ram_address + 3,
+        "A masked explicit lane touched I/O or hid a native implicit store");
+}
+
 struct NativeReadStorage {
   std::span<std::byte> bytes;
   const sharc::Core *core{};
@@ -2145,6 +2253,8 @@ int main() {
     extended_io();
     runtime_io();
     for (const auto mode : fixture::numeric_modes) {
+      finite_addressing(mode);
+      masked_bank_store(mode);
       native_reads_with_owner_writes(mode);
       parallel_owner_boundary(mode);
       mixed_packet_journal(mode);

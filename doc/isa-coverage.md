@@ -1926,6 +1926,18 @@ Remaining system UREG transfers, DAG addressing variants and silicon
 confirmation of contended register writeback are tracked in #26. Remaining
 compound control forms and system-register effects are tracked in #27.
 
+## Partial grants with mixed memory
+
+The installed `memory` and `finite_banks` fixtures exercise alternating
+storage aliases, a masked owner cell, a refused read and its retry at the
+same issue, and both SIMD lanes of an indexed transfer. Parallel tests
+reverse the physical banks and share them between PM and DM. A simultaneous
+PM read observes the DM store. A fault on either bus leaves the complete
+packet unretired. The checks cover an unaligned first page, split pairs,
+an unreadable PM bank and the last cell in both numerical modes.
+The additional Strict copy workload checks every word in 16 banks and
+the final PC, index, data register, instruction count and base cycles.
+
 ## Finite SRAM grants for short fixed-point MAC loops
 
 The grouped short MAC path proves the sample and coefficient windows against

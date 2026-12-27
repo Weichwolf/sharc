@@ -184,6 +184,18 @@ virtual normal-word mappings with separate code storage. K5 marks its regions
 ordinary, enabling ordinary accesses in Exact. Direct preserves ordered
 volatile accesses. These all-RAM workloads require no fault handler.
 
+## Additional finite-bank check
+
+Build `sharc_finite_banks_test` and run it once without arguments for the
+boundary cases. Run it with `--measure` to time the Strict copy loop in
+Exact memory. The loop uses a changing index, 16 banks of 128 words and
+a separate owner window. Each turn retires 71 instructions in 74 base
+cycles. After one checked turn, each of nine timed samples executes 65,536
+turns. A sample excludes restore and all result checks. The report gives
+preparation seconds, native and bitcode bytes and wall nanoseconds per
+guest instruction. Compare revisions using the same authored test source
+and alternate the process order. This workload supplements K1–K6.
+
 ## Measurement scope
 
 Each numerical mode gets its own prepared identity, preparation time and native
