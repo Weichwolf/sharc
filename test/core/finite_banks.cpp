@@ -108,7 +108,67 @@ void paired_windows(sharc::ExecutionMode mode) {
   }
 }
 
-void finite_banks(bool measure) {
+using Ram = std::array<std::uint32_t, std::size_t{banks} * block>;
+
+struct Transfer {
+  Ram &words;
+  std::uint64_t scheduled;
+  bool delivered{};
+
+  static std::uint64_t commit(void *owner, std::uint64_t deadline, std::uint64_t settled) noexcept {
+    auto &self = *static_cast<Transfer *>(owner);
+    if (self.delivered || deadline != self.scheduled || settled != deadline) { return 0; }
+    self.delivered = true;
+    self.words[((banks - 1) * block) + 2] = pattern ^ block;
+    return 0;
+  }
+};
+
+// Single-step a complete turn and compare every prefix with both a direct
+// deadline and an owner stop in a larger grant. The last store must see
+// the local transfer only when it precedes the corresponding load.
+void check_prefixes(sharc::Core &core, Ram &words, std::size_t length) {
+  const auto initial = words;
+  const auto start = core.save();
+  constexpr auto local = sharc::OwnerIoPolicy::local_callbacks;
+  const auto finish = length + 3;
+  for (std::size_t cut = 1; cut < length; ++cut) {
+    check(fixture::completed(core.run(1), 1, 1), "Bank prefix did not single step");
+    const auto step = core.save();
+    const auto expected = core.state();
+    const auto ram = words;
+    core.restore(start);
+    words = initial;
+    const auto capped = core.run_until_before_io(cut, local);
+    check(fixture::completed(capped, cut, cut) && capped.last_instruction_start == cut - 1 &&
+              core.state() == expected && words == ram,
+          "Bounded run changed prefix or issue clock");
+
+    core.restore(start);
+    words = initial;
+    Transfer owner{.words = words, .scheduled = cut};
+    const auto stopped = core.run_until_before_io(
+        finish, local, {.context = &owner, .advance = Transfer::commit, .first = cut});
+    auto changed = ram;
+    changed[((banks - 1) * block) + 2] = pattern ^ block;
+    check(owner.delivered && fixture::completed(stopped, cut, cut) &&
+              stopped.last_instruction_start == cut - 1 && core.state() == expected &&
+              words == changed,
+          "Run crossed a local publication");
+    const auto resumed = core.run_until_before_io(finish, local);
+    constexpr auto source = ((banks - 1) * block) + 2;
+    constexpr auto last_load = (4 * banks) + 1;
+    check(fixture::completed(resumed, length - cut, finish - cut) &&
+              words[source + 1] == (cut <= last_load ? pattern ^ block : initial[source]),
+          "Resume missed or repeated the final load");
+    core.restore(step);
+    words = ram;
+  }
+  core.restore(start);
+  words = initial;
+}
+
+void finite_banks(sharc::ExecutionMode mode, bool measure) {
   const auto code = program();
   fixture::Program input(code);
   auto &layout = input.code.variants.front().layout;
@@ -119,7 +179,7 @@ void finite_banks(bool measure) {
     region.byte_offset = std::uint64_t{bank} * block * sizeof(std::uint32_t);
     layout.regions.push_back(region);
   }
-  std::array<std::uint32_t, std::size_t{banks} * block> initial{};
+  Ram initial{};
   for (unsigned i = 0; i < initial.size(); ++i) { initial[i] = pattern + i; }
   auto expected = initial;
   for (unsigned bank = 0; bank < banks; ++bank) {
@@ -128,7 +188,7 @@ void finite_banks(bool measure) {
       expected[from + 1] = initial[from];
     }
   }
-  const sharc::CompileOptions options{.mode = sharc::ExecutionMode::strict,
+  const sharc::CompileOptions options{.mode = mode,
                                       .callbacks = {},
                                       .mode1_context = 0,
                                       .owner_io_boundaries = true,
@@ -143,11 +203,12 @@ void finite_banks(bool measure) {
               << '\n';
   }
   auto words = initial;
-  sharc::Core core(input.memory(storage, std::as_writable_bytes(std::span(words))));
+  sharc::Core core(input.memory(storage, std::as_writable_bytes(std::span(words))), mode);
   sharc::Registers before;
   before.pc = fixture::code_address;
   before.dag[0][0].index = base;
   fixture::install(core, native, before);
+  if (!measure) { check_prefixes(core, words, code.size()); }
   const auto state = core.save();
   constexpr std::uint64_t measured_turns = 65'536;
   for (unsigned rep = 0; rep < (measure ? 10U : 1U); ++rep) {
@@ -176,9 +237,13 @@ int main(int argc, char **argv) {
   return fixture::run_test([&] {
     const bool measure = argc == 2 && std::string_view(argv[1]) == "--measure";
     check(argc == 1 || measure, "Usage: sharc_finite_banks_test [--measure]");
-    if (!measure) {
-      for (const auto mode : fixture::numeric_modes) { paired_windows(mode); }
+    if (measure) {
+      finite_banks(sharc::ExecutionMode::strict, true);
+      return;
     }
-    finite_banks(measure);
+    for (const auto mode : fixture::numeric_modes) {
+      paired_windows(mode);
+      finite_banks(mode, false);
+    }
   });
 }

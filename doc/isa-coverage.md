@@ -1937,8 +1937,18 @@ reverse the physical banks and share them between PM and DM. A simultaneous
 PM read observes the DM store. A fault on either bus leaves the complete
 packet unretired. The checks cover an unaligned first page, split pairs,
 an unreadable PM bank and the last cell in both numerical modes.
-The additional Strict copy workload checks every word in 16 banks and
-the final PC, index, data register, instruction count and base cycles.
+With local cycle fences enabled, short straight-line runs can bind ordinary
+word addresses together on the partial path. Preparation stops the run
+before a sequencer boundary or reuse of a modified index. Admission checks
+the instruction budget, a conservative cycle bound and all potential memory
+cells. Only addresses are bound. Loads and stores execute in guest order.
+A miss leaves the first instruction on the ordinary checked path.
+
+Both modes check every word in 16 banks, the final PC and index, the data
+register and elapsed clocks. Every prefix before the final jump is compared
+with single stepping and a local transfer followed by resume. Separate
+fixtures check a stalled first address, a late read-only or refused write,
+retry at the same issue clock and masked SIMD stores through paired aliases.
 
 ## Finite SRAM grants for short fixed-point MAC loops
 
