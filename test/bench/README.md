@@ -197,6 +197,17 @@ preparation seconds, native and bitcode bytes and wall nanoseconds per
 guest instruction. Compare revisions using the same authored test source
 and alternate the process order. This workload supplements K1–K6.
 
+## Counted VISA ring
+
+Run `sharc_visa_ring_test` for the prefix, SIMD, wrap and fault cases in
+both numerical modes. With `--measure` it reports Strict/Exact preparation,
+code and bitcode size, then nine warm samples after a checked warmup.
+Each sample issues a counted loop over aliased DM and PM and an indexed
+conditional copy. It retires 196,603 instructions with an owner deadline
+every 61 clocks. The timed interval includes the calls and their progress
+checks. Setup, RAM clearing and full output verification are outside it.
+Use the same test source for both revisions and alternate the process order.
+
 ## Measurement scope
 
 Each numerical mode gets its own prepared identity, preparation time and native

@@ -125,9 +125,15 @@ Forward full-width VISA Type 13a `DO UNTIL LCE` uses the existing `LCNTR`.
 The installed Classic and VISA fixtures check count capture, both loop stacks,
 the PC stack, exact retirement and saved-state replay in both numerical modes.
 Long full-width VISA counted loops can group turns when each moving index
-advances once per turn and all accesses stay within direct word banks. Tests
-cover shared DM/PM order, descending indices, circular wrap, partial budgets
-and the first callback boundary in both numerical modes.
+advances once per turn and all accesses stay within direct word banks.
+For a nonzero buffer length, both the initial index and the index after the
+last update must stay in the ring without 32-bit wrap. A predicated indexed
+transfer may sample ASTAT on each turn. Its addresses are checked before the
+grant even for inactive lanes. Conditional updates, FLAG and loop conditions
+retain ordinary issue. Tests in both numerical modes cover aliased DM/PM,
+ascending and descending steps, ring wrap, every deadline of a five-turn
+loop, changing predicates, opposite SIMD masks, the first callback and
+a suppressed or faulting write.
 A backward full-width VISA arithmetic DO establishes a deferred frame in parcel
 addresses. The installed EQ-complement fixtures check a nearby negative
 displacement, the most negative 24-bit displacement, a mixed-width successor,
