@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #if defined(__linux__)
 #include <array>
 #include <cerrno>
 #include <linux/perf_event.h>
-#include <stdexcept>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <system_error>
@@ -100,10 +101,51 @@ private:
   std::array<int, 2> fds_{-1, -1};
   Group baseline_;
 };
+#elif defined(__APPLE__) && defined(__aarch64__)
+// Optional Darwin per-thread counters. The call is outside the public SDK.
+// Keep the timing-only path available on systems without the symbol.
+extern "C" int thread_selfcounts(std::uint32_t, void *, std::size_t) __attribute__((weak_import));
+
+class Counters {
+public:
+  static bool available() { return thread_selfcounts != nullptr; }
+
+  void start() {
+    if (available()) { before_ = read(); }
+  }
+
+  [[nodiscard]] Counts stop() const {
+    if (!available()) { return {}; }
+    const auto end = read();
+    if (end.instructions <= before_.instructions || end.cycles <= before_.cycles) {
+      throw std::runtime_error("Darwin thread counters did not advance");
+    }
+    return {.instructions = end.instructions - before_.instructions,
+            .cycles = end.cycles - before_.cycles};
+  }
+
+private:
+  struct Snapshot {
+    std::uint64_t instructions{}, cycles{};
+  };
+
+  static Snapshot read() {
+    constexpr std::uint32_t instruction_cycle_pair = 1;
+    Snapshot snapshot;
+    if (thread_selfcounts(instruction_cycle_pair, &snapshot, sizeof(snapshot)) != 0) {
+      throw std::runtime_error("Darwin thread counter read failed");
+    }
+    return snapshot;
+  }
+
+  Snapshot before_;
+};
 #else
 class Counters {
 public:
   void start() {}
+
+  static Counts stop() { return {}; }
 };
 #endif
 } // namespace bench
