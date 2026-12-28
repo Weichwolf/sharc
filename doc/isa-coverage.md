@@ -52,6 +52,12 @@ as execution coverage. S2 expectation generation is documented separately below.
 
 ## Initial native execution (S3 incomplete)
 
+The Exact binding test alternates two variants with reversed physical bank
+order in both numerical modes. It checks independent cores, separately
+compiled images with the same variant ID, memory replacement, current
+callback fetches, truncated data storage, a modified second instruction
+and recovery after rejection. The instruction corpus is unchanged.
+
 Prepared VISA spans validate each live instruction parcel and keep executable
 short-word layouts distinct from data layouts. The ISA/VISA control fixture
 branches in both directions, pushes a short-word CALL return address, runs a

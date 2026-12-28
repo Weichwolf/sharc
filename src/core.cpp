@@ -1025,6 +1025,9 @@ struct Core::Impl {
                : 0U;
   }
 
+  void bind_memory(const std::shared_ptr<const NativeImage::Impl> &source,
+                   const CodeVariant &target);
+
   void revoke_binding() noexcept {
     installed.reset();
     selection.reset();
@@ -1087,6 +1090,18 @@ struct Core::Impl {
   std::uint64_t lirptl_mask_effect{};
   CacheControl cache;
   detail::CoreTimer timer;
+
+  // A binding is local to one Core and one Memory. Hold the executable
+  // weakly, so replacing an image can release its code immediately.
+  struct Binding {
+    std::weak_ptr<const NativeImage::Impl> source;
+    std::uint32_t variant{};
+    detail::RegisterPointers pointers;
+    std::vector<std::uint32_t> handoffs;
+    bool visa{};
+  };
+
+  std::vector<Binding> bindings;
   std::shared_ptr<const NativeImage::Impl> installed;
   std::vector<std::uint32_t> owner_handoffs;
 
@@ -1248,6 +1263,52 @@ NativeImage Core::compile(const CodeImage &image, const CompileOptions &options)
   return result;
 }
 
+void Core::Impl::bind_memory(const std::shared_ptr<const NativeImage::Impl> &source,
+                             const CodeVariant &target) {
+  const bool reusable = target.layout.ordinary_regions &&
+                        source->image->options.memory_mode == CompileOptions::MemoryMode::exact;
+  if (reusable) {
+    for (const auto &entry : bindings) {
+      if (entry.variant != target.id || entry.source.owner_before(source) ||
+          source.owner_before(entry.source)) {
+        continue;
+      }
+      // The mapping is fixed. Its contents, including every declared
+      // instruction, remain under the owner's control between installs.
+      detail::validate_code_storage(*source->image, target, memory);
+      pointers = entry.pointers;
+      owner_handoffs = entry.handoffs;
+      has_visa = entry.visa;
+      return;
+    }
+  }
+  const auto storage = detail::direct_memory(pointers, *source->image, target, memory);
+  pointers[detail::io_owner_slot] = memory.io.owner;
+  pointers[detail::io_read_slot] =
+      memory.io.read == nullptr ? nullptr : std::bit_cast<void *>(&read_io);
+  pointers[detail::io_write_slot] =
+      memory.io.write == nullptr ? nullptr : std::bit_cast<void *>(&write_io);
+  detail::validate_code_storage(*source->image, target, memory);
+  if (source->image->options.memory_mode == CompileOptions::MemoryMode::direct) {
+    views = detail::host_views(target.layout.regions, storage, memory.views());
+  }
+  owner_handoffs.clear();
+  for (const auto address : target.owner_boundaries) {
+    const auto in_span = [address](const CodeSpan &span) {
+      return address >= span.address && address - span.address < detail::code_extent(span);
+    };
+    if (std::ranges::none_of(target.spans, in_span)) { owner_handoffs.push_back(address); }
+  }
+  has_visa = std::ranges::any_of(target.spans, [](const CodeSpan &span) {
+    return span.instruction_set == InstructionSet::visa;
+  });
+  if (reusable) {
+    constexpr std::size_t capacity = 64;
+    if (bindings.size() == capacity) { bindings.clear(); }
+    bindings.push_back({source, target.id, pointers, owner_handoffs, has_visa});
+  }
+}
+
 PreparationReport Core::install(const NativeImage &image, std::uint32_t variant) {
   impl_->stopped_owner();
   if (!image.impl_) { unavailable("empty native image", impl_->state.registers.pc); }
@@ -1292,30 +1353,17 @@ PreparationReport Core::install(const NativeImage &image, std::uint32_t variant)
   {
     impl_->executing = true;
     const auto release = llvm::make_scope_exit([&] { impl_->executing = false; });
-    const auto storage =
-        detail::direct_memory(impl_->pointers, *image.impl_->image, variant, impl_->memory);
-    impl_->pointers[detail::io_owner_slot] = impl_->memory.io.owner;
-    impl_->pointers[detail::io_read_slot] =
-        impl_->memory.io.read == nullptr ? nullptr : std::bit_cast<void *>(&read_io);
-    impl_->pointers[detail::io_write_slot] =
-        impl_->memory.io.write == nullptr ? nullptr : std::bit_cast<void *>(&write_io);
-    detail::validate_code_storage(*image.impl_->image, variant, impl_->memory);
-    if (image.impl_->image->options.memory_mode == CompileOptions::MemoryMode::direct) {
-      impl_->views = detail::host_views(target->layout.regions, storage, impl_->memory.views());
+    if (target == variants.end()) {
+      detail::refuse(FaultReason::invalid_image,
+                     image.impl_->image->identity,
+                     variant,
+                     0,
+                     "unknown memory variant");
     }
+    impl_->bind_memory(image.impl_, *target);
   }
   impl_->installed = image.impl_;
   impl_->variant = variant;
-  impl_->owner_handoffs.clear();
-  for (const auto address : target->owner_boundaries) {
-    const auto in_span = [address](const CodeSpan &span) {
-      return address >= span.address && address - span.address < detail::code_extent(span);
-    };
-    if (std::ranges::none_of(target->spans, in_span)) { impl_->owner_handoffs.push_back(address); }
-  }
-  impl_->has_visa = std::ranges::any_of(target->spans, [](const CodeSpan &span) {
-    return span.instruction_set == InstructionSet::visa;
-  });
   impl_->native_call.bind(image.impl_->text_ranges, impl_->views);
   if (deferred_resume) {
     if (impl_->loops.at_deferred_arithmetic_start(impl_->state.registers)) {
@@ -1796,6 +1844,7 @@ void Core::resume_from_stop() {
 
 void Core::set_memory(Memory memory) {
   impl_->stopped_owner();
+  impl_->bindings.clear();
   impl_->memory = std::move(memory);
   impl_->revoke_binding();
 }

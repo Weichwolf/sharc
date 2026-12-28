@@ -327,12 +327,14 @@ struct CompiledSymbols {
                                                               const CompileOptions &options,
                                                               std::span<const std::byte> artifact);
 [[nodiscard]] CompiledSymbols compile_image(const PreparedImage &image);
-void validate_code_storage(const PreparedImage &image, std::uint32_t variant, const Memory &memory);
+void validate_code_storage(const PreparedImage &image,
+                           const CodeVariant &variant,
+                           const Memory &memory);
 void validate_memory_layout(const CodeVariant &variant, std::string_view identity);
 [[nodiscard]] std::string_view complete_views_error(const Memory::Views &views);
 [[nodiscard]] std::span<void *const> direct_memory(RegisterPointers &pointers,
                                                    const PreparedImage &image,
-                                                   std::uint32_t variant,
+                                                   const CodeVariant &variant,
                                                    const Memory &memory);
 [[nodiscard]] bool aliases_code(const CodeVariant &variant, std::size_t region);
 [[nodiscard]] bool code_storage_declared(const CodeVariant &variant);
