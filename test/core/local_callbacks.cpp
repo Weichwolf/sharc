@@ -325,7 +325,103 @@ void check_local_cycle_fences(sharc::ExecutionMode mode, sharc::InstructionSet i
         "Native fence bypassed the pending timer's existing instruction boundary");
 }
 
-void check_local_cycle_interrupt_boundary(sharc::ExecutionMode mode, sharc::InstructionSet isa) {
+struct SequencerFence {
+  static constexpr unsigned issues = 16, final_control = issues + 1;
+  std::array<std::uint32_t, 3> cells{};
+  unsigned calls{};
+  unsigned stop{};
+
+  static std::uint64_t serve(void *data, std::uint64_t deadline, std::uint64_t now) noexcept {
+    auto &owner = *static_cast<SequencerFence *>(data);
+    // The second delay slot retires with a one-clock refill.
+    const auto index = ++owner.calls;
+    const auto due = index + static_cast<unsigned>(index > 3);
+    const auto settled = index + static_cast<unsigned>(index >= 3);
+    if (deadline != due || now != settled || now >= final_control) { return 0; }
+    owner.cells[0] = settled;
+    return owner.calls == owner.stop ? 0 : now + 1;
+  }
+};
+
+void check_sequencer_grants(sharc::ExecutionMode mode, sharc::InstructionSet isa) {
+  constexpr std::uint32_t visa_entry = 0x120ac0;
+  constexpr unsigned storage = 7;
+  const bool visa = isa == sharc::InstructionSet::visa;
+  const auto entry = visa ? visa_entry : fixture::code_address;
+  const unsigned width = visa ? 3U : 1U;
+  constexpr std::uint64_t jump_delayed = 0x063e04000000;
+  constexpr std::uint64_t twice = 0x0c0002000000;
+  // JUMP (DB), two slots, a skipped load, then two turns of six words.
+  // Local publications must reach the slot and both loop loads at 1, 5 and 11.
+  const std::array words{jump_delayed | (entry + 4 * width),
+                         load,
+                         store,
+                         load,
+                         twice | (std::uint64_t{6} * width),
+                         load,
+                         store + 1,
+                         nop,
+                         nop,
+                         nop,
+                         nop,
+                         toggle,
+                         nop};
+  constexpr auto end = SequencerFence::final_control;
+  constexpr auto count = SequencerFence::issues;
+  constexpr std::array<std::uint32_t, 3> expected{16, 1, 11};
+  constexpr std::array unused{nop};
+  fixture::Program program(visa ? std::span<const std::uint64_t>(unused)
+                                : std::span<const std::uint64_t>(words));
+  auto &variant = program.code.variants.front();
+  if (visa) {
+    sharc::CodeSpan code;
+    for (const auto instruction : words) { fixture::append(code, instruction); }
+    fixture::add_visa_code(program, entry, code.parcels);
+    variant.entries = {entry};
+  }
+  variant.layout.regions.push_back(fixture::normal_region(ram, 3, storage));
+  const auto image = sharc::Core::compile(
+      program.code,
+      {.mode = mode, .callbacks = {}, .owner_io_boundaries = true, .local_cycle_fences = true});
+  SequencerFence owner;
+  sharc::Core core(program.memory(storage, std::as_writable_bytes(std::span(owner.cells))), mode);
+  core.reset(entry, isa);
+  static_cast<void>(core.install(image, variant.id));
+  const auto initial = core.save();
+  const auto run = [&](unsigned first) {
+    return core.run_until_before_io(
+        end + 1,
+        sharc::OwnerIoPolicy::local_callbacks,
+        {.context = &owner, .advance = SequencerFence::serve, .first = first});
+  };
+  for (unsigned cut = 1; cut < count; ++cut) {
+    owner = {.stop = cut};
+    core.restore(initial);
+    const auto clocks = cut + static_cast<unsigned>(cut >= 3);
+    const auto start = cut - 1 + static_cast<unsigned>(cut > 3);
+    const auto partial = run(1);
+    check(completed(partial, cut, clocks) && owner.calls == cut &&
+              partial.last_instruction_start == start,
+          "Local stop lost its pending jump, loop or final issue time");
+    const auto rest = run(clocks + 1);
+    check(completed(rest, count - cut, end - clocks) && owner.calls == count - 1 &&
+              owner.cells == expected && core.registers().pc == entry + 11 * width &&
+              core.registers().loop_counter_depth == 0 && core.registers().loop_address_depth == 0,
+          "Resumed local grant changed a delay slot, loop transfer or control boundary");
+  }
+  const auto final = core.state();
+  owner = {};
+  core.restore(initial);
+  const auto together = run(1);
+  check(completed(together, count, end) && owner.calls == count - 1 &&
+            together.last_instruction_start == end - 1 && core.state() == final &&
+            owner.cells == expected,
+        "Native continuation bypassed a sequencer fence");
+}
+
+void check_local_cycle_interrupt_boundary(sharc::ExecutionMode mode,
+                                          sharc::InstructionSet isa,
+                                          bool split) {
   constexpr auto alignment_monitor = 1U << 21;
   constexpr auto illegal_input = 1U << 2;
   constexpr auto odd_word = ram + 1;
@@ -333,7 +429,8 @@ void check_local_cycle_interrupt_boundary(sharc::ExecutionMode mode, sharc::Inst
   constexpr std::array words{odd_long_load, nop, nop, nop};
   constexpr unsigned storage = 5;
   constexpr unsigned finish = 4;
-  fixture::Program program(words);
+  const auto code = std::span(words);
+  fixture::Program program(code.first(split ? 1 : words.size()));
   auto &variant = program.code.variants.front();
   auto entry = fixture::code_address;
   auto width = 1U;
@@ -341,11 +438,21 @@ void check_local_cycle_interrupt_boundary(sharc::ExecutionMode mode, sharc::Inst
     constexpr std::uint32_t visa_entry = 0x120a80;
     sharc::CodeSpan body;
     for (const auto instruction : words) { fixture::append(body, instruction); }
-    fixture::add_visa_code(program, visa_entry, body.parcels);
+    const auto parcels = std::span(body.parcels);
+    if (split) {
+      fixture::add_visa_code(program, visa_entry, parcels.first(3));
+      fixture::add_visa_code(program, visa_entry + 3, parcels.subspan(3));
+    } else {
+      fixture::add_visa_code(program, visa_entry, parcels);
+    }
     entry = visa_entry;
     width = 3;
     variant.entries = {entry};
+  } else if (split) {
+    program.add_span(entry + 1, code.subspan(1));
   }
+  // An adjacent declared entry executes through the native transfer ABI.
+  if (split) { variant.entries.push_back(entry + width); }
   variant.layout.regions.push_back(fixture::normal_region(ram, 3, storage));
   const auto native = sharc::Core::compile(
       program.code,
@@ -369,7 +476,8 @@ void check_local_cycle_interrupt_boundary(sharc::ExecutionMode mode, sharc::Inst
       core.run_until_before_io(finish, sharc::OwnerIoPolicy::local_callbacks, fence);
   check(fixture::completed(stopped, 1, 1) && !called && core.registers().pc == entry + width &&
             core.registers().irptl == illegal_input,
-        "A native memory interrupt was hidden behind a local clock continuation");
+        split ? "A native transfer lost the memory interrupt before a local fence"
+              : "A native memory interrupt was hidden behind a local clock continuation");
 }
 
 void check_external_owner_handoff() {
@@ -601,7 +709,9 @@ int main(int argc, char **argv) try {
     for (const auto mode : fixture::numeric_modes) {
       for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
         check_local_cycle_fences(mode, isa);
-        check_local_cycle_interrupt_boundary(mode, isa);
+        check_local_cycle_interrupt_boundary(mode, isa, false);
+        check_local_cycle_interrupt_boundary(mode, isa, true);
+        check_sequencer_grants(mode, isa);
       }
     }
     return 0;
@@ -621,6 +731,8 @@ int main(int argc, char **argv) try {
     for (const auto isa : {sharc::InstructionSet::isa, sharc::InstructionSet::visa}) {
       check_local_callbacks(mode, isa);
       check_linear_ram_grant(mode, isa);
+      check_local_cycle_interrupt_boundary(mode, isa, true);
+      check_sequencer_grants(mode, isa);
     }
   }
 } catch (const std::exception &error) {

@@ -1975,6 +1975,15 @@ A stationary SIMD pair repeats a load across a publication in aligned
 and unaligned maps. It checks both lanes, including a split pair in
 reversed backing and a fault one word below the first region.
 
+A local data fence can retire in either delay slot and inside a counted
+hardware loop. A classic and full-width VISA test schedules a transfer
+after each issue, including deadline 3 settled at CCLK 4 by the delayed
+jump refill. It checks every intermediate stop and resumption, the slot
+and two loop reads, empty loop stacks, final issue clock and an unserved
+fence before a FLAGS write. A separate unaligned long load must inhibit
+a pending callback both within its unit and across a direct transfer to
+an adjacent entry. Both tests exercise Strict and FastFP32.
+
 With local cycle fences enabled, short straight-line runs can bind ordinary
 word addresses together on the partial path. Preparation stops the run
 before a sequencer boundary or reuse of a modified index. Admission checks

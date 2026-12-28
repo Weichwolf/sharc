@@ -204,9 +204,12 @@ packet issues with both the scheduled and settled CCLK. The callback can
 publish private data visible through existing bindings. It returns a next
 fence strictly after the settled clock and within the grant, or zero to return
 control. The callback cannot inspect live guest registers, re-enter the core
-or change installed code. A new internal interrupt latch or a control
-boundary prevents continuation. The owner handles an unserved fence after
-the return.
+or change installed code. Pending delay slots and hardware-loop state
+remain live across a data publication. A refill can settle after the
+scheduled deadline. The next deadline must be later than that settled
+clock. A new internal interrupt latch, timed control instruction or
+declared owner boundary prevents continuation. The owner handles an
+unserved fence after the return.
 
 A local-callback grant can report the final instruction's issue clock in
 base cycles relative to the grant's start. This is the clock before that
