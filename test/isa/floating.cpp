@@ -254,6 +254,76 @@ void floating_register_move() {
   }
 }
 
+void mixed_range() {
+  // Keep the first product and sum live across two more operations. Either
+  // lane may force the extended computation through a range boundary.
+  constexpr std::array<std::uint64_t, 5> words{
+      0x013e00130401, // F4 = F0 * F1
+      0x013e00081542, // F5 = F4 + F2
+      0x013e000ca630, // F6 = FLOAT R3
+      0x013e00082756, // F7 = F5 - F6
+      0x013e00130856  // F8 = F5 * F6
+  };
+  fixture::Program program(words);
+  const auto native =
+      sharc::Core::compile(program.code, {.callbacks = {}, .mode1_context = simd_mode});
+  sharc::Core core(program.memory());
+  (void)core.install(native, fixture::Program::variant_id);
+  constexpr std::uint64_t one = 0x3f80000000;
+  constexpr std::uint64_t half_more = 0x3fc0000000;
+  constexpr std::uint64_t minus_half_more = 0xbfc0000000;
+  constexpr std::uint64_t two = 0x4000000000;
+  constexpr std::uint64_t maximum = 0x7f7fffffff;
+  constexpr std::uint64_t infinity = 0x7f80000000;
+  constexpr std::uint64_t minus_infinity = 0xff80000000;
+  constexpr std::uint64_t nan = 0xffffffffff;
+  constexpr std::uint64_t unit = 0x1ff;
+  constexpr std::uint64_t difference = 0x3080000000;
+  constexpr std::uint64_t below_one = 0xbf7ffffffc;
+  constexpr std::uint32_t negative = 0x404;
+  constexpr std::uint32_t invalid = 0x620;
+  constexpr std::uint32_t sticky = 0x2a0;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    sharc::Registers initial;
+    initial.pc = fixture::code_address;
+    initial.mode1 = simd_mode;
+    initial.pe[lane].data[0] = {one + 1, half_more, minus_half_more, unit};
+    initial.pe[1 - lane].data[0] = {maximum, two, minus_infinity, unit};
+    auto expected = initial;
+    // (1+2^-31)*1.5 rounds up by half a unit to the even significand.
+    // Subtracting 1.5 leaves exactly 2^-30. FLOAT ignores the extension.
+    auto &finite = expected.pe[lane];
+    finite.data[0][4] = half_more + 2;
+    finite.data[0][5] = difference;
+    finite.data[0][6] = one;
+    finite.data[0][7] = below_one;
+    finite.data[0][8] = difference;
+    finite.astat = negative;
+    // A finite overflow precedes invalid addition and invalid multiplication.
+    auto &edge = expected.pe[1 - lane];
+    edge.data[0][4] = infinity;
+    edge.data[0][5] = nan;
+    edge.data[0][6] = one;
+    edge.data[0][7] = nan;
+    edge.data[0][8] = nan;
+    edge.astat = invalid;
+    edge.stky = sticky;
+    constexpr auto count = static_cast<std::uint32_t>(words.size());
+    fixture::boundary(expected, {.pc = initial.pc + count, .clock = count});
+    core.set_registers(initial);
+    std::fenv_t saved{};
+    fixture::check(std::feholdexcept(&saved) == 0 && std::fesetround(FE_DOWNWARD) == 0,
+                   "cannot isolate host rounding and flags");
+    const auto result = core.run(count);
+    const auto rounding = std::fegetround();
+    const auto flags = std::fetestexcept(FE_ALL_EXCEPT);
+    fixture::check(std::fesetenv(&saved) == 0 && rounding == FE_DOWNWARD && flags == 0,
+                   "extended arithmetic changed host floating environment");
+    fixture::check(fixture::completed(result, count, count) && core.registers() == expected,
+                   "mixed SIMD boundary changed feedback, rounding or flags");
+  }
+}
+
 void floating_packets() {
   fixture::Program program(std::array{std::uint64_t{0}});
   auto &variant = program.code.variants.front();
@@ -280,6 +350,7 @@ void floating_packets() {
 
 int main() {
   return fixture::run_test([] {
+    mixed_range();
     floating();
     floating_packets();
     floating_register_move();

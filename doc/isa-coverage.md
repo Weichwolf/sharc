@@ -1509,7 +1509,7 @@ computational inputs and results to binary32 with the guest rounding direction.
 Both identities use the raw register file and leave guest MODE1 visible.
 
 `test/isa/floating.cpp` runs independently authored instruction fields and
-14,288 paired expectations, split evenly between Strict and FastFP32,
+14,712 paired expectations, split evenly between Strict and FastFP32,
 through installed images. It checks full register state,
 arithmetic flags, comparison history, sticky flags, and progress for admitted
 blocks and partial bounds in SISD and SIMD, with alternate banks and separate
@@ -1519,6 +1519,17 @@ PASS across the mode-specific precision boundary, and a later compare preserves
 CACC through an overwrite of the ordinary ALU flags. The sequence runs with upward
 host rounding and checks the unchanged host rounding mode. The preparation
 suite round-trips the Strict artifact and checks cross-mode refusal.
+
+Strict extended round-to-nearest uses two integer lanes for significand
+products and aligned sums. Conversion of the exact unsigned sum (at most
+36 bits) to binary64 supplies the leading bit and exponent. Integer rounding
+keeps the guard, round and sticky information. A special operand or a result
+at risk of underflow or overflow in either lane takes both through the full
+range and flag computation. Signed integer to extended conversion is exact
+before scaling. A separate five-instruction SIMD test swaps finite halfway
+rounding and cancellation with overflow and invalid operations between lanes,
+checking the full state and the host floating environment under downward
+rounding. No fast-math permissions are required.
 
 The matrix verifies negative zero and NaN flags, RND32 and explicit RND
 classification and output widths, COMP history on unordered inputs, and the
