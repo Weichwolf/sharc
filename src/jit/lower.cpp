@@ -1951,6 +1951,7 @@ struct HardwareTurnPlan {
   bool cache_admitted{};
   bool linear_dag{};
   const MemoryRead *program_read{};
+  PacketBindings bound{};
 };
 
 // A packet issued on a partial grant can still use the normal-word plan.
@@ -3078,6 +3079,10 @@ private:
                                                        llvm::Value *address);
   void emit_instruction(std::size_t i, const std::optional<UnitGrant> &grant, bool dead_status);
   void emit_partial_instruction(std::size_t i);
+  void plan_bound_runs();
+  bool plain_packet(const Instruction &op);
+  void issue_bound_run(std::size_t first, Values values);
+  void issue_partial(Values &values, std::size_t i, const PacketBindings *bindings);
   [[nodiscard]] std::pair<llvm::BasicBlock *, llvm::Value *> emit_local_cycle_fence(
       const Values &values, llvm::Value *may_continue, llvm::BasicBlock &execute);
   [[nodiscard]] std::vector<bool> dead_alu_status() const;
@@ -3222,6 +3227,7 @@ private:
   bool has_short_loop_returns_{};
   bool has_enclosing_tail_returns_{};
   std::vector<BlockCost> costs_;
+  std::map<std::size_t, std::size_t> bound_runs_;
   std::map<std::size_t, std::size_t> loop_headers_;
   std::map<std::uint32_t, OuterCountedLoop> outer_counted_;
   std::map<std::size_t, BlockCost> loop_ends_;
@@ -5572,7 +5578,9 @@ void Lowering::data_transfer(Values &values,
   // Validate both buses, including any potential implicit lanes, before
   // allowing the first access. A miss, even for a masked lane, takes the
   // same checked path as an ordinary mixed packet, with no effects yet.
-  if (partial && normal_packet(op)) {
+  if (plan.bound[0] != nullptr) {
+    issue(values, plan.bound);
+  } else if (partial && normal_packet(op)) {
     auto *fallback =
         llvm::BasicBlock::Create(module_.getContext(), "cold.memory.resolve", function_);
     auto *joined = llvm::BasicBlock::Create(module_.getContext(), "memory.join", function_);
@@ -11971,6 +11979,87 @@ void Lowering::emit_instruction(std::size_t i,
   emit_partial_instruction(i);
 }
 
+bool Lowering::plain_packet(const Instruction &op) {
+  if (sequencer_boundary(op.address) || branch(op)) { return false; }
+  if (op.type == register_move_type) {
+    const auto move = register_move(op);
+    return move.source < 16 && move.destination < 16;
+  }
+  if (op.type == conditional_compute_type || op.type == nop_type) { return true; }
+  return memory_moves(op).count != 0 && normal_packet(op);
+}
+
+// Stay inside one straight-line block and leave its terminating instruction
+// on the ordinary completion path. An index modified in this prefix cannot
+// be used by another packet's address proof. No supported packet here
+// writes an index or modifier as data, changes MODE1 or requests an owner
+// event after the normal-word checks have succeeded.
+void Lowering::plan_bound_runs() {
+  if (!mixed_banks() || !local_cycle_fences_) { return; }
+  constexpr std::size_t minimum = 6;
+  constexpr std::size_t maximum = 12;
+  for (std::size_t i = 0; i < instructions_.size();) {
+    std::set<unsigned> modified;
+    std::size_t count{};
+    std::size_t transfers{};
+    const auto limit = std::min<std::size_t>(maximum, costs_[i].instructions - 1);
+    while (count < limit) {
+      const auto &op = instructions_[i + count];
+      if (!plain_packet(op)) { break; }
+      const auto moves = memory_moves(op);
+      if (std::ranges::any_of(moves,
+                              [&](const auto &move) { return modified.contains(move.index); })) {
+        break;
+      }
+      for (const auto &move : moves) {
+        if (move.addressing == MemoryAddressing::postmodified) { modified.insert(move.index); }
+      }
+      transfers += moves.count;
+      ++count;
+    }
+    if (count < minimum || transfers < 2) {
+      ++i;
+      continue;
+    }
+    bound_runs_[i] = count;
+    i += count;
+  }
+}
+
+void Lowering::issue_bound_run(std::size_t first, Values values) {
+  const auto count = bound_runs_.at(first);
+  auto *fallback = llvm::BasicBlock::Create(module_.getContext(), "cold.run.single", function_);
+  auto *proof = llvm::BasicBlock::Create(module_.getContext(), "run.proof", function_);
+  // One issue, up to two overlapping pipeline stalls and one possible
+  // uncached store cycle. Charge the actual cost at each retirement.
+  constexpr unsigned maximum_clocks = 4;
+  auto *budget = builder_.CreateAnd(
+      builder_.CreateICmpUGE(values[instruction_remaining_value], builder_.getInt64(count)),
+      builder_.CreateICmpUGE(values[cycle_remaining_value],
+                             builder_.getInt64(maximum_clocks * count)));
+  builder_.CreateCondBr(budget, proof, fallback);
+  builder_.SetInsertPoint(proof);
+  // Resolve pointers only. Loading the words here would break ordered
+  // transfers through aliased views. A single miss rejects the whole run.
+  std::vector<PacketBindings> bindings(count);
+  for (std::size_t offset = 0; offset < count; ++offset) {
+    std::size_t cell{};
+    for (const auto &move : memory_moves(instructions_[first + offset])) {
+      bindings[offset][cell++] = normal_binding(move, transfer_address(values, move), fallback);
+    }
+  }
+  const auto source = builder_.getCurrentDebugLocation();
+  for (std::size_t offset = 0; offset < count; ++offset) {
+    const auto &op = instructions_[first + offset];
+    builder_.SetCurrentDebugLocation(
+        llvm::DILocation::get(module_.getContext(), op.address + 1, 0, function_->getSubprogram()));
+    issue_partial(values, first + offset, &bindings[offset]);
+  }
+  jump(partial_[first + count], values);
+  builder_.SetCurrentDebugLocation(source);
+  builder_.SetInsertPoint(fallback);
+}
+
 void Lowering::emit_partial_instruction(std::size_t i) {
   const auto &op = instructions_[i];
   builder_.SetInsertPoint(partial_[i].block);
@@ -12007,13 +12096,23 @@ void Lowering::emit_partial_instruction(std::size_t i) {
     overrun->addIncoming(builder_.getInt64(0), resumed);
     values[cycle_overrun_value] = overrun;
   }
+  if (bound_runs_.contains(i)) { issue_bound_run(i, values); }
+  issue_partial(values, i, nullptr);
+}
+
+void Lowering::issue_partial(Values &values, std::size_t i, const PacketBindings *bindings) {
+  const auto &op = instructions_[i];
   guard_native_instruction(values, op, true);
   if (branch(op)) { delayed_slot(values, op, true, values[status_value]); }
   check_loop_end(values, op, true);
   auto *lanes = branch_lanes(values, op, true);
   const auto pipeline = begin_pipeline(values, op, lanes, true);
   auto *old_status = values[status_value];
-  instruction(values, op, true, pipeline.stall);
+  instruction(values,
+              op,
+              true,
+              pipeline.stall,
+              {.bound = bindings != nullptr ? *bindings : PacketBindings{}});
   if (!branch(op)) {
     retire_pipeline(values, pipeline);
     delayed_slot(values, op, true, old_status);
@@ -12023,8 +12122,8 @@ void Lowering::emit_partial_instruction(std::size_t i) {
     credit(values,
            builder_.getInt64(1),
            builder_.CreateAdd(builder_.getInt64(1), values[extra_cycles_value]),
-           true);
-    jump(partial_[i + 1], values);
+           bindings == nullptr);
+    if (bindings == nullptr) { jump(partial_[i + 1], values); }
   } else {
     complete(values, op, true, lanes, {.pipeline = pipeline, .old_status = old_status});
   }
@@ -12182,6 +12281,7 @@ void Lowering::emit() {
                             loop_return_at(op.address, reentry_calls_) != nullptr;
                    });
   costs_ = block_costs();
+  plan_bound_runs();
   plan_loops();
   builder_.SetInsertPoint(entry);
   const auto memory = plan_memory();
