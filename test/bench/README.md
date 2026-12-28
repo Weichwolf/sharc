@@ -2,8 +2,51 @@
 
 K1 through K6 have checked Linux x86-64 results in Strict and FastFP32 with
 Exact and Direct memory. On macOS ARM64 use Exact and omit `taskset` and
-`--direct` in the measurement commands. CPU affinity and hardware counts are
-unavailable there and appear as null. Protected-page peripheral I/O remains open.
+`--direct` in the measurement commands. CPU affinity is unavailable on macOS. On
+Apple Silicon a weak import of the non-SDK Darwin `thread_selfcounts` interface
+reports per-thread instruction and cycle deltas when available. The host record
+identifies this source. Its perf-specific enabled/running fields stay zero.
+Without the symbol the counts are null. Protected-page peripheral I/O remains open.
+
+## Floating feedback
+
+`sharc_feedback_bench` runs a separate two-lane floating-point workload through
+the installed image API. Each of the 1,310,720 loop turns increments two signed
+integer ramps, converts them with FLOAT, multiplies by 5/8, adds 3/8 of the
+previous result, subtracts the input contribution and stores both FIX results.
+Setup and the trailing NOP bring the total to 10,485,762 guest instructions.
+Both numeric modes run the same ten sites, initial registers and output range.
+Each image includes both RND32 settings. Its preparation and text are shared.
+
+The independent C++ reference uses Q12 magnitudes. Products have denominator
+eight and are rounded once, to nearest with ties to even. The smallest nonzero
+result exceeds 2^21, leaving at least two spare fractional bits. Strict FLOAT
+retains 32 significand bits. With RND32 set, the next arithmetic operation reads
+the high 24 and rounds its result to 24. FastFP32 rounds computational inputs
+and results to 24 in either setting. The first pair exercises both directions
+of halfway rounding around 2^24. Every case must match every output word, both
+guards, complete registers and progress before timing starts. Reset and
+comparison are outside the warm interval.
+
+```sh
+nice -n 10 cmake --build build --target sharc_feedback_bench
+nice -n 10 ctest --test-dir build -j1 -R '^bench_feedback(_direct)?$' --output-on-failure
+mkdir -p build/local
+nice -n 10 build/sharc_feedback_bench --measure > build/local/feedback.jsonl
+python3 test/bench/summarize.py build/local/feedback.jsonl
+```
+
+Apple A18 Pro, macOS arm64, Clang/LLVM 19.1.7, Release, Exact memory,
+three warm runs per row, medians. Guest/C++ compares against the separately
+compiled O3 integer reference. Timings include host scheduling and may vary.
+The Linux Direct variant remains unmeasured here.
+
+| Mode | RND32 | Host inst./guest | Cycles/guest | Warm ms | Guest/C++ | Prepare s | Text bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Strict | 0 | 88.16 | 40.37 | 160.25 | 5.47 | 0.528 | 26,768 |
+| Strict | 1 | 91.26 | 41.55 | 151.72 | 5.51 | 0.528 | 26,768 |
+| FastFP32 | 0 | 103.05 | 50.31 | 199.96 | 6.87 | 0.336 | 15,720 |
+| FastFP32 | 1 | 103.06 | 50.40 | 206.44 | 6.35 | 0.336 | 15,720 |
 
 ## Current Linux results
 

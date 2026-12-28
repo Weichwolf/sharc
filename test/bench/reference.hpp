@@ -40,4 +40,8 @@ Control control(std::uint32_t transitions, Control initial);
 std::uint32_t copy_checksum(std::span<const std::uint32_t> input,
                             std::span<std::uint32_t> output,
                             std::uint32_t passes);
+// Two signed ramps feed a pair of independently rounded recurrences.
+enum class Precision : std::uint8_t { extended, round32, fast };
+using Feedback = std::array<std::array<std::uint64_t, 10>, 2>;
+Feedback feedback(std::span<std::uint32_t> interleaved, Precision precision);
 } // namespace bench

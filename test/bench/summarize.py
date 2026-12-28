@@ -11,7 +11,9 @@ def summary(records):
     if not records:
         raise ValueError("no benchmark records")
     result = []
-    hardware_counters = records[0]["platform"] == "Linux"
+    perf_group = records[0]["platform"] == "Linux"
+    thread_counts = (records[0]["platform"] == "Darwin" and
+                     records[0].get("counter_source") == "thread_selfcounts")
     for record in records[1:]:
         guest = record["guest_instructions"]
         runs = record["runs"]
@@ -24,9 +26,10 @@ def summary(records):
         for run in runs:
             if run["nanoseconds"] <= 0 or run["reference_nanoseconds"] <= 0:
                 raise ValueError("invalid elapsed time")
-            if hardware_counters:
-                if (run["enabled"] <= 0 or run["enabled"] != run["running"] or
-                        not run["host_instructions"] or not run["host_cycles"]):
+            if perf_group or thread_counts:
+                if (not run["host_instructions"] or not run["host_cycles"] or
+                        (perf_group and (run["enabled"] <= 0 or run["enabled"] != run["running"])) or
+                        (thread_counts and (run["enabled"] or run["running"]))):
                     raise ValueError("missing, scaled or invalid hardware counts")
                 metrics["host_instructions_per_guest"].append(run["host_instructions"] / guest)
                 metrics["host_cycles_per_guest"].append(run["host_cycles"] / guest)

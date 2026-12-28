@@ -107,6 +107,9 @@ inline Options start(int argc, char **argv) {
   std::cout << R"({"platform":"Linux","cpu":)" << pin_cpu();
 #else
   std::cout << R"({"platform":"Darwin","cpu":null)";
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (Counters::available()) { std::cout << R"(,"counter_source":"thread_selfcounts")"; }
+#endif
 #endif
   std::cout << ",\"compiler\":" << std::quoted(__clang_version__)
             << ",\"compiler_identity\":" << std::quoted(sharc::Core::compiler_identity()) << "}\n";
@@ -181,17 +184,13 @@ void sample_execution(Kernel kernel,
     const auto start = Clock::now();
     const auto result = execute();
     const auto end = Clock::now();
-#if defined(__linux__)
     const auto counts = counters ? counters->stop() : Counts{};
-#else
-    const Counts counts{};
-#endif
     check(result);
     if (repeat != 0) { std::cout << ','; }
     std::cout << "{\"nanoseconds\":" << nanoseconds(start, end)
               << ",\"reference_nanoseconds\":" << native_time << ",\"host_instructions\":"
-              << counter_value(counts.running != 0, counts.instructions)
-              << ",\"host_cycles\":" << counter_value(counts.running != 0, counts.cycles)
+              << counter_value(counts.instructions != 0, counts.instructions)
+              << ",\"host_cycles\":" << counter_value(counts.instructions != 0, counts.cycles)
               << ",\"enabled\":" << counts.enabled << ",\"running\":" << counts.running;
     if (!schedule.empty()) {
       const auto &owner = result.owner;
