@@ -1893,6 +1893,7 @@ struct ShifterResult {
 
 struct MemoryPlan {
   std::array<llvm::Value *, 2> pointers{};
+  llvm::Value *stable_binding{};
   std::uint64_t stride{};
   llvm::Value *first{};
 };
@@ -1957,10 +1958,14 @@ struct HardwareTurnPlan {
 // A packet issued on a partial grant can still use the normal-word plan.
 // Resolve its changing addresses immediately before issue.
 struct WordPages {
+  static constexpr unsigned tag_count = 64;
+  static constexpr unsigned slot_shift = 48;
+  static constexpr std::uint64_t length_mask = std::numeric_limits<std::uint16_t>::max();
   std::uint32_t first{};
   std::uint64_t count{};
   unsigned shift{};
   bool complete{};
+  bool tagged{};
   llvm::GlobalVariable *table{};
 };
 
@@ -2538,7 +2543,12 @@ private:
     return *map;
   }
 
-  llvm::Value *normal_binding(const MemoryMove &move, llvm::Value *guest, llvm::BasicBlock *slow);
+  std::pair<llvm::Value *, llvm::Value *>
+  tagged_pointer(const WordPages &map, llvm::Value *guest, bool pair);
+  llvm::Value *normal_binding(const Instruction &op,
+                              const MemoryMove &move,
+                              llvm::Value *guest,
+                              llvm::BasicBlock *slow);
 
   bool mixed_banks() const {
     // Small layouts still fold well inline, especially with a constant address.
@@ -5353,44 +5363,75 @@ llvm::Function *Lowering::memory_lookup(const MemoryMove &move, bool expected, b
   return lookup;
 }
 
-// A table entry contains the index of a binding and the guest origin of its
-// layout. Leave pages crossing a bank, permission or view change to the walk.
+struct WordBank {
+  std::uint32_t first;
+  std::uint64_t count;
+  std::uint64_t slot;
+};
+
+// Each bucket suggests a bank. Only a successful range check for the
+// entire access licenses a load or store. Prefer the longer bank on a
+// collision, keeping the checked resolver for every miss.
+void tag_word_banks(const std::vector<WordBank> &banks,
+                    std::uint64_t span,
+                    unsigned &shift,
+                    std::vector<std::uint64_t> &slots) {
+  constexpr auto count = WordPages::tag_count;
+  shift = std::max(1U, static_cast<unsigned>(std::bit_width((span - 1) / (count - 1))));
+  slots.assign(count, 0);
+  for (const auto &bank : banks) {
+    const auto last = (bank.first + bank.count - 1) >> shift;
+    for (std::uint64_t j = bank.first >> shift; j <= last; ++j) {
+      auto &entry = slots[j % count];
+      if (((entry >> 32) & WordPages::length_mask) < bank.count) {
+        entry = (bank.slot << WordPages::slot_shift) | (bank.count << 32) | bank.first;
+      }
+    }
+  }
+}
+
 WordPages Lowering::word_pages(const MemoryMove &move) {
   const auto &regions = variant_.layout.regions;
-  const auto usable = [&](std::size_t i) {
-    const auto &layout = regions[i];
-    return layout.space == move.space && layout.count != 0 &&
-           layout.view == MemoryView::normal_word && layout.byte_stride == sizeof(std::uint32_t) &&
-           native_backing(layout, move.write) &&
-           (move.write ? layout.writable && !aliases_code(variant_, i) : layout.readable);
-  };
   constexpr auto space_size = std::uint64_t{1} << 32;
+  if (register_pointer_count + 2 * regions.size() >= space_size) { return {}; }
   std::uint64_t first = space_size;
   std::uint64_t end{};
+  std::vector<WordBank> banks;
   for (std::size_t i = 0; i < regions.size(); ++i) {
-    if (!usable(i)) { continue; }
-    first = std::min(first, std::uint64_t{regions[i].first});
-    end = std::max(end, regions[i].first + regions[i].count);
+    const auto &layout = regions[i];
+    if (layout.space != move.space || layout.count == 0 || layout.view != MemoryView::normal_word ||
+        layout.byte_stride != sizeof(std::uint32_t) || !native_backing(layout, move.write) ||
+        (move.write ? (!layout.writable || aliases_code(variant_, i)) : !layout.readable)) {
+      continue;
+    }
+    first = std::min(first, std::uint64_t{layout.first});
+    end = std::max(end, layout.first + layout.count);
+    banks.push_back({.first = layout.first,
+                     .count = layout.count,
+                     .slot = register_pointer_count + i + (move.write ? regions.size() : 0)});
   }
-  if (end <= first || register_pointer_count + 2 * regions.size() >= space_size) { return {}; }
+  if (banks.empty()) { return {}; }
+  // Dense maps need just a slot and origin per whole page. Reserve
+  // one more slot for a possibly unaligned first page.
   constexpr unsigned page_limit = 256;
-  // Reserve a slot for the possible unaligned first page.
-  const auto shift = static_cast<unsigned>(std::bit_width((end - first - 1) / (page_limit - 1)));
+  auto shift = static_cast<unsigned>(std::bit_width((end - first - 1) / (page_limit - 1)));
   const auto width = std::uint64_t{1} << shift;
   first &= ~(width - 1);
   std::vector<std::uint64_t> slots((end - first + width - 1) >> shift);
-  for (std::size_t i = 0; i < regions.size(); ++i) {
-    if (!usable(i)) { continue; }
-    const auto &layout = regions[i];
-    const auto slot = register_pointer_count + i + (move.write ? regions.size() : 0);
-    const auto start = (layout.first - first + width - 1) >> shift;
-    for (auto j = start; j < slots.size() &&
-                         std::min(first + ((j + 1) * width), end) <= layout.first + layout.count;
+  for (const auto &bank : banks) {
+    const auto start = (bank.first - first + width - 1) >> shift;
+    for (auto j = start;
+         j < slots.size() && std::min(first + ((j + 1) * width), end) <= bank.first + bank.count;
          ++j) {
-      slots[j] = (std::uint64_t{slot} * space_size) + layout.first;
+      slots[j] = bank.slot * space_size + bank.first;
     }
   }
-  if (std::ranges::none_of(slots, [](auto v) { return v != 0; })) { return {}; }
+  const bool complete = std::ranges::find(slots, 0) == slots.end();
+  const bool tagged = !complete && std::ranges::all_of(banks, [](const WordBank &bank) {
+    return bank.slot <= WordPages::length_mask && bank.count <= WordPages::length_mask;
+  });
+  if (tagged) { tag_word_banks(banks, end - first, shift, slots); }
+  if (std::ranges::none_of(slots, [](auto entry) { return entry != 0; })) { return {}; }
   auto *data =
       llvm::ConstantDataArray::get(module_.getContext(), llvm::ArrayRef<std::uint64_t>(slots));
   auto *table = new llvm::GlobalVariable(
@@ -5399,12 +5440,34 @@ WordPages Lowering::word_pages(const MemoryMove &move) {
   return {.first = static_cast<std::uint32_t>(first),
           .count = end - first,
           .shift = shift,
-          .complete = std::ranges::find(slots, 0) == slots.end(),
+          .complete = complete,
+          .tagged = tagged,
           .table = table};
 }
 
-llvm::Value *
-Lowering::normal_binding(const MemoryMove &move, llvm::Value *guest, llvm::BasicBlock *slow) {
+std::pair<llvm::Value *, llvm::Value *>
+Lowering::tagged_pointer(const WordPages &map, llvm::Value *guest, bool pair) {
+  auto *index = builder_.CreateAnd(builder_.CreateLShr(guest, map.shift),
+                                   builder_.getInt32(WordPages::tag_count - 1));
+  auto *where =
+      builder_.CreateGEP(map.table->getValueType(), map.table, {builder_.getInt64(0), index});
+  auto *entry = builder_.CreateLoad(builder_.getInt64Ty(), where);
+  auto *start = builder_.CreateTrunc(entry, builder_.getInt32Ty());
+  auto *delta = builder_.CreateZExt(builder_.CreateSub(guest, start), builder_.getInt64Ty());
+  // Extend before adding the second lane so an address one word
+  // before a region cannot wrap the test to zero.
+  auto *last = pair ? builder_.CreateAdd(delta, builder_.getInt64(1)) : delta;
+  auto *length =
+      builder_.CreateAnd(builder_.CreateLShr(entry, 32), builder_.getInt64(WordPages::length_mask));
+  auto *base = pointer(builder_.CreateLShr(entry, WordPages::slot_shift));
+  return {builder_.CreateGEP(builder_.getInt32Ty(), base, delta),
+          builder_.CreateICmpULT(last, length)};
+}
+
+llvm::Value *Lowering::normal_binding(const Instruction &op,
+                                      const MemoryMove &move,
+                                      llvm::Value *guest,
+                                      llvm::BasicBlock *slow) {
   const auto &map = page_map(move);
   const auto guard = [&](llvm::Value *condition) {
     auto *next = llvm::BasicBlock::Create(module_.getContext(), "word.backing", function_);
@@ -5415,6 +5478,17 @@ Lowering::normal_binding(const MemoryMove &move, llvm::Value *guest, llvm::Basic
         llvm::MDBuilder(module_.getContext()).createBranchWeights(common_weight, 1));
     builder_.SetInsertPoint(next);
   };
+  const auto &plan = memory_plan_.at({op.address, move.space});
+  if (plan.stable_binding != nullptr) {
+    guard(plan.stable_binding);
+    return plan.pointers[0];
+  }
+  if (map.tagged) {
+    const auto [host, valid] =
+        tagged_pointer(map, guest, simd_memory_pair(move, context_) || move.force_long);
+    guard(valid);
+    return host;
+  }
   auto *offset = builder_.CreateSub(guest, builder_.getInt32(map.first));
   auto *index = builder_.CreateZExt(offset, builder_.getInt64Ty());
   const bool pair = simd_memory_pair(move, context_) || move.force_long;
@@ -5564,7 +5638,10 @@ void Lowering::walk_regions(const MemoryMove &move,
 bool Lowering::normal_packet(const Instruction &op) {
   if (!mixed_banks()) { return false; }
   return std::ranges::all_of(memory_moves(op), [this](const MemoryMove &move) {
-    if (move.reg >= 16 || move.addressing == MemoryAddressing::absolute) { return false; }
+    if ((!data_register(move.reg) && !dag_register(move.reg)) ||
+        move.addressing == MemoryAddressing::absolute) {
+      return false;
+    }
     const auto &map = page_map(move);
     return map.table != nullptr &&
            (map.shift != 0 || !(move.force_long || simd_memory_pair(move, context_)));
@@ -5604,7 +5681,7 @@ void Lowering::data_transfer(Values &values,
     PacketBindings bindings{};
     std::size_t binding{};
     for (const auto &move : memory_moves(op)) {
-      bindings[binding++] = normal_binding(move, transfer_address(values, move), fallback);
+      bindings[binding++] = normal_binding(op, move, transfer_address(values, move), fallback);
     }
     auto fast = values;
     issue(fast, bindings);
@@ -5843,7 +5920,9 @@ MemoryOperands Lowering::memory_operands(const Values &values,
                                ? builder_.CreateOr(operands.selected[0], operands.selected[1])
                                : operands.selected[0];
   const bool simd_pair = simd_memory_pair(move, context_);
-  if (!partial || direct != nullptr) {
+  if (!partial || direct != nullptr ||
+      (move.addressing == MemoryAddressing::absolute &&
+       memory_plan_.at({op.address, move.space}).stable_binding == builder_.getTrue())) {
     planned_memory_operands(op, move, simd_pair, operands, direct);
     return operands;
   }
@@ -5882,8 +5961,10 @@ void Lowering::planned_memory_operands(const Instruction &op,
                                        MemoryOperands &operands,
                                        llvm::Value *direct) {
   const auto pointer_at = [&](llvm::Value *address, unsigned offset) {
-    if (!direct) {
-      return planned_pointer(memory_plan_.at({op.address, move.space}), address, offset);
+    const auto &plan = memory_plan_.at({op.address, move.space});
+    // A stable pair can straddle two independently backed regions.
+    if (direct == nullptr || plan.stable_binding != nullptr) {
+      return planned_pointer(plan, address, offset);
     }
     return offset == 0
                ? direct
@@ -11855,6 +11936,16 @@ llvm::Value *Lowering::plan_memory(const Instruction &op, const MemoryMove &move
   auto &plan = memory_plan_[{op.address, move.space}];
   auto *delta = move.modifier ? dag_[16 + *move.modifier] : builder_.getInt32(move.address_operand);
   auto *base = effective_address(move, dag_[move.index], delta);
+  const bool reusable = mixed_banks() && (data_register(move.reg) || dag_register(move.reg));
+  if (reusable && move.addressing != MemoryAddressing::absolute &&
+      supported_memory_view(move, MemoryView::normal_word) && page_map(move).tagged) {
+    const auto [host, valid] = tagged_pointer(page_map(move), base, paired);
+    plan.pointers[0] = host;
+    plan.pointers[1] =
+        paired ? builder_.CreateGEP(builder_.getInt32Ty(), host, builder_.getInt64(1)) : host;
+    plan.stable_binding = valid;
+    return valid;
+  }
   llvm::Value *admitted = builder_.getTrue();
   for (unsigned transfer = 0; transfer < transfers; ++transfer) {
     auto *address = builder_.CreateAdd(base, builder_.getInt32(transfer));
@@ -11863,6 +11954,10 @@ llvm::Value *Lowering::plan_memory(const Instruction &op, const MemoryMove &move
     admitted = builder_.CreateAnd(admitted, valid);
   }
   if (transfers == 1) { plan.pointers[1] = plan.pointers[0]; }
+  // These pointers only depend on invariant address operands. Reuse the
+  // proof for issue on the exact path too. A local publication can change
+  // the contents, so never hoist the memory operation itself.
+  if (reusable) { plan.stable_binding = admitted; }
   return admitted;
 }
 
@@ -12049,7 +12144,9 @@ bool Lowering::plain_packet(const Instruction &op) {
     return move.source < 16 && move.destination < 16;
   }
   if (op.type == conditional_compute_type || op.type == nop_type) { return true; }
-  return memory_moves(op).count != 0 && normal_packet(op);
+  // A load to a DAG register can change the proof for a later packet.
+  const auto moves = memory_moves(op);
+  return moves.count != 0 && normal_packet(op) && std::ranges::none_of(moves, dag_memory_read);
 }
 
 // Stay inside one straight-line block and leave its terminating instruction
@@ -12108,7 +12205,8 @@ void Lowering::issue_bound_run(std::size_t first, Values values) {
   for (std::size_t offset = 0; offset < count; ++offset) {
     std::size_t cell{};
     for (const auto &move : memory_moves(instructions_[first + offset])) {
-      bindings[offset][cell++] = normal_binding(move, transfer_address(values, move), fallback);
+      bindings[offset][cell++] = normal_binding(
+          instructions_[first + offset], move, transfer_address(values, move), fallback);
     }
   }
   const auto source = builder_.getCurrentDebugLocation();

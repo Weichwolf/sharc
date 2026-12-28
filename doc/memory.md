@@ -54,21 +54,33 @@ With ordinary regions and Exact memory, a partial grant can still resolve
 the whole packet before its first effect. For layouts of at least ten
 regions the lowerer shares the indirect region walk within a unit. It
 returns a binding, view and failure reason. The caller retains the current
-PC, clock, fault context and callback order. PX and constant addresses keep
-their inline checks.
+PC, clock, fault context and callback order. Absolute normal words with
+unconditional admission reuse the prepared binding in the exact tail.
+An indexed transfer with an invariant address can reuse the grant's
+binding check. The proof never retains a loaded value across an issue
+or an owner publication. PX keeps its inline checks.
 
-For indexed data-register transfers a bounded table per bus and direction
-covers up to 256 pages. An entry contains the index of an installation
-slot and the region's guest origin. Only contiguous 32-bit words with
-the requested permission qualify. Stores through the owner and stores
-that may alias prepared instructions always take the checked path.
+Indexed transfers to and from data and DAG registers use one table per
+bus and direction. Only contiguous 32-bit words with the requested
+permission qualify. Owner stores and writes that may alias prepared
+instructions take the checked path. Dense maps use up to 256 pages
+containing the installation slot and guest origin. Here both cells of
+an implicit pair must fit one page.
 
-Every potentially selected cell must fit the same page as its explicit
-operand. Both buses must qualify before a parallel packet can use the
-bindings. Otherwise the original resolver sees the whole packet, including
-the lane masks. This also covers holes, unaligned bank edges, split pairs
-and permission changes. Both routes use the same transfer, compute, DAG
-and writeback code. No operand value or host pointer enters the table.
+For a sparse map with 16-bit lengths and slot numbers, 64 buckets can
+instead name candidate banks. Each bucket holds a 32-bit origin, a
+16-bit length and a 16-bit slot. An empty bucket has length zero. The
+unsigned offset of the last potential lane must be below the bank length.
+The offset is widened before adding a lane. This also rejects a pair
+starting one word below the bank. Collisions affect the hit rate only.
+A previously proved pair can use two separately bound words.
+
+Both buses must qualify before the first effect of a parallel packet.
+On a miss the original resolver sees the whole packet, including the lane
+masks. Both routes use the same transfer, compute, DAG and writeback code.
+A load to a DAG register ends any earlier straight-line group to prevent
+reusing an index or modifier that the load may change. No operand value
+or host pointer enters the table.
 
 ## Address and lane behavior
 

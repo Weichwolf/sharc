@@ -1956,6 +1956,14 @@ reverse the physical banks and share them between PM and DM. A simultaneous
 PM read observes the DM store. A fault on either bus leaves the complete
 packet unretired. The checks cover an unaligned first page, split pairs,
 an unreadable PM bank and the last cell in both numerical modes.
+The sparse fixture transfers absolute words and moves an indexed word
+through I8. It changes I0, stops for a timed publication before reading
+the last unaligned bank, then stops before a callback adjacent to that
+bank. A single resumed instruction must read the device exactly once.
+A stationary SIMD pair repeats a load across a publication in aligned
+and unaligned maps. It checks both lanes, including a split pair in
+reversed backing and a fault one word below the first region.
+
 With local cycle fences enabled, short straight-line runs can bind ordinary
 word addresses together on the partial path. Preparation stops the run
 before a sequencer boundary or reuse of a modified index. Admission checks

@@ -113,6 +113,7 @@ using Ram = std::array<std::uint32_t, std::size_t{banks} * block>;
 struct Transfer {
   Ram &words;
   std::uint64_t scheduled;
+  std::uint64_t through{};
   bool delivered{};
 
   static std::uint64_t commit(void *owner, std::uint64_t deadline, std::uint64_t settled) noexcept {
@@ -120,9 +121,152 @@ struct Transfer {
     if (self.delivered || deadline != self.scheduled || settled != deadline) { return 0; }
     self.delivered = true;
     self.words[((banks - 1) * block) + 2] = pattern ^ block;
-    return 0;
+    return self.through;
   }
 };
+
+// The base never changes. Its two scalar bindings may be discontiguous.
+// A publication between the loads changes memory without rebinding it.
+void stationary_pairs(sharc::ExecutionMode mode, unsigned misalignment) {
+  constexpr auto simd = 1U << 21;
+  constexpr auto size = banks * block;
+  const auto first = base + misalignment;
+  const auto physical = [](unsigned index) {
+    return ((banks - 1 - (index / block)) * block) + (index % block);
+  };
+  fixture::Program input(std::array{load, load});
+  auto &layout = input.code.variants.front().layout;
+  layout.ordinary_regions = true;
+  for (unsigned bank = 0; bank < banks; ++bank) {
+    auto region = fixture::normal_region(first + (bank * block), block, storage);
+    region.byte_offset = std::uint64_t{physical(bank * block)} * sizeof(std::uint32_t);
+    layout.regions.push_back(region);
+  }
+  const auto native = sharc::Core::compile(input.code,
+                                           {.mode = mode,
+                                            .callbacks = {},
+                                            .mode1_context = simd,
+                                            .owner_io_boundaries = true,
+                                            .local_cycle_fences = true});
+  for (auto address : {first - 1, first + 1, first + 2, first + block - 1, first + size - 1}) {
+    Ram words{};
+    for (unsigned i = 0; i < size; ++i) { words[i] = pattern + i; }
+    sharc::Core core(input.memory(storage, std::as_writable_bytes(std::span(words))), mode);
+    sharc::Registers before;
+    before.pc = fixture::code_address;
+    before.mode1 = simd;
+    before.dag[0][0].index = address;
+    fixture::install(core, native, before);
+    Transfer owner{.words = words, .scheduled = 1, .through = 2};
+    const auto result =
+        core.run_until_before_io(2,
+                                 sharc::OwnerIoPolicy::local_callbacks,
+                                 {.context = &owner, .advance = Transfer::commit, .first = 1});
+    if (address < first || address == first + size - 1) {
+      check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
+                result.progress == sharc::Progress{} && result.fault.address == before.pc &&
+                core.registers() == before && !owner.delivered,
+            "Stationary pair crossed an unmapped edge");
+      continue;
+    }
+    check(owner.delivered && fixture::completed(result, 2, 2),
+          "Stationary pair missed the owner clock");
+    for (unsigned lane = 0; lane < 2; ++lane) {
+      const auto index = physical(address - first + lane);
+      before.pe[lane].data[0][0] = std::uint64_t{words[index]} << 8;
+    }
+    fixture::boundary(before, {.pc = before.pc + 2, .clock = 2});
+    check(core.registers() == before,
+          "Stationary pair retained an old word or assumed contiguous backing");
+  }
+}
+
+// An absolute transfer and a DAG transfer share live backing. I0 changes
+// before reaching the next sparse bank. Its first missing offset belongs to
+// an owner device in the same page as the last admitted word.
+void sparse_words(sharc::ExecutionMode mode) {
+  constexpr std::uint32_t first = base + 3;
+  constexpr std::uint32_t stride = 8192;
+  constexpr auto start = fixture::code_address;
+  constexpr auto last = first + ((banks - 1) * stride);
+  constexpr auto device = last + block;
+  constexpr auto distance = last - first;
+  constexpr std::uint64_t absolute_read = 0x100000000000 | first;
+  constexpr std::uint64_t absolute_write = 0x110000000000 | (first + 1);
+  constexpr std::uint64_t read_i8 = 0xa01800000002;
+  constexpr std::uint64_t write_i8 = 0xa11800000003;
+  constexpr std::array<std::uint64_t, 10> code{absolute_read,
+                                               absolute_write,
+                                               read_i8,
+                                               write_i8,
+                                               add_two,
+                                               0,
+                                               0,
+                                               load | distance,
+                                               store | (distance + 1),
+                                               load | (distance + block - 2)};
+  fixture::Program input(code);
+  auto &layout = input.code.variants.front().layout;
+  layout.ordinary_regions = true;
+  layout.regions.push_back(
+      {.first = device, .count = 1, .storage_id = storage + 1, .byte_stride = 4});
+  for (unsigned bank = 0; bank < banks; ++bank) {
+    auto region = fixture::normal_region(first + (bank * stride), block, storage);
+    region.byte_offset = std::uint64_t{bank} * block * sizeof(std::uint32_t);
+    layout.regions.push_back(region);
+  }
+  const auto image = sharc::Core::compile(input.code,
+                                          {.mode = mode,
+                                           .callbacks = {},
+                                           .mode1_context = 0,
+                                           .owner_io_boundaries = true,
+                                           .local_cycle_fences = true});
+  Ram words{};
+  words[0] = pattern;
+  words[2] = pattern + 2;
+  auto expected = words;
+  auto memory = input.memory(storage, std::as_writable_bytes(std::span(words)));
+  unsigned reads = 0;
+  memory.io = {.owner = &reads,
+               .read = [](void *owner,
+                          sharc::MemorySpace space,
+                          sharc::MemoryView view,
+                          std::uint32_t address,
+                          std::uint64_t &value) noexcept {
+                 ++*static_cast<unsigned *>(owner);
+                 value = pattern + 1;
+                 return address == device && space == sharc::MemorySpace::data &&
+                        view == sharc::MemoryView::normal_word;
+               }};
+  sharc::Core core(memory, mode);
+  sharc::Registers before;
+  before.pc = start;
+  before.dag[0][0].index = first;
+  fixture::install(core, image, before);
+  constexpr unsigned admitted = 7;
+  Transfer owner{.words = words, .scheduled = admitted};
+  const auto stopped =
+      core.run_until_before_io(code.size(),
+                               sharc::OwnerIoPolicy::local_callbacks,
+                               {.context = &owner, .advance = Transfer::commit, .first = admitted});
+  constexpr unsigned source = ((banks - 1) * block) + 2;
+  expected[1] = pattern;
+  expected[3] = pattern + 2;
+  expected[source] = pattern ^ block;
+  check(owner.delivered && fixture::completed(stopped, admitted, admitted) && words == expected &&
+            core.registers().pc == start + admitted &&
+            core.registers().dag[0][8].index == pattern + 2 &&
+            core.registers().dag[0][0].index == first + 2 && reads == 0,
+        "Absolute or DAG transfer crossed a sparse binding change");
+  const auto blocked = core.run_until_before_io(code.size());
+  expected[source + 1] = pattern ^ block;
+  check(fixture::completed(blocked, 2, 2) && blocked.before_owner_io &&
+            core.registers().pc == start + admitted + 2 && words == expected && reads == 0,
+        "A tagged word skipped a publication or consumed a nearby callback");
+  check(fixture::completed(core.run(1), 1, 1) && reads == 1 && words == expected &&
+            (core.registers().pe[0].data[0][0] >> 8) == pattern + 1,
+        "The exact word resolver failed to resume at the owner address");
+}
 
 // Single-step a complete turn and compare every prefix with both a direct
 // deadline and an owner stop in a larger grant. The last store must see
@@ -243,6 +387,9 @@ int main(int argc, char **argv) {
     }
     for (const auto mode : fixture::numeric_modes) {
       paired_windows(mode);
+      sparse_words(mode);
+      stationary_pairs(mode, 0);
+      stationary_pairs(mode, 3);
       finite_banks(mode, false);
     }
   });
