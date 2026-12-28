@@ -113,15 +113,25 @@ These rules come from whole-instrument measurements of the Blofeld emulator
    pass is a fixed point (blofeld-src #35).
 
 A unit has one declared entry into connected control flow. Ordinary direct
-calls to distinct declared callees can share the callee unit through the
-native dispatcher. Keep delay slots, active loop bodies and their call
-continuations in the same flow. The call partition requires stable MODE1 data
-context and loop addresses in the variant. Bounds and owner events leave
-through cold exits. Counted
-loops with a proved fixed iteration cost should obtain a whole-iteration grant
-from the remaining bound and account at the exit. Guard returns against an
-altered architectural return address. These requirements also apply as calls
-and hardware loops are added to the initial native subset.
+calls to distinct declared callees can share the callee unit when the variant
+keeps MODE1 and loop addresses stable. Sequential code can also share the next
+span if its first instruction has a declared entry. Keep at least 16 instructions
+between successive cuts in contiguous code to amortize short transfers.
+Each entry retains the MODE1 mask of the original connected path. Use a
+direct native tail call when the caller already tested every MODE1 bit the
+successor needs. Otherwise use the PC/MODE1 dispatcher. If the destination
+needs an unprepared mode, spill the completed transfer for the normal entry
+check. Carry the live budgets and pipeline state across both paths. The
+successor can stop exactly at its first instruction.
+
+Keep branch delay slots, call continuations and active loop bodies together.
+Skip sequential splitting for variant transitions, deferred loops and edits of
+loop addresses, and next to changes of instruction set or control state. Bounds
+and owner events leave through cold exits. Counted loops with a proved fixed
+iteration cost should obtain a whole-iteration grant from the remaining bound
+and account at the exit. Guard returns against an altered architectural
+return address. These requirements also apply as calls and hardware loops
+are added to the initial native subset.
 
 The current native ABI passes R0–R5 and their paired raw values, both ASTAT/STKY
 pairs, remaining budgets and any final instruction's cycle overrun as arguments.

@@ -270,8 +270,6 @@ void NativeAbi::emit_dispatch(std::uint32_t variant) {
   llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module_.getContext(), "dispatch", function));
   auto args = arguments(*function);
   auto *done = llvm::BasicBlock::Create(module_.getContext(), "cold.spill", function);
-  auto *impossible = llvm::BasicBlock::Create(module_.getContext(), "unreachable.mode", function);
-  llvm::IRBuilder<>(impossible).CreateUnreachable();
   auto *returned = builder.CreateICmpEQ(
       args[unit_reason], builder.getInt64(static_cast<unsigned>(NativeExit::returned)));
   std::map<std::uint32_t, std::uint32_t> targets;
@@ -299,8 +297,9 @@ void NativeAbi::emit_dispatch(std::uint32_t variant) {
       return candidate.variant == variant && candidate.entry == root;
     });
     auto *mode = builder.CreateAnd(args[unit_mode], builder.getInt32(unit->mask));
-    // Preparation enumerates every subset of this mask for the selected root.
-    auto *modes = builder.CreateSwitch(mode, impossible);
+    // A restricted image may omit a context that was irrelevant to the
+    // caller. Spill the retired transfer and let the core check its new PC.
+    auto *modes = builder.CreateSwitch(mode, done);
     for (const auto &candidate : units_) {
       if (candidate.variant != variant || candidate.entry != root) { continue; }
       auto *hit = llvm::BasicBlock::Create(module_.getContext(), "unit", function);
@@ -315,9 +314,30 @@ void NativeAbi::emit_dispatch(std::uint32_t variant) {
   tail(builder, spill_, args);
 }
 
+llvm::Function *NativeAbi::successor(const NativeUnit &from, std::uint32_t entry) const {
+  // Only bind a static edge if this unit already tested every MODE1 bit
+  // needed by the destination. Otherwise dispatch on the live register.
+  const auto target = std::ranges::find_if(units_, [&](const NativeUnit &unit) {
+    return unit.variant == from.variant && unit.entry == entry && (unit.mask & ~from.mask) == 0 &&
+           (unit.mask & from.context) == unit.context;
+  });
+  if (target == units_.end()) { return nullptr; }
+  if (auto *defined = body(*target)) { return defined; }
+  // The streamed builder puts each body in its own module.
+  auto *declaration = llvm::Function::Create(
+      type_, llvm::GlobalValue::ExternalLinkage, target->symbol + ".unit", module_);
+  declaration->setCallingConv(llvm::CallingConv::PreserveNone);
+  return declaration;
+}
+
 void NativeAbi::leave(llvm::IRBuilder<> &builder,
                       const NativeUnit &unit,
-                      std::span<llvm::Value *const> args) const {
+                      std::span<llvm::Value *const> args,
+                      llvm::Function *destination) const {
+  if (destination != nullptr) {
+    tail(builder, destination, args);
+    return;
+  }
   auto *dispatch = llvm::BasicBlock::Create(
       module_.getContext(), "cold.transfer", builder.GetInsertBlock()->getParent());
   auto *done = llvm::BasicBlock::Create(
