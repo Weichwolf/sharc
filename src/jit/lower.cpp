@@ -2709,6 +2709,7 @@ private:
   [[nodiscard]] bool can_admit_monotone_dag(const LoopShape &shape) const;
   llvm::Value *
   monotone_dag_turns(const Values &values, const CountedDagUpdates &updates, llvm::Value *turns);
+  llvm::Value *linear_update(const Values &values, unsigned reg, llvm::Value *after);
   llvm::Value *linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns);
   [[nodiscard]] bool narrow_mac_shape(const LoopShape &shape) const;
   [[nodiscard]] bool can_admit_narrow_mac(const LoopShape &shape) const;
@@ -9645,7 +9646,13 @@ bool Lowering::bounded_visa_body(const LoopShape &shape, std::span<const Instruc
         !conditional_memory(op)) {
       return false;
     }
-    if (op.type != parallel_memory_type && branch_condition(op) != true_condition) { return false; }
+    // A predicate may suppress an indexed access. It cannot suppress a step
+    // used by a later address proof. Leave pin and loop conditions to issue.
+    if (op.type != parallel_memory_type && branch_condition(op) != true_condition &&
+        (!conditional_memory(op) || !observes_astat_condition(op) ||
+         memory_move(op).addressing != MemoryAddressing::indexed_offset)) {
+      return false;
+    }
     for (const auto &move : memory_moves(op)) {
       if (move.reg >= 16 || move.force_long || move.addressing == MemoryAddressing::absolute) {
         return false;
@@ -9695,8 +9702,11 @@ llvm::Value *Lowering::plan_visa_banks(const Values &values,
       }
       if (move.addressing == MemoryAddressing::postmodified) {
         if ((context_ & circular_mode) != 0) {
-          ready =
-              builder_.CreateAnd(ready, builder_.CreateIsNull(values[length_value + move.index]));
+          // The final access precedes the last postmodify. Prove that
+          // update too, even when no later packet reads its result.
+          auto *step = builder_.CreateSExt(steps[move.index], builder_.getInt64Ty());
+          auto *after = builder_.CreateAdd(final, step);
+          ready = builder_.CreateAnd(ready, linear_update(values, move.index, after));
         }
         index = builder_.CreateAdd(index, steps[move.index]);
       }
@@ -9772,6 +9782,23 @@ bool Lowering::can_admit_linear_dag(const LoopShape &shape) const {
   });
 }
 
+// The step has one sign throughout a grant. If both endpoints lie in the
+// same nonempty buffer and the last index fits, no update can wrap. A zero
+// length leaves ordinary 32-bit address arithmetic in effect.
+llvm::Value *Lowering::linear_update(const Values &values, unsigned reg, llvm::Value *after) {
+  auto *wide = builder_.getInt64Ty();
+  auto *length = builder_.CreateZExt(values[length_value + reg], wide);
+  auto *base = builder_.CreateZExt(values[base_value + reg], wide);
+  const auto inside = [&](llvm::Value *index) {
+    return builder_.CreateICmpULT(builder_.CreateSub(index, base), length);
+  };
+  auto *initial = builder_.CreateZExt(values[index_value + reg], wide);
+  auto *fits =
+      builder_.CreateICmpULE(after, builder_.getInt64(std::numeric_limits<std::uint32_t>::max()));
+  auto *bounded = builder_.CreateAnd(inside(initial), builder_.CreateAnd(inside(after), fits));
+  return builder_.CreateOr(builder_.CreateIsNull(length), bounded);
+}
+
 llvm::Value *
 Lowering::linear_dag_turns(const Values &values, const LoopShape &shape, llvm::Value *turns) {
   const auto &op = instructions_[addresses_.at(shape.start)];
@@ -9781,21 +9808,12 @@ Lowering::linear_dag_turns(const Values &values, const LoopShape &shape, llvm::V
   };
   for (const auto &move : memory_moves(op)) {
     auto *initial = wide(values[index_value + move.index]);
-    auto *length = wide(values[length_value + move.index]);
-    auto *base = wide(values[base_value + move.index]);
     auto *delta = move.modifier ? values[modifier_value + *move.modifier]
                                 : builder_.getInt32(move.address_operand);
     // At most 2^32 - 1 counted turns with a signed 32-bit step fit in i64.
     auto *distance = builder_.CreateMul(turns, builder_.CreateSExt(delta, builder_.getInt64Ty()));
     auto *final = builder_.CreateAdd(initial, distance);
-    const auto in_buffer = [&](llvm::Value *index) {
-      return builder_.CreateICmpULT(builder_.CreateSub(index, base), length);
-    };
-    auto *fits_word =
-        builder_.CreateICmpULE(final, builder_.getInt64(std::numeric_limits<std::uint32_t>::max()));
-    auto *bounded =
-        builder_.CreateAnd(in_buffer(initial), builder_.CreateAnd(in_buffer(final), fits_word));
-    linear = builder_.CreateAnd(linear, builder_.CreateOr(builder_.CreateIsNull(length), bounded));
+    linear = builder_.CreateAnd(linear, linear_update(values, move.index, final));
   }
   return linear;
 }
