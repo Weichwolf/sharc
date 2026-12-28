@@ -2071,6 +2071,11 @@ bool declared_entry(const CodeVariant &variant, std::uint32_t address) {
                              [address](const auto &request) { return request.vector == address; });
 }
 
+struct Partitions {
+  bool calls{};
+  std::set<std::uint32_t> spans;
+};
+
 bool partitioned_call(const Instruction &op,
                       const CodeVariant &variant,
                       const LoopMap &loops,
@@ -2202,7 +2207,7 @@ public:
            LinkedIoCallbacks linked_io,
            const CodeVariant &variant,
            bool code_transitions,
-           bool partition_calls,
+           const Partitions &partitions,
            std::vector<Instruction> instructions,
            const NativeUnit &unit,
            const LoopPlan &loops,
@@ -2215,7 +2220,7 @@ public:
         local_cycle_fences_(options.local_cycle_fences),
         execution_mode_(options.mode),
         code_transitions_(code_transitions),
-        partition_calls_(partition_calls),
+        partitions_(partitions),
         stack_pointer_effects_(writes.pointer),
         loop_counter_writes_(writes.loop_counter),
         loop_address_writes_(writes.loop_address &&
@@ -2956,7 +2961,9 @@ private:
                              llvm::Value *payload);
   void return_to_caller(Values values, llvm::Value *target, bool partial);
   std::vector<BlockCost> block_costs() const;
-  void emit_exit();
+  void transfer(const Values &values, std::uint32_t address);
+  void emit_exits();
+  void emit_exit(const Node &source, llvm::Value *pc, llvm::Value *reason, llvm::Function *target);
   void load_indices();
   void load_memory_indices(const MemoryMove &move);
   void load_modified_index(const Instruction &op);
@@ -3156,7 +3163,9 @@ private:
   bool owner_io_boundaries_, local_cycle_fences_;
   ExecutionMode execution_mode_;
   bool runtime_io_{};
-  bool code_transitions_{}, partition_calls_{}, code_storage_known_{};
+  bool code_transitions_{};
+  const Partitions &partitions_;
+  bool code_storage_known_{};
   bool stack_pointer_effects_{};
   bool loop_counter_writes_{};
   bool loop_address_writes_{};
@@ -3233,6 +3242,13 @@ private:
   std::map<std::uint32_t, OuterCountedLoop> outer_counted_;
   std::map<std::size_t, BlockCost> loop_ends_;
   bool stack_written_{};
+
+  struct Transfer {
+    Node source;
+    llvm::Function *target;
+  };
+
+  std::map<std::uint32_t, Transfer> transfers_;
   Node exit_;
   llvm::PHINode *exit_pc_{}, *exit_reason_{};
 };
@@ -7905,10 +7921,10 @@ void Lowering::redirect(Values values, const Instruction &op, llvm::Value *targe
     return_to_caller(values, target, partial);
   } else if (indirect_branch(op)) {
     exit(values, target, NativeExit::indirect);
-  } else if (partition_calls_ && !addresses_.contains(branch_target(op)) &&
+  } else if (partitions_.calls && !addresses_.contains(branch_target(op)) &&
              partitioned_call(op, variant_, loop_shapes_, delays_)) {
-    // The prepared entry takes the live arguments through the native dispatcher.
-    exit(values, builder_.getInt32(branch_target(op)), NativeExit::indirect);
+    // The prepared entry takes live arguments through the native ABI.
+    transfer(values, branch_target(op));
   } else {
     finish(values, branch_target(op), partial);
   }
@@ -10712,6 +10728,12 @@ void Lowering::finish(Values values, std::uint32_t next, bool partial) {
     }
     return;
   }
+  if (partitions_.spans.contains(next)) {
+    // The successor admits the live budgets, including an exact stop, so
+    // the saved root always contains the PC to be resumed.
+    transfer(values, next);
+    return;
+  }
   auto *bound = llvm::BasicBlock::Create(module_.getContext(), "cold.bound", function_);
   auto *missing = llvm::BasicBlock::Create(module_.getContext(), "cold.undeclared", function_);
   llvm::Value *done = builder_.CreateOr(
@@ -10734,9 +10756,26 @@ void Lowering::readmit(const Values &values, std::uint32_t next) {
   }
 }
 
-void Lowering::emit_exit() {
-  builder_.SetInsertPoint(exit_.block);
-  const auto values = exit_.values();
+void Lowering::transfer(const Values &values, std::uint32_t address) {
+  auto found = transfers_.find(address);
+  if (found == transfers_.end()) {
+    auto *target = abi_.successor(unit_, address);
+    if (target == nullptr) {
+      exit(values, builder_.getInt32(address), NativeExit::indirect);
+      return;
+    }
+    found =
+        transfers_.emplace(address, Transfer{.source = node("transfer"), .target = target}).first;
+  }
+  jump(found->second.source, values);
+}
+
+void Lowering::emit_exit(const Node &source,
+                         llvm::Value *pc,
+                         llvm::Value *reason,
+                         llvm::Function *target) {
+  builder_.SetInsertPoint(source.block);
+  const auto values = source.values();
   if (owner_io_boundaries_) {
     builder_.CreateStore(values[retirement_stamp_value], retirement_stamp_address());
   }
@@ -10769,17 +10808,17 @@ void Lowering::emit_exit() {
       values[instruction_remaining_value],
       values[cycle_remaining_value],
       values[cycle_overrun_value],
-      exit_pc_,
-      builder_.getInt32(entry_address_),
+      pc,
+      target != nullptr ? pc : builder_.getInt32(entry_address_),
       function_->getArg(unit_mode),
       builder_.CreateOr(
           builder_.CreateZExt(values[hazard_value], builder_.getInt32Ty()),
           builder_.CreateShl(values[dag_history_value], builder_.getInt32(hazard_bits))),
-      exit_reason_};
+      reason};
   for (unsigned reg = 0; reg < pinned_registers; ++reg) { args.push_back(values[reg]); }
   args.push_back(values[status_value]);
   args.push_back(values[sticky_value]);
-  abi_.leave(builder_, unit_, args);
+  abi_.leave(builder_, unit_, args, target);
 }
 
 std::vector<BlockCost> Lowering::block_costs() const {
@@ -12361,9 +12400,20 @@ void Lowering::emit() {
   for (std::size_t i = 0; i < instructions_.size(); ++i) {
     emit_instruction(i, grants[i], dead_status[i]);
   }
+  emit_exits();
+}
+
+void Lowering::emit_exits() {
   builder_.SetCurrentDebugLocation({});
   if (loop_address_writes_) { emit_retargeted_dispatch(); }
-  emit_exit();
+  emit_exit(exit_, exit_pc_, exit_reason_, nullptr);
+  // Spill the unpinned writes only after every instruction has been lowered.
+  for (const auto &[address, edge] : transfers_) {
+    emit_exit(edge.source,
+              builder_.getInt32(address),
+              builder_.getInt64(static_cast<unsigned>(NativeExit::indirect)),
+              edge.target);
+  }
 }
 
 std::uint32_t register_context(const Instruction &instruction) {
@@ -12958,7 +13008,7 @@ std::vector<std::uint32_t> connection_roots(const DelayPlan &delays,
 
 std::vector<Instruction> connected_code(const InstructionMap &code,
                                         const CodeVariant &variant,
-                                        bool partition_calls,
+                                        const Partitions &partitions,
                                         const LoopMap &shapes,
                                         const DelayPlan &delays,
                                         std::uint32_t entry,
@@ -12980,10 +13030,12 @@ std::vector<Instruction> connected_code(const InstructionMap &code,
       if (call_branch_instruction(op)) { pending.push_back(sequence->second.resume); }
     }
     if (transfer_branch(op) && !indirect_branch(op) &&
-        (!partition_calls || !partitioned_call(op, variant, shapes, delays))) {
+        (!partitions.calls || !partitioned_call(op, variant, shapes, delays))) {
       pending.push_back(branch_target(op));
     }
-    if (has_sequential_successor(op)) { pending.push_back(next_pc(op)); }
+    if (has_sequential_successor(op) && !partitions.spans.contains(next_pc(op))) {
+      pending.push_back(next_pc(op));
+    }
   }
   visited.merge(slots);
   std::vector<Instruction> result;
@@ -13017,6 +13069,69 @@ bool changes_call_context(const Instruction &op) {
     return (static_cast<std::uint32_t>(op.word) & supported_mode_data_bits) != 0;
   }
   return writes_mode(op) || edits_loop_address(op);
+}
+
+// An adjacent span with its own declared entry can take a sequential
+// transfer through the native ABI. Leave a branch with its slots and return
+// site, a hardware loop with its tail, and a control edit with its successor.
+Partitions
+plan_partitions(const CodeImage &image, const VariantLoopPlan &plan, const DelayPlan &delays) {
+  const auto &[variant, code, loops] = plan;
+  if (variant.entries.size() < 2 || std::ranges::any_of(image.transitions, [&](const auto &edge) {
+        return edge.from_variant == variant.id;
+      })) {
+    return {};
+  }
+  Partitions result;
+  result.calls = std::ranges::none_of(
+      code, [](const auto &entry) { return changes_call_context(*entry.second); });
+  if (variant.deferred_loop || !image.transitions.empty() ||
+      std::ranges::any_of(code,
+                          [](const auto &entry) { return edits_loop_address(*entry.second); })) {
+    return result;
+  }
+  for (const auto &span : variant.spans) {
+    const auto target = span.address;
+    if (!std::ranges::contains(variant.entries, target)) { continue; }
+    const auto current = code.find(target);
+    if (current == code.end() || current == code.begin()) { continue; }
+    const auto &previous = *std::prev(current)->second;
+    if (next_pc(previous) != target || previous.instruction_set != span.instruction_set ||
+        branch(previous) || loop_setup(previous) || writes_mode(previous) ||
+        writes_mode2(previous) || idle(previous) || flush_cache(previous)) {
+      continue;
+    }
+    if (std::ranges::any_of(delays, [&](const auto &item) {
+          const auto &slots = item.second;
+          return slots.first == target || slots.second == target ||
+                 slots.second == previous.address;
+        })) {
+      continue;
+    }
+    if (std::ranges::any_of(loops.shapes, [&](const auto &item) {
+          return item.second.contains(target) || item.second.contains(previous.address);
+        })) {
+      continue;
+    }
+    result.spans.insert(target);
+  }
+  // A cut at each tiny span can spend more time handing over registers
+  // than executing the body. Keep the first shared tail and leave a short
+  // straight-line prefix with it. Distances count instructions, not parcels.
+  constexpr unsigned spacing = 16;
+  unsigned keep{};
+  std::uint32_t expected{};
+  for (const auto &[address, op] : code) {
+    if (address != expected) { keep = 0; }
+    if (keep != 0) {
+      result.spans.erase(address);
+      --keep;
+    } else if (result.spans.contains(address)) {
+      keep = spacing - 1;
+    }
+    expected = next_pc(*op);
+  }
+  return result;
 }
 
 bool same_loop_jumps(const VariantLoopPlan &source, const VariantLoopPlan &destination) {
@@ -13275,7 +13390,7 @@ void validate_visa_pipeline_reads(const InstructionMap &code,
 void plan_native_units(PreparedImage &image,
                        const VariantLoopPlan &plan,
                        const DelayPlan &delays,
-                       bool partition_calls,
+                       const Partitions &partitions,
                        std::vector<Continuation> &continuations) {
   const auto &[variant, code, loops] = plan;
   std::set<std::uint32_t> entries(variant.entries.begin(), variant.entries.end());
@@ -13283,13 +13398,25 @@ void plan_native_units(PreparedImage &image,
   for (const auto entry : entries) {
     const auto connected = connected_code(code,
                                           variant,
-                                          partition_calls,
+                                          partitions,
                                           loops.shapes,
                                           delays,
                                           entry,
                                           entry_context(image, variant, entry));
     collect_continuations(continuations, connected, variant, loops.reentry_calls, delays, entry);
-    const auto mask = context_mask(connected, loops, image.options.mode);
+    // Keep the entry's original context check. In particular, bits used
+    // only downstream must still cause redispatch after a MODE1 write.
+    const auto mask = partitions.spans.empty()
+                          ? context_mask(connected, loops, image.options.mode)
+                          : context_mask(connected_code(code,
+                                                        variant,
+                                                        {.calls = partitions.calls, .spans = {}},
+                                                        loops.shapes,
+                                                        delays,
+                                                        entry,
+                                                        entry_context(image, variant, entry)),
+                                         loops,
+                                         image.options.mode);
     for (const auto value : native_contexts(mask, image.options)) {
       auto symbol = "sharc_" + image.identity + "_v" + std::to_string(variant.id) + "_e" +
                     std::to_string(entry) + "_m" + std::to_string(value);
@@ -13398,7 +13525,7 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
   std::vector<Continuation> continuations;
   std::map<std::uint32_t, LoopPlan> variant_loops;
   std::map<std::uint32_t, DelayPlan> variant_delays;
-  std::set<std::uint32_t> call_partitions;
+  std::map<std::uint32_t, Partitions> partitions;
   for (const auto &variant : image.variants) {
     validate_memory_layout(variant, result->identity);
     const auto &code = variant_code[variant.id];
@@ -13407,23 +13534,16 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
     auto plan = validate_loop_bodies(code, result->identity);
     add_deferred_loop(variant, code, plan, result->identity);
     variant_loops.emplace(variant.id, std::move(plan));
-    if (variant.entries.size() > 1 &&
-        std::ranges::none_of(image.transitions,
-                             [&](const auto &edge) { return edge.from_variant == variant.id; }) &&
-        std::ranges::none_of(
-            code, [](const auto &entry) { return changes_call_context(*entry.second); })) {
-      call_partitions.insert(variant.id);
-    }
   }
   result->loop_handoffs = loop_handoffs(image, variant_code, variant_loops);
   for (const auto &variant : image.variants) {
-    plan_native_units(*result,
-                      {.variant = variant,
-                       .code = variant_code.at(variant.id),
-                       .loops = variant_loops.at(variant.id)},
-                      variant_delays.at(variant.id),
-                      call_partitions.contains(variant.id),
-                      continuations);
+    const VariantLoopPlan plan{.variant = variant,
+                               .code = variant_code.at(variant.id),
+                               .loops = variant_loops.at(variant.id)};
+    const auto &delays = variant_delays.at(variant.id);
+    const auto &cuts =
+        partitions.emplace(variant.id, plan_partitions(image, plan, delays)).first->second;
+    plan_native_units(*result, plan, delays, cuts, continuations);
   }
   const PipelineWrites pipeline_writes{
       .pointer = std::ranges::any_of(instructions, writes_stack_pointer),
@@ -13461,10 +13581,10 @@ lower_image(const CodeImage &image, const CompileOptions &options, const NativeB
           *variant,
           std::ranges::any_of(image.transitions,
                               [&](const auto &edge) { return edge.from_variant == unit.variant; }),
-          call_partitions.contains(unit.variant),
+          partitions.at(unit.variant),
           connected_code(variant_code.at(unit.variant),
                          *variant,
-                         call_partitions.contains(unit.variant),
+                         partitions.at(unit.variant),
                          plan.shapes,
                          delays,
                          unit.entry,

@@ -49,9 +49,11 @@ public:
             std::span<const Continuation> continuations,
             std::optional<Partition> partition);
   [[nodiscard]] llvm::Function *body(const NativeUnit &unit) const;
+  [[nodiscard]] llvm::Function *successor(const NativeUnit &from, std::uint32_t entry) const;
   void leave(llvm::IRBuilder<> &builder,
              const NativeUnit &unit,
-             std::span<llvm::Value *const> args) const;
+             std::span<llvm::Value *const> args,
+             llvm::Function *destination) const;
 
 private:
   [[nodiscard]] std::string dispatcher(std::uint32_t variant) const;

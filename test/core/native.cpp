@@ -500,8 +500,9 @@ void cached_call(bool indirect, sharc::ExecutionMode mode) {
                  : "cached consumer-bound CALL/RTS lost architectural stack or bound state");
 }
 
-std::size_t native_body_blocks(const sharc::CodeImage &code) {
-  const auto image = sharc::Core::lower(code);
+std::size_t native_body_blocks(const sharc::CodeImage &code,
+                               const sharc::CompileOptions &options = {}) {
+  const auto image = sharc::Core::lower(code, options);
   const auto bitcode = image.bitcode();
   llvm::LLVMContext context;
   const llvm::StringRef bytes(reinterpret_cast<const char *>(bitcode.data()), bitcode.size());
@@ -578,6 +579,231 @@ void declared_direct_callee(const sharc::NativeBuilder &builder) {
             split.registers().pc == done &&
             split.registers().pe[0].data[0][8] == (additions * source) << byte_shift,
         "The shared callee did not return to its second caller");
+}
+
+void restricted_callee() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto target = base + 8;
+  constexpr std::uint64_t call = 0x06be00000000;
+  constexpr std::uint64_t rts = 0x0a3e00000000;
+  constexpr std::uint32_t high_bank = 1U << 7;
+  constexpr unsigned destination = 8;
+  fixture::Program program(std::array{call | target, std::uint64_t{0}});
+  program.add_span(target, std::array{fixture::immediate(destination, 1), rts});
+  program.code.variants.front().entries.push_back(target);
+  for (const auto mode : fixture::numeric_modes) {
+    const sharc::CompileOptions options{.mode = mode, .callbacks = {}, .mode1_context = 0};
+    sharc::Core core(program.memory(), mode);
+    auto initial = initial_registers();
+    initial.mode1 = high_bank;
+    fixture::install(core, sharc::Core::compile(program.code, options), initial);
+    const auto result = core.run(2);
+    const auto &state = core.state().registers;
+    check(result.has_fault && result.fault.reason == sharc::FaultReason::unsupported_feature &&
+              result.fault.detail == "no prepared MODE1 context" &&
+              result.fault.address == target && state.pc == target &&
+              result.progress.instructions == 1 && result.progress.base_cycles == 4 &&
+              state.pc_stack_pointer == 1 && state.pe[0].data == initial.pe[0].data,
+          "A restricted callee must stop after the CALL before touching either data bank");
+  }
+}
+
+void sequential_spans(const sharc::NativeBuilder &builder) {
+  constexpr auto base = fixture::code_address;
+  constexpr auto callee = base + 64;
+  constexpr auto inner = callee + 4;
+  constexpr std::uint64_t call = 0x06be00000000;
+  constexpr std::uint64_t rts = 0x0a3e00000000;
+  constexpr unsigned groups = 6;
+  constexpr std::array body{
+      fixture::add(1, 1, 0), call | callee, fixture::add(10, 10, 8), fixture::add(2, 2, 1)};
+  constexpr unsigned width = body.size();
+  constexpr std::array outer{fixture::add(8, 8, 0), call | inner, fixture::add(9, 9, 8), rts};
+  constexpr std::array nested{fixture::add(3, 3, 0), rts};
+  constexpr std::array<unsigned, 10> clocks{1, 4, 1, 4, 1, 4, 1, 4, 1, 1};
+  constexpr unsigned group_cycles = 22;
+  constexpr unsigned instructions = groups * clocks.size();
+  constexpr unsigned cycles = groups * group_cycles;
+  fixture::Program split(body);
+  std::vector<std::uint64_t> code(body.begin(), body.end());
+  for (unsigned group = 1; group < groups; ++group) {
+    const auto first = base + (group * width);
+    split.add_span(first, body);
+    split.code.variants[0].entries.push_back(first);
+    code.insert(code.end(), body.begin(), body.end());
+  }
+  fixture::Program whole(code);
+  whole.code.variants[0].entries = split.code.variants[0].entries;
+  for (auto *program : {&whole, &split}) {
+    auto &variant = program->code.variants[0];
+    program->add_span(callee, outer);
+    program->add_span(inner, nested);
+    variant.entries.insert(variant.entries.end(), {callee, inner});
+    variant.owner_boundaries.push_back(base + width);
+  }
+  const sharc::CompileOptions options{
+      .callbacks = {}, .mode1_context = 0, .owner_io_boundaries = true};
+  check(native_body_blocks(split.code, options) < native_body_blocks(whole.code, options),
+        "Declared span entries still duplicate the connected tail");
+  const auto image = sharc::Core::compile(split.code, options, builder);
+  sharc::Core reference(whole.memory());
+  sharc::Core core(split.memory());
+  auto initial = initial_registers();
+  initial.pe[0].data[0][0] = 1U << byte_shift;
+  fixture::install(reference, sharc::Core::compile(whole.code, options), initial);
+  fixture::install(core, image, initial);
+  const auto stopped = core.run_until_before_io(cycles);
+  check(stopped.before_owner_io && fixture::completed(stopped, clocks.size(), group_cycles) &&
+            core.registers().pc == base + width,
+        "The first publication moved across a span entry");
+  const auto saved = core.save();
+  const auto rest = core.run_until(cycles);
+  check(fixture::completed(rest, instructions - clocks.size(), cycles - group_cycles),
+        "Wrong budget after a saved entry");
+  const auto completed = core.registers();
+  const auto &data = completed.pe[0].data[0];
+  constexpr auto sum = groups * (groups + 1) / 2;
+  check(data[1] == groups << byte_shift && data[3] == groups << byte_shift &&
+            data[2] == sum << byte_shift && data[8] == groups << byte_shift &&
+            data[9] == sum << byte_shift && data[10] == sum << byte_shift &&
+            completed.pc == base + groups * width && completed.pc_stack_pointer == 0,
+        "A pinned register, stack return or unpinned register was lost");
+  core.restore(saved);
+  check(fixture::completed(core.run(instructions - clocks.size()),
+                           instructions - clocks.size(),
+                           cycles - group_cycles) &&
+            core.registers() == completed,
+        "A snapshot did not restore the next span");
+  core.set_registers(initial);
+  for (unsigned group = 0; group < groups; ++group) {
+    const auto pc = base + (group * width);
+    const std::array order{
+        pc, pc + 1, callee, callee + 1, inner, inner + 1, callee + 2, callee + 3, pc + 2, pc + 3};
+    for (std::size_t step = 0; step < order.size(); ++step) {
+      check(core.registers().pc == order[step] &&
+                fixture::completed(reference.run(1), 1, clocks[step]) &&
+                fixture::completed(core.run(1), 1, clocks[step]) &&
+                reference.registers() == core.registers(),
+            "A nested CALL step changed at a span cut");
+    }
+  }
+  check(core.registers() == completed, "A whole grant differed from the instruction schedule");
+}
+
+void visa_context_transfers() {
+  constexpr auto entry = fixture::code_address + 0x40;
+  constexpr std::uint32_t alusat = 1U << 13;
+  constexpr std::uint64_t positive = 0x7fffffff00;
+  constexpr std::uint64_t negative = 0x8000000000;
+  constexpr std::uint64_t set = 0x140200000000 | alusat;
+  constexpr std::uint64_t clear = 0x142200000000 | alusat;
+  constexpr std::uint16_t nop = 0x0001;
+  fixture::Program program(std::array{std::uint64_t{0}});
+  auto &entries = program.code.variants.front().entries;
+  auto pc = entry;
+  const auto append = [&](const sharc::CodeSpan &part) {
+    entries.push_back(pc);
+    fixture::add_visa_code(program, pc, part.parcels);
+    pc += static_cast<std::uint32_t>(part.parcels.size());
+  };
+  sharc::CodeSpan first;
+  fixture::append(first, set);
+  first.parcels.push_back(nop);
+  append(first);
+  sharc::CodeSpan second;
+  fixture::append(second, fixture::add(2, 0, 1));
+  fixture::append(second, clear);
+  second.parcels.push_back(nop);
+  append(second);
+  sharc::CodeSpan third;
+  fixture::append(third, fixture::add(3, 0, 1));
+  append(third);
+
+  for (const auto mode : fixture::numeric_modes) {
+    const sharc::CompileOptions options{.mode = mode,
+                                        .callbacks = {},
+                                        .mode1_contexts = std::vector{0U, alusat},
+                                        .owner_io_boundaries = true};
+    sharc::Core core(program.memory(), mode);
+    core.reset(entry, sharc::InstructionSet::visa);
+    auto initial = core.registers();
+    initial.pe[0].data[0][0] = positive;
+    initial.pe[0].data[0][1] = 1U << byte_shift;
+    fixture::install(core, sharc::Core::compile(program.code, options), initial);
+    const auto start = core.save();
+    const auto run = [&](unsigned clock) {
+      return core.run_until_before_io(clock, sharc::OwnerIoPolicy::local_arithmetic);
+    };
+    check(fixture::completed(run(3), 2, 3) && core.registers().pc == entry + 4 &&
+              core.registers().mode1 == alusat,
+          "Lost MODE1 before the first VISA span cut");
+    check(fixture::completed(run(7), 3, 4) && core.registers().pc == entry + 11 &&
+              core.registers().mode1 == 0 && core.registers().pe[0].data[0][2] == positive,
+          "The next VISA span used the wrong saturation mode");
+    check(fixture::completed(run(8), 1, 1) && core.registers().pc == pc &&
+              core.registers().pe[0].data[0][3] == negative,
+          "A VISA span retained stale saturation");
+    const auto expected = core.registers();
+    core.restore(start);
+    check(fixture::completed(run(8), 6, 8) && core.registers() == expected,
+          "Splitting VISA spans changed the whole grant");
+  }
+}
+
+void protected_continuations() {
+  constexpr auto base = fixture::code_address;
+  constexpr auto done = base + 12;
+  constexpr std::uint64_t counted = 0x0c0003000005;
+  constexpr std::uint64_t delayed = 0x063e04000000;
+  constexpr std::uint64_t nop = 0;
+  constexpr auto increment = fixture::add(2, 2, 0);
+  constexpr std::array words{nop,
+                             counted,
+                             increment,
+                             nop,
+                             nop,
+                             nop,
+                             nop,
+                             nop,
+                             delayed | done,
+                             increment,
+                             increment,
+                             fixture::immediate(2, 0),
+                             nop};
+  constexpr auto turns = 3;
+  constexpr unsigned count = 2 + (turns * 5) + 1 + 3;
+  constexpr std::array<unsigned, 7> entries{0, 1, 3, 9, 10, 11, words.size()};
+  const auto program = std::span{words};
+  fixture::Program split(program.first(1));
+  for (std::size_t i = 1; i + 1 < entries.size(); ++i) {
+    split.add_span(base + entries[i], program.subspan(entries[i], entries[i + 1] - entries[i]));
+    split.code.variants[0].entries.push_back(base + entries[i]);
+  }
+  fixture::Program whole(words);
+  for (const auto mode : fixture::numeric_modes) {
+    const sharc::CompileOptions options{.mode = mode, .callbacks = {}, .mode1_context = 0};
+    sharc::Core reference(whole.memory(), mode);
+    sharc::Core core(split.memory(), mode);
+    auto initial = initial_registers();
+    initial.pe[0].data[0][0] = 1U << byte_shift;
+    fixture::install(reference, sharc::Core::compile(whole.code, options), initial);
+    fixture::install(core, sharc::Core::compile(split.code, options), initial);
+    for (unsigned i = 0; i < count; ++i) {
+      // The taken delayed jump charges its extra cycle on the second slot.
+      const auto clocks = i + 1 == count ? 2U : 1U;
+      check(fixture::completed(reference.run(1), 1, clocks) &&
+                fixture::completed(core.run(1), 1, clocks) &&
+                core.registers() == reference.registers(),
+            "A loop tail or delayed transfer lost its continuation");
+    }
+    constexpr auto result = (turns + 2) << byte_shift;
+    check(core.registers().pc == done && core.registers().pe[0].data[0][2] == result,
+          "Loop or delayed slot count mismatch");
+    const auto expected = core.registers();
+    core.set_registers(initial);
+    check(fixture::completed(core.run(count), count, count + 1) && core.registers() == expected,
+          "Split loop or delayed transfer changed in a single grant");
+  }
 }
 
 void cached_memory() {
@@ -897,6 +1123,11 @@ int main() {
     cached_call(true, sharc::ExecutionMode::fast_fp32);
     StreamedUnits partitioned(StreamedUnits::engine());
     declared_direct_callee(partitioned.builder());
+    StreamedUnits spans(StreamedUnits::engine());
+    sequential_spans(spans.builder());
+    restricted_callee();
+    protected_continuations();
+    visa_context_transfers();
     cached_memory();
     cached_dag();
     cached_linked_io();

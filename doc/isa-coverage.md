@@ -1463,12 +1463,19 @@ identities. False predicates preserve unsupported stack states; unsupported
 empty, overflowed or tagged returns stop without retiring or changing registers.
 Reserved branch fields refuse preparation; legal but unimplemented modifiers
 refuse explicitly. These are ISA checks, not K4 benchmark results.
-Each prepared unit starts at one declared entry and includes its reachable direct
-control flow. Distinct entries receive independent units; a saved continuation
-retains the entry of its current unit, including after a native tail transfer. Normal entry links directly into that flow; only
-cold continuation resumes dispatch on PC. Artifact metadata preserves the entry
-identity across loading and binding. Disconnected and overlapping entry paths,
-owner PC replacement and cross-Core artifact-bound replay compare complete state.
+Each prepared unit starts at a declared entry. Direct calls and fallthrough
+into adjacent spans may transfer to another declared entry. The saved root
+then identifies the successor, including at an exact entry bound. Artifact
+metadata preserves that root across loading and binding. Disconnected and
+overlapping entry paths, owner PC replacement and cross-Core replay compare
+complete state.
+`test/core/native.cpp` checks six sequential spans with nested calls against
+an independently specified order and cycle count for each of 60 instructions,
+a single-span execution and a snapshot at an owner boundary. Additional
+Strict and FastFP32 fixtures place span entries inside a counted loop and
+delayed jump and exercise VISA saturation changes across span boundaries.
+A restricted callee test checks a high bank omitted by the owner at a target
+whose MODE1 mask includes more bits than the caller's.
 Simple contiguous backedge loops receive a whole-turn grant and account on exit;
 acyclic control flow uses a conservative unit grant. Other cycles use the cold
 exact path until their loop plan is implemented. Independent five-turn programs
