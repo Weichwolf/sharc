@@ -28,3 +28,11 @@ circular arithmetic, overflow latches and moving-index memory faults.
 
 See the [benchmark protocol and results](bench/README.md) for checked runs
 and independent Clang O3 measurements.
+
+Run `sharc_exact_bindings_test --measure` in Release to time 32,768
+alternating installs in one core. Each Strict, Exact grant loads and stores
+a word through one of 16 banks, then jumps to the other variant. The test
+checks the PC, handoff, instruction and cycle counts on every grant and both
+destination words after each run. It prints preparation time and sizes,
+then nine measured samples after a warmup. This measures installation with
+short grants. It is separate from the K1–K6 algorithms.

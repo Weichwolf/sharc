@@ -204,33 +204,29 @@ void validate_memory_layout(const CodeVariant &variant, std::string_view identit
 
 std::span<void *const> direct_memory(RegisterPointers &pointers,
                                      const PreparedImage &image,
-                                     std::uint32_t variant_id,
+                                     const CodeVariant &variant,
                                      const Memory &memory) {
-  const auto variant = std::ranges::find(image.code.variants, variant_id, &CodeVariant::id);
-  if (variant == image.code.variants.end()) {
-    refuse(FaultReason::invalid_image, image.identity, variant_id, 0, "unknown memory variant");
-  }
-  validate_storage(memory, image, variant_id);
+  validate_storage(memory, image, variant.id);
   if (const auto error = complete_views_error(memory.views()); !error.empty()) {
-    refuse(FaultReason::invalid_image, image.identity, variant_id, 0, std::string(error));
+    refuse(FaultReason::invalid_image, image.identity, variant.id, 0, std::string(error));
   }
-  if (variant->layout.ordinary_regions &&
+  if (variant.layout.ordinary_regions &&
       std::ranges::any_of(memory.views().read,
                           [](const auto &view) { return !view.data.empty(); })) {
     refuse(FaultReason::invalid_image,
            image.identity,
-           variant_id,
+           variant.id,
            0,
            "ordinary region layout cannot bind complete views");
   }
-  const auto count = variant->layout.regions.size();
+  const auto count = variant.layout.regions.size();
   // Build each installation in the owner table. Reset all storage slots,
   // including callback-only entries left by the preceding variant.
   pointers.resize(register_pointer_count);
   pointers.resize(register_pointer_count + (count * 2));
   auto result = std::span(pointers).subspan(register_pointer_count);
   for (std::size_t i = 0; i < count; ++i) {
-    const auto &layout = variant->layout.regions[i];
+    const auto &layout = variant.layout.regions[i];
     if (!layout.initialized || layout.count == 0 || is_instruction_view(layout.view)) { continue; }
     const auto region =
         std::ranges::find(memory.regions, layout.storage_id, &MemoryRegion::storage_id);
@@ -239,7 +235,7 @@ std::span<void *const> direct_memory(RegisterPointers &pointers,
         end_offset(layout, width) > region->bytes.size()) {
       refuse(FaultReason::invalid_image,
              image.identity,
-             variant_id,
+             variant.id,
              layout.first,
              "direct storage is missing, truncated or has an invalid stride");
     }

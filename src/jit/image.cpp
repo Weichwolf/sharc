@@ -614,16 +614,11 @@ bool matches_contiguous_visa(const CodeVariant &variant,
 }
 
 void validate_code_storage(const PreparedImage &image,
-                           std::uint32_t variant_id,
+                           const CodeVariant &variant,
                            const Memory &memory) {
-  const auto variant = std::ranges::find(image.code.variants, variant_id, &CodeVariant::id);
-  if (variant == image.code.variants.end()) {
-    refuse(
-        FaultReason::invalid_image, image.identity, variant_id, 0, "unknown installation variant");
-  }
   constexpr unsigned parcel_bits = 16;
-  for (const auto &span : variant->spans) {
-    if (matches_contiguous_visa(*variant, span, memory)) { continue; }
+  for (const auto &span : variant.spans) {
+    if (matches_contiguous_visa(variant, span, memory)) { continue; }
     const auto view = instruction_view(span.instruction_set);
     const auto parcels = memory_bytes(view) / sizeof(std::uint16_t);
     for (std::size_t slot = 0; slot < code_extent(span); ++slot) {
@@ -632,11 +627,11 @@ void validate_code_storage(const PreparedImage &image,
       for (unsigned parcel = 0; parcel < parcels; ++parcel) {
         expected = (expected << parcel_bits) | span.parcels[(slot * parcels) + parcel];
       }
-      const auto actual = code_word(*variant, memory, address, view, image);
+      const auto actual = code_word(variant, memory, address, view, image);
       if (actual != expected) {
         refuse(FaultReason::invalid_image,
                image.identity,
-               variant_id,
+               variant.id,
                address,
                "actual instruction word differs from the declared code",
                parcels == 1 ? actual << (2 * parcel_bits) : actual,

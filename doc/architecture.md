@@ -42,6 +42,14 @@ revokes the binding; execution continues only after a declared variant is
 installed. Record code identities and dependencies by explicit generation, never
 by hashing guest memory at run time.
 
+For Exact images with ordinary regions, a core keeps up to 64 successful
+memory bindings. Reinstalling the same native image and variant can reuse
+the register and storage pointers, external handoffs and instruction-set
+summary. Each record refers weakly to the image. A full table starts over
+on the next miss. `set_memory` discards all records. Every installation
+still checks the current instruction bytes, including callback-backed
+fetches. Direct mode and complete views use the full binding path.
+
 Inside a synchronous data callback, `Core::current_io_instruction()` reports
 the absolute core clock, guest PC and variant of the issuing instruction.
 The clock includes the retired native prefix and any preceding pipeline delay.
