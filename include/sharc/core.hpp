@@ -132,7 +132,7 @@ struct State {
   bool operator==(const State &) const = default;
 };
 
-enum class OwnerIoPolicy : std::uint8_t { fence_callbacks, local_callbacks };
+enum class OwnerIoPolicy : std::uint8_t { fence_callbacks, local_callbacks, local_arithmetic };
 
 struct LocalCycleFence {
   void *context{};
@@ -355,7 +355,8 @@ public:
   [[nodiscard]] RunResult run_until_before_io(std::uint64_t base_cycle_deadline);
 
   // local_callbacks permits synchronous callbacks and fences timed control writes.
-  // It refuses a grant with unsettled control effects or an active core timer.
+  // local_arithmetic also permits MODE1 BIT writes limited to ALUSAT and PEYEN.
+  // Both refuse a grant with unsettled control effects or an active core timer.
   // Callbacks and writable memory must remain local to the owner during the grant.
   [[nodiscard]] RunResult run_until_before_io(std::uint64_t base_cycle_deadline,
                                               OwnerIoPolicy policy);

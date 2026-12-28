@@ -1372,7 +1372,8 @@ RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline,
     throw std::logic_error("SHARC native image lacks owner I/O boundaries");
   }
   const auto now = impl_->state.progress.base_cycles;
-  const auto local = policy == OwnerIoPolicy::local_callbacks;
+  const bool arithmetic = policy == OwnerIoPolicy::local_arithmetic;
+  const bool local = arithmetic || policy == OwnerIoPolicy::local_callbacks;
   if (fence.advance != nullptr && impl_->installed &&
       !impl_->installed->image->options.local_cycle_fences) {
     throw std::logic_error("SHARC native image lacks local cycle fences");
@@ -1388,10 +1389,12 @@ RunResult Core::run_until_before_io(std::uint64_t base_cycle_deadline,
       (!impl_->control_effects_settled() || impl_->timer.clocking())) {
     return {.progress = {}, .execution = execution, .fault = {}, .before_owner_io = true};
   }
+  const auto boundaries =
+      arithmetic ? detail::local_arithmetic_boundaries : detail::local_io_boundaries;
   std::optional<std::uint64_t> last_instruction;
   auto result = impl_->execute(std::numeric_limits<std::uint64_t>::max(),
                                base_cycle_deadline > now ? base_cycle_deadline - now : 0,
-                               local ? detail::local_io_boundaries : detail::all_io_boundaries,
+                               local ? boundaries : detail::all_io_boundaries,
                                local ? &last_instruction : nullptr,
                                fence.advance == nullptr ? nullptr : &fence);
   result.last_instruction_start = last_instruction;

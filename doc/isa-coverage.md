@@ -1996,6 +1996,16 @@ JUMP. A DAG dependency adds two CCLKs to a grouped prefix before JUMP.
 A bounded fixed-point JUMP checks the final issue before its refill.
 An IRQ2 fixture holds RTI with the in-service frame intact and replays the
 return across a snapshot under ordinary dispatch.
+
+The arithmetic policy fixture compares all 17 CCLK deadlines of a sequence
+of BIT SET and BIT CLR writes against stepped execution after restore. It
+checks the Decode holds, pipeline state and final issue stamp in Classic
+and full-width VISA, in both numerical modes. Opposite overflows saturate,
+wrap and then leave the disabled lane untouched. The same image checks the
+older callback policy, a declared stop, an unserved fence before MODE1 and
+a local publication in the tail. Mixed masks, interrupt enables, TRUNC
+and FLAG controls keep their stops.
+
 The mixed Classic/VISA fixture replays the saved VISA continuation with
 16-, 32- and 48-bit instructions in the same grant and compares the two
 owner cuts with the scalar clock and register sequence. It also verifies

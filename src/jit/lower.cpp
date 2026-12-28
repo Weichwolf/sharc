@@ -8108,7 +8108,13 @@ void Lowering::guard_native_instruction(Values &values, const Instruction &op, b
     mask |= declared_owner_boundary;
   }
   if (owner_io_boundaries_ && timed_control_writes_.contains(op.address)) {
-    mask |= control_owner_boundary;
+    // A constant ALUSAT/PEYEN edit cannot change interrupt eligibility or
+    // delayed multiplier/rounding decode. The regular MODE1 path still
+    // checks the successor, publishes the effect and switches contexts.
+    constexpr auto arithmetic = saturation_mode | simd_mode;
+    const bool local =
+        writes_mode_bits(op) && (static_cast<std::uint32_t>(op.word) & ~arithmetic) == 0;
+    mask |= local ? arithmetic_owner_boundary : control_owner_boundary;
   }
   if (mask != 0) {
     auto *slot = builder_.CreateGEP(builder_.getInt64Ty(),

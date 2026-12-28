@@ -208,6 +208,18 @@ every 61 clocks. The timed interval includes the calls and their progress
 checks. Setup, RAM clearing and full output verification are outside it.
 Use the same test source for both revisions and alternate the process order.
 
+## Local arithmetic
+
+Run `sharc_arithmetic_mode_test --measure-controls` for `local_callbacks`
+and `sharc_arithmetic_mode_test --measure` for `local_arithmetic`. Both
+use the same Strict/Exact counted program and its selected MODE1 contexts.
+The owner steps each refused control or pending hold, then requests the
+remaining clocks. Each sample retires 57,331 instructions in 69,616 CCLKs.
+One checked warmup precedes nine samples. The interval includes owner
+returns and resumption. It excludes setup and the final register checks.
+Alternate the two options to compare host cost. The test also reports
+preparation time, native size and bitcode size.
+
 ## Measurement scope
 
 Each numerical mode gets its own prepared identity, preparation time and native
