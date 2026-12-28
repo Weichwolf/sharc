@@ -3,17 +3,25 @@
 
 #include <array>
 #include <cstdint>
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/CallingConv.h>
 #include <llvm/IR/Constant.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalValue.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
+#include <string>
 
 namespace sharc::detail {
 namespace {
+constexpr unsigned binary64_bias = 1023;
+constexpr unsigned binary64_fraction = 52;
 constexpr unsigned exponent_shift = 31;
 constexpr unsigned sign_shift = 39;
 constexpr unsigned extension_bits = 8;
@@ -84,6 +92,10 @@ struct ScaledMagnitude {
   llvm::Value *magnitude, *exponent_at_top, *sign;
 };
 
+struct Regular {
+  llvm::Value *raw, *boundary;
+};
+
 struct Number {
   llvm::Value *raw, *overflow, *underflow, *invalid;
 };
@@ -116,6 +128,12 @@ private:
   Number pack(ScaledMagnitude scaled, bool narrow);
   Number add(FloatingOp operation, const Operands &operands);
   Number multiply(const Operands &operands);
+  Regular regular_product(const FloatingInputs &inputs);
+  Regular regular_sum(FloatingOp operation, const FloatingInputs &inputs);
+  llvm::Function *range_function(FloatingOp operation);
+  FloatingEffects extended(FloatingOp operation, const FloatingInputs &inputs);
+  FloatingEffects full(FloatingOp operation, const FloatingInputs &inputs);
+  Number extended_fixed(FloatingOp operation, const FloatingInputs &inputs);
   Number from_fixed(FloatingOp operation, const FloatingInputs &inputs);
   Number to_fixed(FloatingOp operation, const Operand &value, llvm::Value *raw_scale);
   llvm::Value *fixed_magnitude(FloatingOp operation, Shift input, llvm::Value *negative);
@@ -311,7 +329,36 @@ Number Floating::multiply(const Operands &operands) {
   return result;
 }
 
+// Every signed 32-bit operand is exactly representable in both binary64 and
+// extended precision. Scaling changes only the exponent. The most negative
+// value is a power of two and all other magnitudes have at most 31 bits, so
+// none can hit the half-step from below the minimum normal to that minimum.
+Number Floating::extended_fixed(FloatingOp operation, const FloatingInputs &inputs) {
+  constexpr unsigned sign_distance = wide_bits - 1 - sign_shift;
+  constexpr unsigned excess = binary64_fraction - exponent_shift;
+  constexpr unsigned sign_position = wide_bits - 1 - excess;
+  constexpr auto clear_sign = (std::uint64_t{1} << sign_position) - 1;
+  auto *fixed = fixed_operand(inputs.left);
+  auto *fp = llvm::FixedVectorType::get(ir_.getDoubleTy(), 2);
+  auto *bits = ir_.CreateBitCast(ir_.CreateSIToFP(fixed, fp), type(wide_bits));
+  auto *sign = ir_.CreateAnd(ir_.CreateLShr(bits, word(sign_distance)), word(sign_mask));
+  auto *base = ir_.CreateAnd(ir_.CreateLShr(bits, word(excess)), word(clear_sign));
+  auto *scale = operation == FloatingOp::float_scaled ? fixed_operand(inputs.right) : word(0);
+  auto *adjust = ir_.CreateSub(scale, word(binary64_bias - exponent_bias));
+  auto *magnitude = ir_.CreateAdd(base, ir_.CreateShl(adjust, word(exponent_shift)));
+  auto *nonzero = ir_.CreateICmpNE(fixed, word(0));
+  auto *tiny = ir_.CreateICmpSLT(magnitude, word(implicit_bit));
+  auto *overflow = ir_.CreateICmpSGE(magnitude, word(infinity));
+  auto *raw = ir_.CreateSelect(overflow, word(infinity), magnitude);
+  auto *keep = ir_.CreateAnd(nonzero, ir_.CreateNot(tiny));
+  return {.raw = ir_.CreateOr(sign, ir_.CreateSelect(keep, raw, word(0))),
+          .overflow = ir_.CreateAnd(nonzero, overflow),
+          .underflow = ir_.CreateAnd(nonzero, tiny),
+          .invalid = no()};
+}
+
 Number Floating::from_fixed(FloatingOp operation, const FloatingInputs &inputs) {
+  if (!mode_.fast_fp32 && !mode_.truncate) { return extended_fixed(operation, inputs); }
   auto *fixed = fixed_operand(inputs.left);
   auto *negative = ir_.CreateICmpSLT(fixed, word(0));
   auto *magnitude = ir_.CreateSelect(negative, ir_.CreateNeg(fixed), fixed);
@@ -620,7 +667,172 @@ Floating::effects(FloatingOp operation, const Number &number, const FloatingInpu
           .sticky = sticky};
 }
 
+// A normalized 32-bit significand product starts at bit 62 or 63. Keep the
+// integer product intact through the halfway comparison. The implicit leading
+// one contributes one exponent unit when added to the encoded exponent.
+Regular Floating::regular_product(const FloatingInputs &inputs) {
+  const auto digit = [this](llvm::Value *raw) {
+    auto *low = ir_.CreateTrunc(raw, type(extended_precision));
+    return ir_.CreateZExt(ir_.CreateOr(low, constant(extended_precision, implicit_bit)),
+                          type(wide_bits));
+  };
+  auto *a = ir_.CreateAnd(inputs.left, word(magnitude_mask));
+  auto *b = ir_.CreateAnd(inputs.right, word(magnitude_mask));
+  auto *left = ir_.CreateLShr(a, word(exponent_shift));
+  auto *right = ir_.CreateLShr(b, word(exponent_shift));
+  auto *product = ir_.CreateMul(digit(inputs.left), digit(inputs.right));
+  auto *high = ir_.CreateICmpSLT(product, word(0));
+  auto *aligned = ir_.CreateSelect(high, product, ir_.CreateAdd(product, product));
+  auto *kept = ir_.CreateLShr(aligned, word(extended_precision));
+  auto *threshold = ir_.CreateSub(word(implicit_bit), ir_.CreateAnd(kept, word(1)));
+  auto *up = ir_.CreateICmpUGT(ir_.CreateAnd(aligned, word(fixed_mask)), threshold);
+  auto *bias = ir_.CreateAdd(word(exponent_bias + 1), ir_.CreateSExt(high, type(wide_bits)));
+  auto *exponent = ir_.CreateSub(ir_.CreateAdd(left, right), bias);
+  auto *rounded = ir_.CreateSub(kept, ir_.CreateSExt(up, type(wide_bits)));
+  auto *magnitude = ir_.CreateAdd(ir_.CreateShl(exponent, word(exponent_shift)), rounded);
+  auto *sign = ir_.CreateAnd(ir_.CreateXor(inputs.left, inputs.right), word(sign_mask));
+  auto *zero = ir_.CreateOr(ir_.CreateICmpEQ(left, word(0)), ir_.CreateICmpEQ(right, word(0)));
+  // Test the exponent before rounding as well. At the bottom edge the
+  // multiplier can retain a promoted result and still set underflow.
+  auto *outside = ir_.CreateOr(ir_.CreateICmpSLT(exponent, word(0)),
+                               ir_.CreateICmpUGE(magnitude, word(infinity)));
+  return {.raw = ir_.CreateOr(sign, ir_.CreateSelect(zero, word(0), magnitude)),
+          .boundary = ir_.CreateAnd(ir_.CreateNot(zero), outside)};
+}
+
+// An exponent gap of zero or one can lead to deep cancellation, but the
+// alignment is then exact. At a larger gap subtraction can shift the leading
+// bit left by at most one. Three low bits, including the jam bit, suffice.
+Regular Floating::regular_sum(FloatingOp operation, const FloatingInputs &inputs) {
+  constexpr unsigned guard = 3;
+  constexpr unsigned excess = binary64_fraction - exponent_shift;
+  constexpr auto below_half = (std::uint64_t{1} << (excess - 1)) - 1;
+  const bool subtract =
+      operation == FloatingOp::subtract || operation == FloatingOp::absolute_difference;
+  const bool absolute =
+      operation == FloatingOp::absolute_sum || operation == FloatingOp::absolute_difference;
+  auto *a = ir_.CreateAnd(inputs.left, word(magnitude_mask));
+  auto *b = ir_.CreateAnd(inputs.right, word(magnitude_mask));
+  auto *left = ir_.CreateAnd(inputs.left, word(sign_mask));
+  auto *right =
+      ir_.CreateAnd(subtract ? ir_.CreateNot(inputs.right) : inputs.right, word(sign_mask));
+  auto *order = ir_.CreateICmpUGE(a, b);
+  auto *large = ir_.CreateSelect(order, a, b);
+  auto *small = ir_.CreateSelect(order, b, a);
+  const auto align = [this](llvm::Value *value) {
+    auto *sig = ir_.CreateAnd(ir_.CreateOr(value, word(implicit_bit)), word(fixed_mask));
+    auto *normal = ir_.CreateICmpUGE(value, word(implicit_bit));
+    return ir_.CreateSelect(normal, ir_.CreateShl(sig, word(guard)), word(0));
+  };
+  auto *exponent = ir_.CreateLShr(large, word(exponent_shift));
+  auto *gap = ir_.CreateSub(exponent, ir_.CreateLShr(small, word(exponent_shift)));
+  auto *hi = align(large);
+  auto *lo = shift_right_jam({.value = align(small), .distance = gap});
+  auto *same = ir_.CreateICmpEQ(left, right);
+  auto *sum = ir_.CreateSelect(same, ir_.CreateAdd(hi, lo), ir_.CreateSub(hi, lo));
+  // Exact conversion of at most 36 unsigned bits performs only normalization.
+  // Rebase the exponent, then round the discarded integer bits to nearest even.
+  auto *fp = llvm::FixedVectorType::get(ir_.getDoubleTy(), 2);
+  auto *bits = ir_.CreateBitCast(ir_.CreateUIToFP(sum, fp), type(wide_bits));
+  const auto bias = binary64_bias + exponent_shift + guard +
+                    static_cast<unsigned>(operation == FloatingOp::average);
+  auto *scale = ir_.CreateShl(ir_.CreateSub(exponent, word(bias)), word(binary64_fraction));
+  auto *rebased = ir_.CreateAdd(bits, scale);
+  auto *odd = ir_.CreateAnd(ir_.CreateLShr(rebased, word(excess)), word(1));
+  auto *offset = ir_.CreateAdd(word(below_half), odd);
+  auto *magnitude = ir_.CreateLShr(ir_.CreateAdd(rebased, offset), word(excess));
+  auto *tiny = ir_.CreateICmpSLT(rebased, word(std::uint64_t{1} << binary64_fraction));
+  auto *outside = ir_.CreateOr(tiny, ir_.CreateICmpUGE(magnitude, word(infinity)));
+  auto *nonzero = ir_.CreateICmpNE(sum, word(0));
+  auto *sign = absolute ? word(0) : ir_.CreateSelect(order, left, right);
+  auto *zero = absolute ? word(0) : ir_.CreateAnd(left, right);
+  return {.raw = ir_.CreateSelect(nonzero, ir_.CreateOr(sign, magnitude), zero),
+          .boundary = ir_.CreateAnd(nonzero, outside)};
+}
+
+// One internal LLVM function per operation and module handles both lanes
+// together at exceptional values. It uses the full rounding and flag path.
+// ALUSAT does not affect these operations. Other numeric modes never enter.
+llvm::Function *Floating::range_function(FloatingOp operation) {
+  auto *module = ir_.GetInsertBlock()->getModule();
+  const auto name = "fp.range." + std::to_string(static_cast<unsigned>(operation));
+  if (auto *existing = module->getFunction(name)) { return existing; }
+  // Use two full vector arguments and two full vector returns. The helper
+  // produces only the new unit flags and sticky bits. This keeps live caller
+  // state out of the call and avoids a broken partial XMM save in LLVM 19.
+  auto *pair = type(wide_bits);
+  auto *status = llvm::FixedVectorType::get(ir_.getInt32Ty(), 4);
+  auto *result = llvm::StructType::get(pair, status);
+  auto *signature = llvm::FunctionType::get(result, {pair, pair}, false);
+  auto *fn = llvm::Function::Create(signature, llvm::GlobalValue::InternalLinkage, name, module);
+  fn->addFnAttr(llvm::Attribute::Cold);
+  fn->addFnAttr(llvm::Attribute::NoInline);
+  fn->addFnAttr(llvm::Attribute::NoUnwind);
+  fn->setCallingConv(llvm::CallingConv::PreserveAll);
+  llvm::IRBuilder<> body(llvm::BasicBlock::Create(ir_.getContext(), "entry", fn));
+  const auto answer = Floating(body, mode_)
+                          .full(operation,
+                                {.left = fn->getArg(0),
+                                 .right = fn->getArg(1),
+                                 .status = constant(32, 0),
+                                 .sticky = constant(32, 0)});
+  std::array fields{answer.raw,
+                    body.CreateShuffleVector(answer.status, answer.sticky, {0, 1, 2, 3})};
+  body.CreateAggregateRet(fields.data(), fields.size());
+  return fn;
+}
+
+FloatingEffects Floating::extended(FloatingOp operation, const FloatingInputs &inputs) {
+  const auto normal =
+      operation == FloatingOp::multiply ? regular_product(inputs) : regular_sum(operation, inputs);
+  const auto special = [this](llvm::Value *raw) {
+    return ir_.CreateICmpUGE(ir_.CreateAnd(raw, word(magnitude_mask)), word(infinity));
+  };
+  auto *escape =
+      ir_.CreateOr(normal.boundary, ir_.CreateOr(special(inputs.left), special(inputs.right)));
+  auto *either = ir_.CreateOr(ir_.CreateExtractElement(escape, ir_.getInt32(0)),
+                              ir_.CreateExtractElement(escape, ir_.getInt32(1)));
+  const auto common = effects(
+      operation, {.raw = normal.raw, .overflow = no(), .underflow = no(), .invalid = no()}, inputs);
+  auto &ctx = ir_.getContext();
+  auto *here = ir_.GetInsertBlock();
+  auto *slow = llvm::BasicBlock::Create(ctx, "fp.range", here->getParent());
+  auto *join = llvm::BasicBlock::Create(ctx, "fp.ready", here->getParent());
+  constexpr unsigned ordinary_weight = 2000;
+  ir_.CreateCondBr(
+      either, slow, join, llvm::MDBuilder(ctx).createBranchWeights(1, ordinary_weight));
+  ir_.SetInsertPoint(slow);
+  auto *fn = range_function(operation);
+  auto *call = ir_.CreateCall(fn, {inputs.left, inputs.right});
+  call->setCallingConv(fn->getCallingConv());
+  auto *raw = ir_.CreateExtractValue(call, 0);
+  auto *combined = ir_.CreateExtractValue(call, 1);
+  const auto changed = operation == FloatingOp::multiply ? multiplier_flags : alu_flags;
+  auto *preserved = ir_.CreateAnd(inputs.status, constant(32, ~changed));
+  auto *status = ir_.CreateOr(preserved, ir_.CreateShuffleVector(combined, {0, 1}));
+  auto *sticky = ir_.CreateOr(inputs.sticky, ir_.CreateShuffleVector(combined, {2, 3}));
+  ir_.CreateBr(join);
+  ir_.SetInsertPoint(join);
+  const auto merge = [this, here, slow](llvm::Value *regular, llvm::Value *edge) {
+    auto *phi = ir_.CreatePHI(regular->getType(), 2);
+    phi->addIncoming(regular, here);
+    phi->addIncoming(edge, slow);
+    return phi;
+  };
+  return {.raw = merge(common.raw, raw),
+          .status = merge(common.status, status),
+          .sticky = merge(common.sticky, sticky)};
+}
+
 FloatingEffects Floating::emit(FloatingOp operation, const FloatingInputs &inputs) {
+  if (!mode_.rnd32 && !mode_.truncate && !mode_.fast_fp32 &&
+      (operation == FloatingOp::multiply || floating_arithmetic(operation))) {
+    return extended(operation, inputs);
+  }
+  return full(operation, inputs);
+}
+
+FloatingEffects Floating::full(FloatingOp operation, const FloatingInputs &inputs) {
   if (operation == FloatingOp::pack_short) { return pack_short(inputs); }
   if (operation == FloatingOp::unpack_short) { return unpack_short(inputs); }
   if (operation == FloatingOp::float_fixed || operation == FloatingOp::float_scaled) {

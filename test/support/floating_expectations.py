@@ -325,6 +325,18 @@ def installed_header():
     anchors = {operation: [(left, right) for _, name, left, right, _, _, _ in ALU
                            if name == operation] for operation in fields}
     anchors["mul"] = [(left, right) for _, left, right, _, _, _ in MULTIPLY]
+    # Near cancellation, the normal/subnormal edge and both sides of a
+    # rounding tie after aligning a smaller operand with a long sticky tail.
+    for name in ("add", "sub", "absadd", "abssub", "avg"):
+        anchors[name] += [
+            (0x3f80000000, 0x3f7fffffff), (0xbf80000000, 0x3f7fffffff),
+            (0x0100000000, 0x0080000001), (0x0100000000, 0x8080000001),
+            (0x3f80000001, 0x2f80000000), (0x3f80000000, 0x2f80000001),
+            (0x3f80000000, 0x2f7fffffff), (0x3f80000000, 0xaf00000001),
+            (0x3fffffffef, 0x3e7ffffffe), (0x3f80000000, 0xbefffffffd),
+        ]
+    anchors["mul"] += [(0x3f80000001, 0x3fc0000000), (0x3f80000003, 0x3fc0000000),
+                       (0x3fffffffdf, 0x3fffffffc0), (0x0080000001, 0x3f7ffffffe)]
     anchors["cmp"] = [(left, right) for _, left, right, _, _, _ in COMPARE]
     for _, operation, raw, _, _, _ in PARTS:
         anchors[operation].append((raw, 0))

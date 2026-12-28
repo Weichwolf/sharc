@@ -36,17 +36,28 @@ nice -n 10 build/sharc_feedback_bench --measure > build/local/feedback.jsonl
 python3 test/bench/summarize.py build/local/feedback.jsonl
 ```
 
-Apple A18 Pro, macOS arm64, Clang/LLVM 19.1.7, Release, Exact memory,
-three warm runs per row, medians. Guest/C++ compares against the separately
-compiled O3 integer reference. Timings include host scheduling and may vary.
-The Linux Direct variant remains unmeasured here.
+Apple A18 Pro, macOS arm64, Clang/LLVM 19.1.7, Release, Exact memory.
+Three paired invocations with the order reversed in the middle pair.
+Each row reports medians of nine checked warm runs and three preparations.
+Guest/C++ uses the separately compiled O3 integer reference. The original
+as well as the new image runs both RND32 settings for its mode.
 
-| Mode | RND32 | Host inst./guest | Cycles/guest | Warm ms | Guest/C++ | Prepare s | Text bytes |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Strict | 0 | 88.16 | 40.37 | 160.25 | 5.47 | 0.528 | 26,768 |
-| Strict | 1 | 91.26 | 41.55 | 151.72 | 5.51 | 0.528 | 26,768 |
-| FastFP32 | 0 | 103.05 | 50.31 | 199.96 | 6.87 | 0.336 | 15,720 |
-| FastFP32 | 1 | 103.06 | 50.40 | 206.44 | 6.35 | 0.336 | 15,720 |
+| Version | Mode | RND32 | Host inst./guest | Cycles/guest | Warm ms | Guest/C++ | Prepare s | Text bytes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `6d3a6b1` | Strict | 0 | 88.38 | 40.82 | 125.27 | 5.12 | 0.453 | 26,768 |
+| #316 | Strict | 0 | 48.31 | 15.08 | 58.88 | 2.12 | 0.450 | 26,928 |
+| `6d3a6b1` | Strict | 1 | 91.30 | 41.72 | 116.39 | 5.16 | 0.453 | 26,768 |
+| #316 | Strict | 1 | 88.56 | 37.40 | 134.26 | 4.66 | 0.450 | 26,928 |
+| `6d3a6b1` | FastFP32 | 0 | 103.05 | 50.36 | 137.63 | 5.93 | 0.260 | 15,720 |
+| #316 | FastFP32 | 0 | 103.07 | 50.89 | 190.31 | 6.17 | 0.364 | 15,720 |
+| `6d3a6b1` | FastFP32 | 1 | 103.37 | 50.75 | 146.29 | 5.93 | 0.260 | 15,720 |
+| #316 | FastFP32 | 1 | 103.23 | 50.66 | 155.52 | 6.04 | 0.364 | 15,720 |
+
+The largest change is on extended arithmetic. RND32 also uses the new
+exact conversion from fixed. FastFP32 retains the original arithmetic.
+Even there, elapsed times differ substantially between runs. Use thread
+counters to compare work on this host and remeasure wall time on the
+target system. Linux Direct remains unmeasured here.
 
 ## Current Linux results
 
