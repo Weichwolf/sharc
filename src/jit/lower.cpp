@@ -12239,7 +12239,13 @@ void Lowering::emit_partial_instruction(std::size_t i) {
   auto *ordinary = builder_.GetInsertBlock();
   builder_.CreateCondBr(available, execute, bound);
   builder_.SetInsertPoint(bound);
-  const bool continue_locally = local_cycle_fences_ && !sequencer_boundary(op.address);
+  // The next packet has not issued. A data-only callback leaves the
+  // pending branch target, delay slots and loop stack intact. Re-enter the
+  // same issue node, retaining its checks for a changed interrupt latch.
+  // Real control publications and declared owner boundaries still stop.
+  const bool continue_locally = local_cycle_fences_ &&
+                                !timed_control_writes_.contains(op.address) &&
+                                !std::ranges::contains(variant_.owner_boundaries, op.address);
   const auto [resumed, remaining] = continue_locally
                                         ? emit_local_cycle_fence(values, may_continue, *execute)
                                         : std::pair<llvm::BasicBlock *, llvm::Value *>{};
@@ -12306,13 +12312,12 @@ std::pair<llvm::BasicBlock *, llvm::Value *> Lowering::emit_local_cycle_fence(
   auto *possible = builder_.CreateAnd(may_continue, builder_.CreateIsNotNull(address));
   possible = builder_.CreateAnd(possible, builder_.CreateICmpULT(elapsed, limit));
   // A DAG overflow or invalid access can latch an interrupt in native SSA.
-  // The owner must see that state before the next packet issues.
-  if (stack_written_ || interrupt_latch_written_) {
-    auto *original_latch =
-        builder_.CreateTrunc(integer(local_cycle_irq_latch), builder_.getInt32Ty());
-    possible = builder_.CreateAnd(
-        possible, builder_.CreateICmpEQ(values[interrupt_latch_value], original_latch));
-  }
+  // A preceding unit can also have published its latch before entering a
+  // successor that never writes IRPTL. Both must stop at this fence.
+  auto *latch = stack_written_ || interrupt_latch_written_ ? values[interrupt_latch_value]
+                                                           : load(32, interrupt_latch_slot);
+  auto *original = builder_.CreateTrunc(integer(local_cycle_irq_latch), builder_.getInt32Ty());
+  possible = builder_.CreateAnd(possible, builder_.CreateICmpEQ(latch, original));
   auto *service = llvm::BasicBlock::Create(module_.getContext(), "cold.fence.service", function_);
   auto *resume = llvm::BasicBlock::Create(module_.getContext(), "cold.fence.resume", function_);
   auto *stop = llvm::BasicBlock::Create(module_.getContext(), "cold.fence.stop", function_);

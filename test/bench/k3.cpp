@@ -138,7 +138,8 @@ bench::FftTwiddles twiddle_table() {
   };
   bench::FftTwiddles result{};
   for (std::size_t j = 0; j < bench::fft_size / 2; ++j) {
-    const auto phase = -2 * std::numbers::pi_v<long double> * j / bench::fft_size;
+    const auto phase =
+        -2 * std::numbers::pi_v<long double> * static_cast<long double>(j) / bench::fft_size;
     result[j * 2] = quantize(std::cos(phase));
     result[(j * 2) + 1] = quantize(std::sin(phase));
   }
