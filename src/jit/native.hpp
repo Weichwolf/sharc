@@ -232,8 +232,10 @@ enum OwnerBoundary : std::uint8_t {
   declared_owner_boundary = 1U,
   callback_owner_boundary = 2U,
   control_owner_boundary = 4U,
+  arithmetic_owner_boundary = 8U,
   all_io_boundaries = declared_owner_boundary | callback_owner_boundary,
-  local_io_boundaries = declared_owner_boundary | control_owner_boundary
+  local_arithmetic_boundaries = declared_owner_boundary | control_owner_boundary,
+  local_io_boundaries = local_arithmetic_boundaries | arithmetic_owner_boundary
 };
 enum class NativeExit : std::uint8_t {
   bound,

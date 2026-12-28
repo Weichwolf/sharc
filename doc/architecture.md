@@ -171,6 +171,14 @@ interrupt returns and interrupt-clear jumps. Unsettled control effects and an
 active core timer require the owner to use ordinary dispatch. The consumer
 owns synchronization and recovery of local writes during a speculative grant.
 
+With `local_arithmetic`, the owner also permits BIT writes to MODE1 whose
+constant mask touches only ALUSAT and PEYEN. The native path keeps the
+ordinary Decode hold, retirement and context change. This permission is
+based on the instruction and its mask. It cannot depend on whether an IRQ
+bit would happen to keep its current value. Register and memory sources,
+other MODE1 bits, timed controls and declared owner addresses retain their
+stops. Both local policies require settled control effects on entry.
+
 An image can also opt into `local_cycle_fences`. The stopped owner supplies
 a first absolute CCLK deadline and an upper bound on the native grant. Where
 the native path can settle that deadline, it calls the owner before the next
